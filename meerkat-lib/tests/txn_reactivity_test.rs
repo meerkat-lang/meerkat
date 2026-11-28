@@ -767,18 +767,24 @@ async fn test_def_over_a_table_sees_rows_inserted_in_the_transaction() {
 
 /// A participant's read of a def locks, under the transaction, the def and
 /// the inputs it was computed from, and abort releases them. The reply pairs
-/// the value with the Sources of those inputs.
+/// the value with the clock and Sources of those inputs.
 #[tokio::test]
 async fn test_participant_read_of_a_def_locks_its_inputs() {
-    let (mut m, _) = setup("service s { var x = 0; var b = 5; pub def y = x + b; }").await;
+    let (mut m, blocks) = setup(
+        "service s { var x = 0; var b = 5; pub def y = x + b; }
+         @test(s) { x = 1; }",
+    )
+    .await;
     let [s, x, b, y] = ["s", "x", "b", "y"].map(|n| m.interner.insert(n));
+    m.execute_test_block(s, &blocks[0].1).await.unwrap();
     let tid = TxnId {
         timestamp: 1,
         node_id: 42,
         iteration: 0,
     };
-    let (value, _, sources) = m.remote_read_participant(s, y, tid.clone()).await.unwrap();
-    assert_eq!(value, Value::Int { val: 5 });
+    let (value, clock, sources) = m.remote_read_participant(s, y, tid.clone()).await.unwrap();
+    assert_eq!(value, Value::Int { val: 6 });
+    assert_eq!(clock, Some(VClock::from([((s, x), 1)])));
     assert_eq!(sources, Some(HashSet::from([(s, x), (s, b)])));
     let sid = m.service_net_id_for_name(s);
     for member in [x, b, y] {
@@ -905,4 +911,39 @@ async fn test_untaken_input_of_a_def_stays_out_of_the_commit_stamp() {
         state.vector_clock,
         VClock::from([((s, x), 1), ((s, out), 1)])
     );
+}
+
+/// Initialization pairs a def that reads another service's def with the pair
+/// that read computed, not the stored pair, which can lag behind its inputs
+/// until propagation catches up. With the stored pair, the value would be new
+/// and the clock old, and a def reading both the def and its input would see
+/// them as an inconsistent batch.
+#[tokio::test]
+async fn test_initialization_pairs_a_computed_def_with_its_own_clock() {
+    let (mut m, blocks) = setup(
+        "service s { var v = 1; pub def d = v + 1; }
+         @test(s) { v = 5; }",
+    )
+    .await;
+    let [s, v, d, a] = ["s", "v", "d", "a"].map(|n| m.interner.insert(n));
+    m.execute_test_block(s, &blocks[0].1).await.unwrap();
+    // Propagation has not caught up: `d` keeps the value and clock from
+    // before the write to `v`
+    let stale = m.services.get_mut(&s).unwrap().vars.get_mut(&d).unwrap();
+    stale.value = Value::Int { val: 2 };
+    stale.vector_clock = VClock::new();
+
+    create(&mut m, "service n { pub def a = s.d; }")
+        .await
+        .unwrap();
+    let n = m.interner.insert("n");
+    let state = &m.services[&n].vars[&a];
+    assert_eq!(state.value, Value::Int { val: 6 });
+    assert_eq!(state.vector_clock, VClock::from([((s, v), 1)]));
+
+    create(&mut m, "service n2 { pub def a = s.d + s.v; }")
+        .await
+        .unwrap();
+    let n2 = m.interner.insert("n2");
+    assert_eq!(m.services[&n2].vars[&a].value, Value::Int { val: 11 });
 }

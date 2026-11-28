@@ -145,13 +145,15 @@ not to have caught up on `s.y`. Including `s.y`'s current state is sound: `a`'s
 value is the same for any value of the branch it did not take, so it agrees
 with `s.y`'s current value too.
 
-The same receipt serves the transaction's history: `transaction_history`
-joins its clock into the commit stamp. The clocks of unread inputs make that
-stamp larger than the reads strictly require, which is the conservative
-direction: a later gate may wait for history it does not need, but never
-accepts an inconsistent batch (the trade-off #262's session clock already
-makes). One representation, used for both purposes, keeps the two from
-drifting apart.
+The commit stamp covers what the transaction **read**, not the receipt. A
+computed def's reads are recorded on their own: a local var's snapshot in
+`read_cache`, a remote member's clock in `participant_history`
+(`remote_lookup`). An unread input cannot affect the value, so its clock would
+only make the stamp larger than the reads require, and a later batch check
+would then wait for history the value never used. So `transaction_history`
+does not join a def's receipt; once §3 memoises defs in `read_cache`, it skips
+their entries. The receipt includes unread inputs only to agree with the def's
+static Sources, as above.
 
 The receipt is consumed in two places:
 
@@ -160,8 +162,10 @@ The receipt is consumed in two places:
   and the originator merges its clock into `txn.participant_history`
   (`remote_lookup`, `manager/mod.rs:3057`). Without it, `x = remote.d + 1`
   would not carry the history of what `d` was computed from, which is the
-  guarantee #262 added for statements. During initialization the originator
-  also keeps the pair to seed the def that read it.
+  guarantee #262 added for statements. The reply carries one clock, so this
+  also merges the clocks of `d`'s unread inputs: conservative, and tracked in
+  #304. During initialization the originator also keeps the pair to seed the
+  def that read it.
 - **Service initialization.** `input_candidates` seeds a def's first batch
   from the pairs in the initializing transaction's `read_cache`. For an input
   that is a def, that pair is now its receipt, built by the same rule, so the
@@ -250,12 +254,10 @@ Two rules apply to every invalidation below:
   snapshot held under a read lock; removing it would not make a later read more
   current, and buffered writes live in `txn.written`, which invalidation never
   touches.
-- **Removing an entry must not forget a read.** `transaction_history`
-  (`manager/mod.rs:1539`) builds the transaction's `V_base` from the clocks in
-  `read_cache`. Before removing a def entry, merge its clock into the
-  transaction's accumulated history (`participant_history`, or a dedicated
-  field if that name becomes misleading). Otherwise a read that happened would
-  vanish from the commit stamp.
+- **Removing an entry forgets no read.** `transaction_history`
+  (`manager/mod.rs:1539`) skips def entries in `read_cache` (§1a): the reads a
+  def was computed from are recorded on their own, so removing its entry
+  leaves them in the commit stamp.
 
 #### 3a. Invalidate on local write
 
@@ -761,7 +763,8 @@ those two hooks in place.
     `u`, gives `x` a clock that includes `u`'s history; the same with a remote
     `d` includes the history of what the owner computed `d` from. And a
     memoised def invalidated by a later write still leaves its inputs' history
-    in the commit stamp.
+    in the commit stamp. An input of a local `d` in a branch not taken is not in
+    the stamp.
 15. **New — initialization.** A service whose def `b` reads an earlier def `a`
     initializes, with the same Sources for `b` as before this task. Cover:
     - an unconditional chain;

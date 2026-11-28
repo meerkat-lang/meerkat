@@ -880,3 +880,29 @@ async fn test_initialization_keeps_the_sources_of_untaken_branches() {
     assert_eq!(m.services[&n3].vars[&a].sources, None);
     assert_eq!(m.services[&n3].vars[&b].sources, None);
 }
+
+/// The commit stamp covers what a transaction read. A def's input in a branch
+/// not taken cannot affect its value, so it stays out of the stamp, though
+/// the def's own pair includes it to agree with its static Sources.
+#[tokio::test]
+async fn test_untaken_input_of_a_def_stays_out_of_the_commit_stamp() {
+    let (mut m, blocks) = setup(
+        "service s {
+             var flag = true; var x = 1; var y = 0; var out = 0;
+             pub def d = if flag then x else y;
+         }
+         @test(s) { x = 3; y = 2; }
+         @test(s) { out = d; }",
+    )
+    .await;
+    let [s, x, out] = ["s", "x", "out"].map(|n| m.interner.insert(n));
+    for (_, stmts) in &blocks {
+        m.execute_test_block(s, stmts).await.unwrap();
+    }
+    let state = &m.services[&s].vars[&out];
+    assert_eq!(state.value, Value::Int { val: 3 });
+    assert_eq!(
+        state.vector_clock,
+        VClock::from([((s, x), 1), ((s, out), 1)])
+    );
+}

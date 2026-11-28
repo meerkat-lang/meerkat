@@ -22,8 +22,12 @@ across all participating nodes.
 statement commits in its own transaction. A `for` loop runs all iterations and
 nested `do` actions in that transaction. A failing assertion in the loop
 discards its buffered writes. Earlier top-level statements stay committed.
-Within the loop, reads of a written variable see its buffered value. A local
-`def` that depends on it keeps its cached value until the loop commits.
+Within the loop, reads of a written variable see its buffered value, and so
+does a `def` computed from it: inside a transaction a def is computed on read
+from the transaction's view, while a `watch` shows the value propagated after
+commit. A def on another node that reads back into the node running the
+transaction fails at once with an error naming the transaction, until
+suspendable execution (#213) can serve the read.
 
 Each `@test` block and each REPL session keeps its own vector clock. A later
 write carries the versions observed or written by earlier successful statements
@@ -159,11 +163,9 @@ read-then-write lock upgrade, nested do, and no partial writes on failure
 
 Read-your-own-writes inside a transaction (a def read after a write it depends
 on sees the new value, `var`s stay non-reactive, a failed recompute aborts the
-transaction) is specified by its own suite. The `var` test runs normally; the
-others are ignored until compute-on-read lands (tasks/12-compute-on-read.md),
-and `--ignored` runs them and shows the current gaps:
+transaction) is specified by its own suite (tasks/12-compute-on-read.md):
 
-    cargo test --test txn_reactivity_test -- --ignored
+    cargo test --test txn_reactivity_test
 
 Commit ordering for a node in the middle of a chain -- it must commit the nodes
 it composed onto before recomputing its own derived members from them -- is

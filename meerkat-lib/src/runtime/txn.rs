@@ -321,8 +321,9 @@ pub struct Transaction {
     pub locked: HashSet<(ServiceNetId, Symbol)>,
     /// Services this transaction currently holds a whole-service lock on
     pub service_locked: HashSet<ServiceNetId>,
-    /// Read snapshots keyed by (service, member). Local reads reuse the pair.
-    /// Initialization also records remote pairs without skipping later RPCs.
+    /// Read snapshots of vars keyed by (service, member). Local reads reuse the
+    /// pair; a def is computed on every read. Initialization also records
+    /// remote pairs without skipping later RPCs.
     pub read_cache: HashMap<(ServiceNetId, Symbol), ReadEntry>,
     /// Values written by this transaction, keyed by (service, variable),
     /// buffered and applied only on successful commit (so a failed
@@ -352,6 +353,17 @@ pub struct Transaction {
     /// takes. A park rewinds it, so a replayed dispatch lands on the position
     /// the first attempt recorded
     pub composed_seq: u64,
+    /// The defs being computed on read, innermost last: a def already here is
+    /// a cycle. Kept per transaction, not on the `Manager`: while one
+    /// transaction awaits a remote read, another may compute the same def
+    pub(crate) computing: Vec<Computing>,
+}
+
+/// A def being computed on read, with the pair each member read returned
+#[derive(Debug)]
+pub(crate) struct Computing {
+    pub(crate) def: (Symbol, Symbol),
+    pub(crate) reads: HashMap<(Symbol, Symbol), ReadEntry>,
 }
 
 /// A composed action that completed under a transaction: where it was sent,
@@ -377,6 +389,7 @@ impl Transaction {
             participant_writes: HashSet::new(),
             composed_done: HashMap::new(),
             composed_seq: 0,
+            computing: Vec::new(),
         }
     }
 }

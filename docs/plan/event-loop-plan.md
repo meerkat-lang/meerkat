@@ -18,16 +18,19 @@ restart is step-3 scaffolding that #213 replaces with suspension that keeps
 its locks, and it carries the hardest races in step 3. A local originator
 keeps today's bounded retry until #213, so an older transaction can still
 give up under sustained contention, as it does today; waiting without
-failing arrives with #213. Build #28 so that #213 mostly deletes code
-rather than restructuring it, and follow #28 with #213 promptly. Slice W later integrates the browser frontend; it is
+failing arrives with #213. Keep the inbox, dispatcher, reply mailboxes and
+command entry point reusable in #213, and follow #28 with #213 promptly.
+Splitting the Manager's borrowing methods around awaits remains substantial
+work in #213. Slice W later integrates the browser frontend; it is
 not required to close #28.
 
 This is step 3 of the design. An executing action still owns `&mut Manager`
 across its remote calls. During those calls the existing limited set of
 callbacks remains serviceable; arbitrary commands and actions wait. Full
 execution interleaving, successful read-backs into running transactions,
-`ManagerHandle`, `LocalSet` migration and removal of participant replay are
-#213. Do not change the evaluator into a state machine for #28.
+`ManagerHandle` and removal of participant replay are #213. Slice B validates
+the native driver in a `LocalSet`; #213 adds suspended local tasks. Do not
+change the evaluator into a state machine for #28.
 
 Task 12 is merged. #306's dynamic propagation is independent. PR #283 is
 still open as of this plan; coordinate the CLI slice with its author and
@@ -157,11 +160,13 @@ nested reservation hand-back.
 Originators keep `execute_transaction`'s bounded retry (#202): on `WaitOn`
 or `WaitDieAbort` before the commit decision, clean up, back off briefly
 and retry under `TxnId::retry`, up to `MAX_WAIT_DIE_RETRIES`, with today's
-diagnostics (`describe_wait_key`). The backoff sleeps in place for at most
-that bound per contended command, so the loop stalls only briefly; if that
-proves too long, pump the restricted RPC-wait dispatcher during the backoff
-rather than adding a scheduler. Name #213 beside the retained loop. A remote
-`WaitParked` is a live RPC wait, not a local key.
+diagnostics (`describe_wait_key`). The bound limits retries and cumulative
+backoff, not command latency: evaluation, RPCs and participant cleanup take
+additional time, and remote keepalives can extend an RPC wait. Preserve the
+existing backoff behavior until #213. Pumping the restricted dispatcher during
+backoff would still defer ordinary commits/aborts that may release the lock;
+serving those recursively risks the nested-wait deadlock. Name #213 beside
+the retained loop. A remote `WaitParked` is a live RPC wait, not a local key.
 
 Publish `ExecuteEffect`, REPL bindings and session clocks only after
 successful commit, once. Commands from one session run in order, each to
@@ -185,13 +190,19 @@ coordinate the two, but D need not wait for E2.
 After `begin_commit`/installation, neither an ordinary transaction nor an
 update may abort and restart because a reply or first value is late. Preserve
 the error that says an update committed but its first values are unavailable.
-Turn local `await_first_values` into a held completion, like remote
-`completing_updates`, so it returns control to the runtime rather than pumping
-another full dispatcher on a 10 ms loop.
+For local `await_first_values`, keep the caller's stack and Manager borrow
+until #213. Replace its 10 ms polling with awaited inbox/deadline readiness,
+using the shared dispatcher with its existing post-commit dispatch permissions
+(`serve_network_events`, broader than the restricted RPC pump). The caller
+still awaits the result before executing the next statement; do not introduce
+a command continuation or report success before first-value completion.
+Remote updates retain their existing held `completing_updates` records.
+#213 releases the Manager borrow during the local wait.
 
 Maintain one scheduling mechanism for keepalives, RPC deadlines and
-first-value deadlines, using native/browser timer adapters. Only
-the timer source waits; it sends events without borrowing the manager. Ignore
+first-value deadlines, using native/browser timer adapters. Timer sources
+wait without borrowing the manager and make deadlines ready for dispatch;
+the retained retry backoff is outside this maintenance mechanism. Ignore
 obsolete timer generations. Recheck held first values after events that can
 change them (deliveries, code/graph changes and relevant commits), and at
 their deadline. Start with a conservative scan on these events; add an index
@@ -215,8 +226,8 @@ In slice W, browser DOM callbacks enqueue existing action-closure commands and
 the runtime emits render changes; remove the borrow-retry and render polling
 loops. Keep existing supported handler semantics; richer handlers are #271.
 Use the existing wasm spawn/timer facilities, with no new Tokio runtime in
-the browser. A click can be accepted while an RPC is pending, but execution
-of that command waits until a safe boundary under step 3's execution model.
+the browser. W follows #213: a click can start while another action awaits,
+subject to the suspension design's transaction and session ordering rules.
 Until W lands, retain compatibility with the existing browser adapter through
 the shared library's entry points; closing #28 does not remove that adapter.
 
@@ -261,9 +272,9 @@ update work lands. Keep refactoring and behavioral changes reviewable.
 
 | Slice | Change and principal files | Evidence required before merge |
 | --- | --- | --- |
-| A: awaited inbox | `manager::send_and_await_reply`, `dispatch_events`, `net/actor.rs` receive API, bootstrap handoff; #307's persistent mailbox first if not already landed. Split `send_and_await_reply` into register-and-send (needs `Manager`), awaiting the mailbox and deadline (needs nothing), and the step-3 pump around them, so #213 deletes the pump and releases the borrow at the await | Callback, keepalive/final-response and registration-cleanup tests above; no polling; existing real TCP and import tests. Old frontend loops can still consume unhandled events. |
-| B: runtime dispatch | Library runtime/inbox module; factor `dispatch_events` into one classifier; deferred queue and timer intake; the start-operation function (§4). Run the driver on a current-thread runtime in a `LocalSet` now, which settles the design's open question about libp2p on one thread and leaves #213 to add `spawn_local` | Same messages handled in idle and RPC modes according to the table; deferred FIFO, no busy polling, held-update deadlines and keepalives during otherwise idle periods and nested waits. Preserve read-back/abort-cycle tests. |
-| D: completion and maintenance | `await_first_values`, `completing_updates`, `apply_service_update`'s admission and keepalives; timers | No restart after installation; update contention behavior unchanged; admission accounting, keepalives and first-value deadlines correct in all phases; no polling. |
+| A: awaited inbox | `manager::send_and_await_reply`, `dispatch_events`, `net/actor.rs` receive API, bootstrap handoff; #307's persistent mailbox first if not already landed. Split `send_and_await_reply` into register-and-send (needs `Manager`), awaiting the mailbox and deadline (needs no `Manager`), and the step-3 pump around them, so #213 deletes the pump and releases the borrow at the await | Callback, keepalive/final-response and registration-cleanup tests above; no polling; existing real TCP and import tests. Old frontend loops can still consume unhandled events. |
+| B: runtime dispatch | Library runtime/inbox module; factor `dispatch_events` into one classifier; deferred queue and timer intake; the start-operation function (§4). Run the native driver on a current-thread runtime in a `LocalSet`, validating the design's libp2p assumption before #213 adds `spawn_local`. Library entry points use the caller's runtime rather than starting a nested runtime | Same messages handled in idle and RPC modes according to the table; deferred FIFO, no busy polling, held-update deadlines and keepalives during otherwise idle periods and nested waits. Preserve read-back/abort-cycle tests. Exercise TCP, WebSocket and cascading callbacks in the intended native runtime configuration; retain embedding coverage. |
+| D: completion and maintenance | Awaited local `await_first_values` with its caller stack retained; remote held `completing_updates`; `apply_service_update`'s admission and keepalives; timers (§5) | No restart after installation or early local success; update contention and post-commit dispatch behavior unchanged; admission accounting, keepalives and first-value deadlines correct in all phases; no polling. |
 | E: CLI frontends | `meerkat/src/main.rs`, `repl.rs`; client/watch/bootstrap adapters | Server with interactive input serves subscriptions, lock/action requests and code updates while a line is incomplete; watches update without Enter; commands from one session run in order; EOF/shutdown contract. |
 | F: cleanup and completion | Remove obsolete production loops, except the browser adapter's loop and the library entry points it uses, which stay until W; adapt tests/docs, reconcile issue checklists | Full regression evidence below; removal audit; explicit accounting of retained #213 scaffolding and unrelated failures. |
 | W: browser frontend | `meerkat-wasm/src/lib.rs` | Browser commands and rendering work without manager polling or borrow retries; the browser smoke evidence below. After #213, not B: the browser already shares the `Manager` through `Rc<RefCell<…>>` on one thread, the shape step 4 adopts, so port it once, to the handle. Not required to close #28. |
@@ -283,7 +294,8 @@ In addition to each slice's tests, the final review must demonstrate:
    serves source and applies remote code updates. Include
    `--server --interactive`, a partial input line, and a remote action.
 2. Originator contention behaves as today: bounded retries with today's
-   diagnostics, and the loop stalls for at most the retry bound.
+   diagnostics and unchanged backoff. This bounds retries, not elapsed command
+   time or responsiveness while a command executes.
 3. A discarded attempt's local and remote writes do not publish; its def
    memo/history do not leak into the next attempt. Two statements in one
    input still commit separately, and an earlier statement is not repeated.
@@ -300,7 +312,8 @@ In addition to each slice's tests, the final review must demonstrate:
    Slice W, not #28's final review, adds browser smoke evidence: loading via
    WebSocket, a pushed render update without polling, a click invoking an
    action, and a queued click while another RPC is pending.
-7. Shutdown closes frontend/result channels and removes parked work without
+7. Shutdown closes frontend/result channels, resolves queued commands and
+   completes protocol cleanup, including parked participants, without
    dropping an active transaction future. No owned background task survives
    an explicitly shut-down runtime in an embedding test.
 
@@ -324,22 +337,27 @@ to the change. No need to run these suites for this documentation-only plan.
 
 - **Before or with slice A:** #307 (the reply dropped after a keepalive)
   and #308 (the delivery tests' receipt order).
-- **Before #213:** #302, the commit-forwarding cycle, a small independent
-  fix that #213's tests would otherwise hit. #86, closure capture, which
-  changes the evaluator's closures; land it before the handle refactor below.
-- **In parallel with #28, as a prerequisite for #213:** put the interpreter's
-  contact with `Manager` behind the design's closure-only handle interface,
-  implemented for now by `&mut Manager`. That contact is narrow (a handful of
-  `ctx.manager` uses in `evaluator.rs` and `executor.rs`), so a small PR
-  takes the evaluator half of #213 off its critical path. #306's step 1 also
-  changes `eval_with_inputs`; do it before or after this refactor, not
-  alongside it.
+- **Alongside #28/#213:** investigate #302's commit-forwarding cycle and
+  preserve its regression as a #213 acceptance case; it need not block
+  starting suspension work. Early acknowledgement is an unvalidated candidate,
+  whose downstream completion/failure semantics need agreement with #191;
+  do not assume a small fix or serve ordinary commits recursively. Prefer
+  landing #86's closure-capture fix early and coordinate evaluator changes,
+  but it is not a global prerequisite for #213.
+- **Optional preparation during #28:** factor synchronous interpreter access
+  to `Manager` only where a concrete caller benefits. A closure-only handle
+  cannot return a future borrowing the manager: `lookup` and `remote_action`
+  must move behind it alongside their split-phase implementations in #213.
+  Do not gate #213 on a speculative facade or call that conversion mechanical.
+  #306's step 1 also touches `eval_with_inputs`; coordinate overlapping edits
+  with short rebases rather than making either whole task depend on the other.
 - **Before slice E:** decide #283 (waiting on its author since Nov 23): land
-  it, or close it in favor of E. Land or rebase #219, which changes REPL
-  parsing.
+  it, or close it in favor of E. Coordinate/rebase #219's REPL parsing changes;
+  landing #219 is not required for E's server/input behavior.
 - **Sequential code updates:** slice D does not restructure update execution,
-  so it needs no ordering against E2. Unit J (#180) follows #213, so a prompt
-  #213 also unblocks it.
+  so it needs no ordering against E2; coordinate shared completion APIs.
+  Unit J (#180) needs #213 as well as its sequential-update prerequisites;
+  a prompt #213 removes the suspension dependency.
 - **After #213:** slice W, the browser frontend.
 - **#244:** after #307 lands, run `cascade_lock_wait` repeatedly. Keepalives
   run on the server's periodic clock (the server loop in `meerkat/src/main.rs`),

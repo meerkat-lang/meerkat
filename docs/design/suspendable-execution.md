@@ -113,9 +113,12 @@ table of continuations, but it means rewriting the evaluator and executor.
 
 We propose the first.  The interpreter's contact with the `Manager` is narrow:
 `lookup`, `assign`, a few reads of `services`, and the service name and id
-conversions.  Changing that part is mostly mechanical, and can be done
-before step 4, behind the handle described next, implemented for now by
-`&mut Manager`.
+conversions.  Synchronous accesses can be factored before step 4 where a
+concrete caller benefits.  Async `lookup` and `remote_action` calls move
+behind the handle alongside their split-phase implementations in step 4:
+the closure-only interface below cannot return a future borrowing the
+`Manager`.  An implementation backed by `&mut Manager` does not remove that
+constraint, so a preparatory handle refactor is not a prerequisite.
 
 The real work is in the `Manager` methods that await while holding `&mut self`:
 `send_and_await_reply`, remote `lookup`, `remote_action`,
@@ -251,8 +254,9 @@ Three pieces of work are involved:
 
 The dependencies run one way.  Suspension needs something to switch to while
 an action is suspended: a loop that owns the dispatch of events, which is what
-#28 builds.  And #28 is useful without suspension: it lets the REPL or GUI and
-the network share a node, and it gives an originator somewhere to park.
+#28 builds.  And #28 is useful without suspension: an idle REPL serves
+network traffic, and CLI modes share one dispatcher.  Originators retain
+bounded retry until step 4; the browser adapter follows step 4 too.
 
 We propose this order:
 
@@ -261,12 +265,11 @@ We propose this order:
 2. **Tasks 06, 11 and 12.**  Compute-on-read lands, so an action that writes
    a var and then reads a def over it sees the new value.
 3. **#28: one event loop.**  Input and network are handled together.
-   An originator that must wait parks until the lock frees and then
-   restarts, instead of retrying on a timer, so wait-die holds for
-   originators too, and #202's retry cap no longer applies to waits.
+   Originators keep #202's bounded retry and can still fail under sustained
+   contention.  No originator parking or restart scheduler is added.
 4. **Suspendable execution.**  Nodes stay responsive during remote calls, and
-   a park becomes a wait on a lock grant.  #209's replay and task 09's
-   re-dispatch go away.
+   a park becomes a wait on a lock grant with locks retained.  This removes
+   the originator wait cap; #209's replay and task 09's re-dispatch go away.
 
 **Step 1: merge #209, not a simpler alternative.**  A simpler fix was
 considered: when a parked action has already sent a composed action, abort the
@@ -276,24 +279,27 @@ contention, which is what the first goal rules out.  #209 keeps wait-die's
 guarantee, and its changes are self-contained, so step 4 can delete them
 cleanly.
 
-**Step 2: do not hold compute-on-read for the refactor.**  Task 12 extends
-#209's replay path a little (`ComposedCall` gains `touched_services`), and that
-code will later be deleted.  The cost is small, and until task 12 lands, an
-action that writes a var and then reads a def over it sees the def's old
-value: with `def y = x + 1`, `action { x = 5; assert(y == 6); }` fails.
-(`meerkat/tests/s1.mkt`, the regression that opened PR #189, no longer shows
-this.  Since PR #201 each `do` in an `@test` is its own transaction, so its
+**Step 2: do not hold compute-on-read for the refactor.**  Task 12 has landed.
+It invalidates computed memos before remote-action dispatch or replay; it
+does not add `touched_services` to `ComposedCall`.  An action that writes a
+var and then reads a def over it now sees the new value: with
+`def y = x + 1`, `action { x = 5; assert(y == 6); }` passes.
+(`meerkat/tests/s1.mkt`, the regression that opened PR #189, no longer covers
+this single-action case.  Since PR #201 each `do` in an `@test` is its own transaction, so its
 writes commit between statements and it passes.)  #202's retry cap is a
-temporary conflict with the first goal, but it should stay until step 3.
+temporary conflict with the first goal, but it stays through step 3 until
+step 4 provides suspension.
 Without it, a wait can hang the node.  The lock may be held by a participant
 transaction on this node, which releases it only when its originator's
 `Commit` or `Abort` arrives, and an originator in the retry loop may process
 no network messages at all: with no participants to abort, it awaits nothing
 but its backoff.  #202's comment on `retry_backoff` notes this case.  The cap
-turns the hang into a failure after about 200ms of backoff.  Processing
-messages during the backoff would avoid the hang, but that is waiting in
-place, which can deadlock as shown above.  Step 3 removes the cap for waits,
-because a parked originator leaves the loop free to process the release.
+limits cumulative backoff to about 200ms, excluding evaluation, RPCs and
+participant cleanup; it does not bound elapsed command time.  The restricted
+RPC dispatcher would still defer ordinary commits/aborts that release locks.
+Serving them recursively during backoff can deadlock as shown above.  Keep
+the existing backoff behavior until step 4 lets the originator suspend while
+the loop processes the release.
 
 **Step 3: build the loop so that step 4 fits into it.**  Five choices matter:
 
@@ -358,16 +364,18 @@ because a parked originator leaves the loop free to process the release.
   race: the holder can release the contended key during that cleanup,
   before the originator registers to wait for it.  Step 4 replaces all of it
   with suspension that keeps the locks.  So until step 4 an older originator
-  can still give up under sustained contention, as today.  The retry bound
-  is short, so the loop stalls only briefly.  (An earlier version of this
-  design had originators park and restart in step 3; it was dropped when
+  can still give up under sustained contention, as today.  The bound limits
+  retries and backoff, not execution or cleanup latency.  (An earlier version
+  of this design had originators park and restart in step 3; it was dropped when
   planning #28, because step 4 deletes it.)
 
-The loop itself stays the same in step 4; only its handlers change, from
-running an action to completion to spawning it.
+The inbox, dispatcher, persistent reply mailboxes and command entry point
+survive step 4.  Handlers spawn actions instead of running them to completion;
+splitting the Manager's borrowing methods around awaits remains substantial
+work, even though temporary pumps, replay and wait retries can be deleted.
 
-**Step 4: make execution suspendable.**  The runtime becomes the
-single-threaded one described in "How actions share the `Manager`", actions
+**Step 4: make execution suspendable.**  Using the single-threaded runtime
+validated in step 3 (see "How actions share the `Manager`"), actions
 run as `spawn_local` tasks holding a `ManagerHandle`, and the `Manager`'s
 awaiting methods are split around their awaits.  A park becomes a wait on a
 lock-grant channel, and a remote call becomes a wait on its reply channel with
@@ -422,10 +430,12 @@ comments on `MAX_WAIT_DIE_RETRIES` already do.
   `Manager`, reached only through a `ManagerHandle`; the state machine deserves
   a closer look if a table of continuations turns out to be needed for other
   reasons, such as persisting them.
-- **libp2p on one thread.**  To confirm when step 4 is built: that
-  `.with_tokio()` needs no change on a single-threaded runtime, and whether
-  libp2p's work competes with interpretation enough to need the `LocalSet` on
-  a thread of its own.
+- **libp2p on one thread.**  Validate in #28 slice B that `.with_tokio()`
+  works in the intended current-thread runtime with a `LocalSet`, exercising
+  TCP, WebSocket and cascading callbacks.  This is pending evidence, not a
+  consequence of choosing `LocalSet`.  Reassess with suspended actions in
+  step 4 whether libp2p's work competes with interpretation enough to need
+  the `LocalSet` on a thread of its own.
 - **Abort of a suspended action.**  What the action is told, and how its
   partial state is discarded.
 - **Results that arrive later.**  Once a REPL command or a GUI action can

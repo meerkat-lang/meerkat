@@ -144,10 +144,22 @@ fn remote_url_map(import_urls: &[String]) -> HashMap<String, String> {
         .collect()
 }
 
-#[tokio::main]
-pub async fn main() -> Result<(), Box<dyn Error>> {
+pub fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
+    // Slice E moves blocking REPL input to its own thread. Until then keep
+    // the legacy clients' worker threads so readline cannot stop the swarm.
+    let mut builder = if args.server {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    builder
+        .enable_all()
+        .build()?
+        .block_on(tokio::task::LocalSet::new().run_until(run(args)))
+}
 
+async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     // Intercept normal node execution to run the transitive
     // lock-group test client. Only compiled in debug builds;
     // the flag does not exist in release binaries.
@@ -480,85 +492,10 @@ async fn run_server(
 
     println!("Server running, press Ctrl+C to stop...");
 
-    let mut last_keepalive = tokio::time::Instant::now();
-    loop {
-        // Wake what is parked on locks released with no dispatcher to hand the
-        // keys to, e.g. by a `LockRequest` served inline while
-        // `send_and_await_reply` pumped events during the last iteration
-        manager.wake_freed().await;
-
-        manager.complete_code_updates().await;
-
-        // Periodically reassure parked waiters (wait-die wait) that they are
-        // still queued, so their reply timeout never fires while we hold them.
-        if last_keepalive.elapsed() >= meerkat_lib::runtime::limits::KEEPALIVE_INTERVAL {
-            manager.keepalive_waiters().await;
-            last_keepalive = tokio::time::Instant::now();
-        }
-        let event = manager.try_recv_event();
-        if let Some(NetworkEvent::MessageReceived { msg, peer }) = event {
-            match msg {
-                MeerkatMessage::UpdateServiceRequest {
-                    request_id,
-                    txn_id,
-                    service_name,
-                    source,
-                    reply_to,
-                } => {
-                    manager
-                        .apply_service_update(
-                            peer,
-                            request_id,
-                            txn_id,
-                            &service_name,
-                            &source,
-                            reply_to,
-                        )
-                        .await;
-                }
-                msg @ (MeerkatMessage::LookupRequest { .. }
-                | MeerkatMessage::ActionRequest { .. }
-                | MeerkatMessage::Commit { .. }
-                | MeerkatMessage::Abort { .. }
-                | MeerkatMessage::LockRequest { .. }
-                | MeerkatMessage::ServiceCodeRequest { .. }) => {
-                    manager.serve_request(msg).await;
-                }
-                // #24: reactive messages are handled inline, never queued
-                msg @ (MeerkatMessage::RequestUpdates { .. } | MeerkatMessage::Update { .. }) => {
-                    manager.serve_reactive(msg).await;
-                }
-                // #39: a client is requesting a .mkt file by path. Validate,
-                // safely resolve the path against the served base directory,
-                // read that file, and reply with its whole source so the client
-                // can process it (services and any imports) through the normal
-                // program-loading path. Returning the requested file (not the
-                // server's own program) lets a client run code distinct from
-                // the server, which is the point of the web client.
-                MeerkatMessage::Ping { .. }
-                | MeerkatMessage::Pong { .. }
-                | MeerkatMessage::Announce { .. }
-                | MeerkatMessage::Transaction { .. }
-                | MeerkatMessage::Propagation { .. }
-                | MeerkatMessage::LookupResponse { .. }
-                | MeerkatMessage::LookupError { .. }
-                | MeerkatMessage::ActionResponse { .. }
-                | MeerkatMessage::CommitResponse { .. }
-                | MeerkatMessage::AbortResponse { .. }
-                // `LockResponse` is a reply routed back to an
-                // originator via the oneshot reply table. It is not
-                // directly handled by a server's message loop.
-                | MeerkatMessage::LockResponse { .. }
-                // #39: code responses are client-bound replies, not seen at the server.
-                | MeerkatMessage::ServiceCodeResponse { .. }
-                | MeerkatMessage::ServiceCodeError { .. }
-                | MeerkatMessage::UpdateServiceResponse { .. }
-                | MeerkatMessage::WaitParked { .. } => {}
-            }
-        }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    }
+    meerkat_lib::runtime::driver::Runtime::new(manager)
+        .run()
+        .await;
+    Ok(())
 }
 
 async fn run_client(

@@ -155,7 +155,9 @@ handler; in #213 it spawns the command as a task. A command record holds
 only its session identity and result destination; there is no table of
 parked attempts. The running attempt is checked out into the existing
 `RunningTransaction`, registered by id; keep the running registry and
-nested reservation hand-back.
+nested reservation hand-back. Slice B provides the shared command entry point;
+slice E moves frontend and server bootstrap callers onto it. Until then,
+`init_server_services` still runs before the runtime takes over reception.
 
 Originators keep `execute_transaction`'s bounded retry (#202): on `WaitOn`
 or `WaitDieAbort` before the commit decision, clean up, back off briefly
@@ -215,6 +217,17 @@ held phase. Maintenance is also serviced during nested RPC waits.
 
 ### 6. Frontends and shutdown
 
+Slice E implements the shutdown contract below. Slice B's `RuntimeHandle::stop`
+only stops dispatch at a command boundary and rejects unstarted commands; it is
+for callers whose peers have finished their protocol work, not server shutdown.
+It must neither abort a participant awaiting its originator's decision nor
+cancel queued outbound replies. The swarm retains its existing detached
+lifetime until E adds protocol draining and network teardown; B stops only its
+timer and inbox forwarder. Returning from B's `run` does not guarantee send
+completion; the caller's executor must keep running. E must cover parked
+participants, deferred requests,
+and sends still queued, dialing or writing before releasing network resources.
+
 Keep rustyline/history/prompt handling on a dedicated input thread. Send raw
 input to the runtime so interning, parsing and execution have one owner. Return
 parse-incomplete/prompt and output events to the frontend; use a terminal-safe
@@ -239,6 +252,18 @@ Queued commands that have not started can be removed with one terminal
 result each. Finish in-flight cleanup/commit paths before normal
 shutdown; do not claim recovery from a forced process exit. Record a separate
 decision if existing CLI signal conventions require different behavior.
+
+Slice B's current-thread transport tests establish that libp2p works with the
+native executor inside a `LocalSet`; they do not exercise suspended local action
+tasks, which #213 introduces with `spawn_local`. Blocking served-file reads
+(#253) and long synchronous evaluations can now stall the swarm on that thread;
+record this limit in B's final review. Maintenance still wakes every five seconds
+without waiters; arming only while needed is an optional slice D simplification.
+
+The slice B reviewer also observed `diamond_topology` fail during a startup RPC
+once in four branch runs and once in five runs on main (`6d955b3`). Track that
+separately from #28 if reproduced; those counts are reviewer evidence, not a
+confirmed diagnosis. The existing `cascade_lock_wait` diagnostic remains #244.
 
 ## Risky interleavings to test first
 
@@ -312,8 +337,8 @@ In addition to each slice's tests, the final review must demonstrate:
    Slice W, not #28's final review, adds browser smoke evidence: loading via
    WebSocket, a pushed render update without polling, a click invoking an
    action, and a queued click while another RPC is pending.
-7. Shutdown closes frontend/result channels, resolves queued commands and
-   completes protocol cleanup, including parked participants, without
+7. After slice E, shutdown closes frontend/result channels, resolves queued
+   commands and completes protocol cleanup, including parked participants, without
    dropping an active transaction future. No owned background task survives
    an explicitly shut-down runtime in an embedding test.
 

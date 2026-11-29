@@ -4,6 +4,7 @@
 //! type definitions, and semantic analysis modules
 
 pub mod ast;
+pub mod driver;
 pub mod env;
 pub mod graphs;
 pub mod html;

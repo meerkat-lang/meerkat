@@ -97,6 +97,9 @@ suspended tasks need replies while the loop is busy.
 This preserves the order observed at ingress, not send order across separate
 network streams. Tests must establish the intended receipt order explicitly,
 using injected inbox events or acknowledgements/barriers at the receiver.
+Task 12's two delivery tests sent their `Update` and reply as separate
+network messages; #308 makes them inject the delivery first. Slice A relies
+on them only after that lands.
 
 Use one persistent per-request mailbox for `WaitParked` and the terminal
 response; the terminal response completes and removes the registration.
@@ -302,7 +305,7 @@ update work lands. Keep refactoring and behavioral changes reviewable.
 | C: originator parking | `execute_transaction`, operation records, `wait_queue`/wake scheduling; adapt top-level statement/test drivers | The lost-wakeup cases above; older originator waits beyond the former budget and succeeds; remote effects from discarded attempts are aborted; die retries remain bounded independently; bindings/session clock advance only on successful commit. |
 | D: update lifecycle (after sequential-update E2) | `update.rs`, `apply_service_update`, `await_first_values`, `completing_updates` | Local update lock/initializer waits discard all state before restart; no restart after installation; inherited-ID forwarding behavior retained; admission accounting, keepalives and first-value deadlines correct in all phases. |
 | E: CLI frontends | `meerkat/src/main.rs`, `repl.rs`; client/watch/bootstrap adapters | Server with interactive input serves subscriptions, lock/action requests and code updates while a line is incomplete; watches update without Enter; session order survives a park; EOF/shutdown contract. |
-| F: cleanup and completion | Remove obsolete production loops, adapt tests/docs, reconcile issue checklists | Full regression evidence below; removal audit; explicit accounting of retained #213 scaffolding and unrelated failures. |
+| F: cleanup and completion | Remove obsolete production loops, except the browser adapter's loop and the library entry points it uses, which stay until W; adapt tests/docs, reconcile issue checklists | Full regression evidence below; removal audit; explicit accounting of retained #213 scaffolding and unrelated failures. |
 | W: browser frontend | `meerkat-wasm/src/lib.rs` | Browser commands and rendering work without manager polling or borrow retries; the browser smoke evidence below. Follows B; not required to close #28. |
 
 Order: #307 → A → B → C. D follows C and sequential-update E2; CLI slice E

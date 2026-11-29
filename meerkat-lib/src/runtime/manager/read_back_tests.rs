@@ -4,7 +4,7 @@ use crate::net::{ClockEntry, NodeType};
 use crate::runtime::txn::VarLock;
 use crate::runtime::{parser::parse_string, Node};
 use futures::future::join_all;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 async fn node(name: &str) -> (Manager, Address) {
     node_with(&format!("service {name} {{ var x = 0; var y = 0; }}")).await
@@ -634,6 +634,95 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
         Value::Int { val: 100 },
         "the delivery must have arrived during the computation"
     );
+}
+
+/// A request to a peer that never answers, so only injected events reply
+async fn silent_request(m: &mut Manager, address: &Address, request_id: u64) -> MeerkatMessage {
+    let reply_to = m.local_reply_addr().await;
+    let request = MeerkatMessage::LookupRequest {
+        request_id,
+        service: "s".into(),
+        member: "x".into(),
+        reply_to,
+        txn_id: None,
+    };
+    let waited = m.send_and_await_reply(address.clone(), request, request_id, "timed out".into());
+    tokio::time::timeout(Duration::from_secs(5), waited)
+        .await
+        .expect("the reply was lost")
+        .unwrap()
+}
+
+fn reply_event(msg: MeerkatMessage) -> NetworkEvent {
+    NetworkEvent::MessageReceived {
+        peer: "peer".into(),
+        msg,
+    }
+}
+
+fn terminal(request_id: u64) -> MeerkatMessage {
+    MeerkatMessage::LookupError {
+        request_id,
+        error: format!("terminal reply to {request_id}"),
+    }
+}
+
+/// A `WaitParked` keepalive and the terminal reply, both queued when the
+/// waiter next dispatches, reach the waiter: the keepalive leaves the
+/// request's mailbox registered, and the terminal reply removes it (#307)
+#[tokio::test]
+async fn keepalive_and_reply_in_one_dispatch_pass_reach_the_waiter() {
+    let (mut m, _) = node("a").await;
+    let (_silent, address) = listening().await;
+    let queue = inbox(&mut m);
+    for msg in [
+        MeerkatMessage::WaitParked { request_id: 307 },
+        terminal(307),
+    ] {
+        queue.send(reply_event(msg)).unwrap();
+    }
+    let reply = silent_request(&mut m, &address, 307).await;
+    assert!(matches!(
+        reply,
+        MeerkatMessage::LookupError {
+            request_id: 307,
+            ..
+        }
+    ));
+    assert!(m.pending_replies.is_empty());
+}
+
+/// An outer request's keepalive and terminal reply that arrive while its
+/// waiter is suspended in a nested wait stay in the outer request's mailbox
+/// for when the outer waiter resumes (#307)
+#[tokio::test]
+async fn outer_reply_during_a_nested_wait_waits_in_its_mailbox() {
+    let (mut m, _) = node("a").await;
+    let (_silent, address) = listening().await;
+    let (outer, mut outer_mailbox) = mpsc::unbounded_channel();
+    m.pending_replies.insert(1, outer);
+    let queue = inbox(&mut m);
+    for msg in [
+        MeerkatMessage::WaitParked { request_id: 1 },
+        terminal(1),
+        terminal(2),
+    ] {
+        queue.send(reply_event(msg)).unwrap();
+    }
+    let inner = silent_request(&mut m, &address, 2).await;
+    assert!(matches!(
+        inner,
+        MeerkatMessage::LookupError { request_id: 2, .. }
+    ));
+    assert!(matches!(
+        outer_mailbox.try_recv(),
+        Ok(MeerkatMessage::WaitParked { request_id: 1 })
+    ));
+    assert!(matches!(
+        outer_mailbox.try_recv(),
+        Ok(MeerkatMessage::LookupError { request_id: 1, .. })
+    ));
+    assert!(m.pending_replies.is_empty());
 }
 
 #[test]
@@ -1353,7 +1442,7 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
     b.assign(b_svc, x, Value::Int { val: 1 }, &mut holder)
         .unwrap();
     let (parked_tx, parked_rx) = oneshot::channel();
-    let (ack_tx, ack_rx) = oneshot::channel();
+    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
     let (release_tx, mut release_rx) = oneshot::channel();
     let b_server = async {
         let mut inject = Some((parked_tx, ack_tx));
@@ -1387,7 +1476,7 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
     let observer = async {
         let tid = parked_rx.await.unwrap();
         assert!(matches!(
-            ack_rx.await.unwrap(),
+            ack_rx.recv().await.unwrap(),
             MeerkatMessage::AbortResponse { request_id: 9002 }
         ));
         assert!(running.check(&tid).is_err());

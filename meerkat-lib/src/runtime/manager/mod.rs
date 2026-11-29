@@ -29,7 +29,7 @@ use crate::runtime::txn::{
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 
 /// How many times an originator re-runs a transaction that died or was told
 /// to wait before giving up.
@@ -349,8 +349,10 @@ pub struct Manager {
     pub remote_services: HashMap<Symbol, Address>,
     /// Network actor for distributed communication
     pub network: Option<NetworkActor>,
-    /// Pending reply channels keyed by request_id
-    pub pending_replies: HashMap<u64, oneshot::Sender<MeerkatMessage>>,
+    /// The mailbox of each request awaiting a reply, keyed by request id. It
+    /// receives every `WaitParked` keepalive and then the terminal reply, which
+    /// removes it, so a keepalive never leaves the request unregistered (#307)
+    pub pending_replies: HashMap<u64, mpsc::UnboundedSender<MeerkatMessage>>,
     /// Requests received during an RPC, to serve after its caller finishes.
     deferred_events: VecDeque<NetworkEvent>,
     running: RunningTransactions,
@@ -2776,8 +2778,13 @@ impl Manager {
                             | MeerkatMessage::Update { .. } => None,
                         };
                         if let Some(request_id) = rid {
-                            if let Some(tx) = self.pending_replies.remove(&request_id) {
-                                let _ = tx.send(other);
+                            let mailbox = if matches!(other, MeerkatMessage::WaitParked { .. }) {
+                                self.pending_replies.get(&request_id).cloned()
+                            } else {
+                                self.pending_replies.remove(&request_id)
+                            };
+                            if let Some(mailbox) = mailbox {
+                                let _ = mailbox.send(other);
                             }
                         }
                     }
@@ -2876,8 +2883,8 @@ impl Manager {
             return Err(EvalError::LocalDispatchFailed(e));
         }
 
-        // Register oneshot channel for this request
-        let (tx, mut rx) = oneshot::channel::<MeerkatMessage>();
+        // Register this request's mailbox; the terminal reply removes it
+        let (tx, mut rx) = mpsc::unbounded_channel::<MeerkatMessage>();
         self.pending_replies.insert(request_id, tx);
         let mut last_keepalive = web_time::Instant::now();
 
@@ -2901,21 +2908,18 @@ impl Manager {
                 }
                 tokio::select! {
                     biased;
-                    result = &mut rx => {
+                    result = rx.recv() => {
                         match result {
                             // Owner parked our request (wait-die wait): it is
-                            // alive and still queued, so reset the timeout,
-                            // re-register a fresh reply channel, and keep waiting.
-                            Ok(MeerkatMessage::WaitParked { .. }) => {
-                                let (ntx, nrx) = oneshot::channel::<MeerkatMessage>();
-                                self.pending_replies.insert(request_id, ntx);
-                                rx = nrx;
+                            // alive and still queued, so reset the timeout and
+                            // keep waiting on the same mailbox.
+                            Some(MeerkatMessage::WaitParked { .. }) => {
                                 timeout
                                     .as_mut()
                                     .reset(tokio::time::Instant::now() + REPLY_TIMEOUT);
                             }
-                            Ok(msg) => return Ok(msg),
-                            Err(_) => {
+                            Some(msg) => return Ok(msg),
+                            None => {
                                 return Err(EvalError::LocalDispatchFailed(
                                     "Reply channel closed".to_string(),
                                 ))
@@ -2958,16 +2962,13 @@ impl Manager {
                         .fuse();
 
                 futures::select! {
-                    result = (&mut rx).fuse() => {
+                    result = rx.recv().fuse() => {
                         match result {
-                            Ok(MeerkatMessage::WaitParked { .. }) => {
-                                let (ntx, nrx) = oneshot::channel::<MeerkatMessage>();
-                                self.pending_replies.insert(request_id, ntx);
-                                rx = nrx;
+                            Some(MeerkatMessage::WaitParked { .. }) => {
                                 remaining_ms = REPLY_TIMEOUT.as_millis() as i64;
                             }
-                            Ok(msg) => return Ok(msg),
-                            Err(_) => {
+                            Some(msg) => return Ok(msg),
+                            None => {
                                 return Err(EvalError::LocalDispatchFailed(
                                     "Reply channel closed".to_string(),
                                 ))

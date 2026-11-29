@@ -4,7 +4,7 @@ use crate::net::{ClockEntry, NodeType};
 use crate::runtime::txn::VarLock;
 use crate::runtime::{parser::parse_string, Node};
 use futures::future::join_all;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 async fn node(name: &str) -> (Manager, Address) {
     node_with(&format!("service {name} {{ var x = 0; var y = 0; }}")).await
@@ -634,6 +634,184 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
         Value::Int { val: 100 },
         "the delivery must have arrived during the computation"
     );
+}
+
+/// Send request `request_id` to `address`, a peer that never answers, so
+/// only events the test injects reply, and wait for the reply
+async fn await_silent(
+    m: &mut Manager,
+    address: &Address,
+    request_id: u64,
+) -> Result<MeerkatMessage, EvalError> {
+    let reply_to = m.local_reply_addr().await;
+    let request = MeerkatMessage::LookupRequest {
+        request_id,
+        service: "s".into(),
+        member: "x".into(),
+        reply_to,
+        txn_id: None,
+    };
+    m.send_and_await_reply(address.clone(), request, request_id, "timed out".into())
+        .await
+}
+
+/// `await_silent`, expecting a reply well before the reply timeout
+async fn silent_request(m: &mut Manager, address: &Address, request_id: u64) -> MeerkatMessage {
+    tokio::time::timeout(Duration::from_secs(5), await_silent(m, address, request_id))
+        .await
+        .expect("the reply was lost")
+        .unwrap()
+}
+
+fn reply_event(msg: MeerkatMessage) -> NetworkEvent {
+    NetworkEvent::MessageReceived {
+        peer: "peer".into(),
+        msg,
+    }
+}
+
+fn terminal(request_id: u64) -> MeerkatMessage {
+    MeerkatMessage::LookupError {
+        request_id,
+        error: format!("terminal reply to {request_id}"),
+    }
+}
+
+/// `WaitParked` keepalives and the terminal reply, all queued when the
+/// waiter next dispatches, reach the waiter: each keepalive leaves the
+/// request's mailbox registered, and the terminal reply removes it (#307)
+#[tokio::test]
+async fn keepalives_and_reply_in_one_dispatch_pass_reach_the_waiter() {
+    let (mut m, _) = node("a").await;
+    let (_silent, address) = listening().await;
+    let queue = inbox(&mut m);
+    let keepalive = || MeerkatMessage::WaitParked { request_id: 307 };
+    for msg in [keepalive(), keepalive(), keepalive(), terminal(307)] {
+        queue.send(reply_event(msg)).unwrap();
+    }
+    let reply = silent_request(&mut m, &address, 307).await;
+    assert!(matches!(
+        reply,
+        MeerkatMessage::LookupError {
+            request_id: 307,
+            ..
+        }
+    ));
+    assert!(m.pending_replies.is_empty());
+}
+
+/// An outer request resumes after a nested callback: while A waits on its
+/// request to B, it serves a lock request whose lock group cascades to C,
+/// and waits on C. B's keepalive and terminal reply for the outer request
+/// arrive during that inner wait. When the inner wait ends, the outer
+/// request returns B's reply rather than timing out (#307)
+#[tokio::test]
+async fn outer_request_resumes_with_a_reply_that_arrived_during_a_nested_wait() {
+    let (mut m, _) = node("a").await;
+    let (_b, b_address) = listening().await;
+    let (mut c, c_address) = listening().await;
+    import(&mut m, "c", &c_address);
+    let queue = inbox(&mut m);
+    // From the allocator the inner request uses, so the two cannot collide
+    let outer_id = Manager::next_request_id();
+    let txn_id = TxnId::new(m.node_id);
+    let group = LockGroup {
+        service_level_lock: false,
+        reads: HashSet::new(),
+        writes: HashSet::from(["x".into()]),
+    };
+    // Queued before the outer request is sent, so its first dispatch serves it
+    let callback = MeerkatMessage::LockRequest {
+        request_id: Manager::next_request_id(),
+        txn_id: txn_id.clone(),
+        services: HashMap::from([("c".into(), group)]),
+        reply_to: b_address.0.clone(),
+    };
+    queue.send(reply_event(callback)).unwrap();
+    let script = async {
+        let MeerkatMessage::LockRequest { request_id, .. } = receive(&mut c).await else {
+            panic!("expected the cascaded lock request")
+        };
+        assert_ne!(request_id, outer_id);
+        // During the inner wait: the outer request's keepalive and reply, then
+        // the inner reply that ends the inner wait
+        let inner_reply = MeerkatMessage::LockResponse {
+            request_id,
+            txn_id: txn_id.clone(),
+            success: true,
+            error: None,
+        };
+        let keepalive = MeerkatMessage::WaitParked {
+            request_id: outer_id,
+        };
+        for msg in [keepalive, terminal(outer_id), inner_reply] {
+            queue.send(reply_event(msg)).unwrap();
+        }
+        std::future::pending::<()>().await;
+    };
+    let outer = tokio::select! {
+        reply = silent_request(&mut m, &b_address, outer_id) => reply,
+        _ = script => unreachable!(),
+    };
+    let MeerkatMessage::LookupError { request_id, .. } = outer else {
+        panic!("expected the outer request's reply, got {outer:?}")
+    };
+    assert_eq!(request_id, outer_id);
+    assert!(m.pending_replies.is_empty());
+    assert!(
+        m.pending_txns.contains_key(&txn_id),
+        "the callback's cascaded lock request ran"
+    );
+}
+
+/// A keepalive extends only its own request's deadline, by the reply timeout
+/// from when it arrives: keepalives for another request do not. Timing out
+/// removes the registration, and late or duplicate replies afterwards leave
+/// no state
+#[tokio::test(start_paused = true)]
+async fn keepalives_extend_only_their_own_request_and_timeout_cleans_up() {
+    let (mut m, _) = node("a").await;
+    let (_silent, address) = listening().await;
+    let queue = inbox(&mut m);
+    let feeder = queue.clone();
+    let start = tokio::time::Instant::now();
+    tokio::spawn(async move {
+        for second in 1..=30 {
+            tokio::time::sleep_until(start + Duration::from_secs(second)).await;
+            // Another request's keepalive every second, and our own once
+            let mut msgs = vec![MeerkatMessage::WaitParked { request_id: 999 }];
+            if second == 10 {
+                msgs.push(MeerkatMessage::WaitParked { request_id: 5 });
+            }
+            for msg in msgs {
+                if feeder.send(reply_event(msg)).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let result = await_silent(&mut m, &address, 5).await;
+    let elapsed = start.elapsed();
+    assert!(
+        matches!(&result, Err(EvalError::LocalDispatchFailed(msg)) if msg == "timed out"),
+        "{result:?}"
+    );
+    let deadline = Duration::from_secs(10) + REPLY_TIMEOUT;
+    assert!(
+        elapsed >= deadline && elapsed < deadline + Duration::from_secs(1),
+        "timed out after {elapsed:?}, expected {deadline:?} after our only keepalive"
+    );
+    assert!(m.pending_replies.is_empty());
+
+    for msg in [
+        terminal(5),
+        terminal(5),
+        MeerkatMessage::WaitParked { request_id: 5 },
+    ] {
+        queue.send(reply_event(msg)).unwrap();
+    }
+    m.dispatch_network_events().await;
+    assert!(m.pending_replies.is_empty());
 }
 
 #[test]
@@ -1353,7 +1531,7 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
     b.assign(b_svc, x, Value::Int { val: 1 }, &mut holder)
         .unwrap();
     let (parked_tx, parked_rx) = oneshot::channel();
-    let (ack_tx, ack_rx) = oneshot::channel();
+    let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
     let (release_tx, mut release_rx) = oneshot::channel();
     let b_server = async {
         let mut inject = Some((parked_tx, ack_tx));
@@ -1387,7 +1565,7 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
     let observer = async {
         let tid = parked_rx.await.unwrap();
         assert!(matches!(
-            ack_rx.await.unwrap(),
+            ack_rx.recv().await.unwrap(),
             MeerkatMessage::AbortResponse { request_id: 9002 }
         ));
         assert!(running.check(&tid).is_err());

@@ -814,6 +814,53 @@ async fn keepalives_extend_only_their_own_request_and_timeout_cleans_up() {
     assert!(m.pending_replies.is_empty());
 }
 
+/// A reply that reached the inbox but was not yet routed when its request's
+/// deadline passed is returned, not dropped; a keepalive found that way keeps
+/// the request waiting for a later reply
+#[tokio::test]
+async fn reply_in_the_inbox_at_the_deadline_is_not_lost() {
+    let (mut m, _) = node("a").await;
+    let (_silent, address) = listening().await;
+    let queue = inbox(&mut m);
+    for keepalive_first in [false, true] {
+        let id = Manager::next_request_id();
+        let reply_to = m.local_reply_addr().await;
+        let request = MeerkatMessage::LookupRequest {
+            request_id: id,
+            service: "s".into(),
+            member: "x".into(),
+            reply_to,
+            txn_id: None,
+        };
+        let mut wait = m
+            .send_request(address.clone(), request, id, "timed out".into())
+            .await
+            .unwrap();
+        wait.deadline = TimerInstant::now() - Duration::from_millis(1);
+        if keepalive_first {
+            queue
+                .send(reply_event(MeerkatMessage::WaitParked { request_id: id }))
+                .unwrap();
+            let later = queue.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                later.send(reply_event(terminal(id))).unwrap();
+            });
+        } else {
+            queue.send(reply_event(terminal(id))).unwrap();
+        }
+        let reply = tokio::time::timeout(Duration::from_secs(5), m.serve_until(&mut wait))
+            .await
+            .expect("the wait ended")
+            .expect("the queued reply, not a timeout");
+        let MeerkatMessage::LookupError { request_id, .. } = reply else {
+            panic!("expected the request's reply, got {reply:?}")
+        };
+        assert_eq!(request_id, id);
+        assert!(m.pending_replies.is_empty());
+    }
+}
+
 #[test]
 fn registration_lifecycle() {
     let running = RunningTransactions::default();

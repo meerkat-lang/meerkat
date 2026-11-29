@@ -91,6 +91,11 @@ async fn sleep_until(at: TimerInstant) {
     // Send-bounded eval path. Safe: wasm is single-threaded.
     #[cfg(target_arch = "wasm32")]
     {
+        // A browser timer fires through a callback even at 0 ms, and a select
+        // that recreates it on each pass could put a passed deadline off
+        if TimerInstant::now() >= at {
+            return;
+        }
         let ms = at
             .saturating_duration_since(TimerInstant::now())
             .as_millis();
@@ -133,6 +138,24 @@ impl ReplyWait {
                 }
             }
         }
+    }
+
+    /// The terminal reply already in the mailbox, if any, without waiting;
+    /// a keepalive found on the way moves the deadline, as in `reply`
+    fn take_queued(&mut self) -> Option<MeerkatMessage> {
+        while let Ok(msg) = self.mailbox.try_recv() {
+            match msg {
+                MeerkatMessage::WaitParked { .. } => {
+                    self.deadline = TimerInstant::now() + REPLY_TIMEOUT;
+                }
+                msg => return Some(msg),
+            }
+        }
+        None
+    }
+
+    fn expired(&self) -> bool {
+        TimerInstant::now() >= self.deadline
     }
 }
 
@@ -2986,17 +3009,22 @@ impl Manager {
     /// timer together, and handles what arrived afterwards. #213 removes it,
     /// when a suspended caller awaits `wait.reply()` with the `Manager` released
     async fn serve_until(&mut self, wait: &mut ReplyWait) -> Result<MeerkatMessage, EvalError> {
+        enum Woke {
+            Reply(Result<MeerkatMessage, EvalError>),
+            Keepalive,
+            Event(NetworkEvent),
+        }
         let mut keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
         loop {
             let net = self.network.as_mut().ok_or_else(|| {
                 EvalError::LocalDispatchFailed("No network layer available".to_string())
             })?;
-            let event = tokio::select! {
+            let woke = tokio::select! {
                 biased;
-                reply = wait.reply() => return reply,
-                () = sleep_until(keepalive_due) => None,
+                reply = wait.reply() => Woke::Reply(reply),
+                () = sleep_until(keepalive_due) => Woke::Keepalive,
                 event = net.recv_event() => match event {
-                    Some(event) => Some(event),
+                    Some(event) => Woke::Event(event),
                     None => {
                         return Err(EvalError::LocalDispatchFailed(
                             "The network layer shut down".to_string(),
@@ -3004,13 +3032,29 @@ impl Manager {
                     }
                 },
             };
-            match event {
-                Some(event) => {
+            match woke {
+                Woke::Reply(Ok(reply)) => return Ok(reply),
+                Woke::Reply(Err(error)) if !wait.expired() => return Err(error),
+                Woke::Reply(Err(timeout)) => {
+                    // The reply, or a keepalive, may be in the inbox and not
+                    // yet routed to the mailbox: route what is there first
+                    self.dispatch_network_events().await;
+                    if let Some(reply) = wait.take_queued() {
+                        return Ok(reply);
+                    }
+                    if wait.expired() {
+                        return Err(timeout);
+                    }
+                }
+                Woke::Event(event) => {
+                    // Settle held updates whose deadline passed before this
+                    // event, which could otherwise satisfy them late
+                    self.complete_code_updates().await;
                     self.dispatch_event(event, false).await;
                     // Any others that arrived meanwhile, then maintenance
                     self.dispatch_network_events().await;
                 }
-                None => {
+                Woke::Keepalive => {
                     self.keepalive_waiters().await;
                     self.complete_code_updates().await;
                     keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;

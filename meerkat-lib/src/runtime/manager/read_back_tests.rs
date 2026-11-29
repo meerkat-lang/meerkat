@@ -4,6 +4,7 @@ use crate::net::{ClockEntry, NodeType};
 use crate::runtime::txn::VarLock;
 use crate::runtime::{parser::parse_string, Node};
 use futures::future::join_all;
+use tokio::sync::mpsc;
 
 async fn node(name: &str) -> (Manager, Address) {
     node_with(&format!("service {name} {{ var x = 0; var y = 0; }}")).await
@@ -37,6 +38,47 @@ fn wire_int(
         codec::encode_value(&Value::Int { val }, interner).unwrap(),
         codec::encode_clock(&VClock::from([(key, counter)]), interner),
     )
+}
+
+/// Put a channel the test writes to in front of `manager`'s network inbox,
+/// still forwarding everything the network receives. Each network message
+/// travels on its own stream, so two messages can arrive in either order; a
+/// test that needs a delivery enqueued before a reply injects it here first
+fn inbox(manager: &mut Manager) -> mpsc::UnboundedSender<NetworkEvent> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let net = manager.network.as_mut().unwrap();
+    let mut received = std::mem::replace(&mut net.event_rx, receiver);
+    let forward = sender.clone();
+    tokio::spawn(async move {
+        while let Some(event) = received.recv().await {
+            if forward.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    sender
+}
+
+/// The `Update` a scripted owner of `r` sends `listener` for a newer `r.s`
+fn delivery(
+    interner: &mut Interner,
+    listener: (&str, &str),
+    val: i32,
+    counter: u64,
+) -> NetworkEvent {
+    let (value, clock) = wire_int(interner, "s", val, counter);
+    NetworkEvent::MessageReceived {
+        peer: "owner".into(),
+        msg: MeerkatMessage::Update {
+            listener_service: listener.0.into(),
+            listener_def: listener.1.into(),
+            source_service: "r".into(),
+            member: "s".into(),
+            value,
+            clock,
+            sources: Some(vec![("r".into(), "s".into())]),
+        },
+    }
 }
 
 async fn node_with(source: &str) -> (Manager, Address) {
@@ -377,6 +419,7 @@ async fn delivery_during_initialization_does_not_fail_its_batch() {
         .get_mut(&y)
         .unwrap()
         .vector_clock = VClock::from([((r, s), 1)]);
+    let updates = inbox(&mut m);
     let script = async {
         let mut interner = Interner::new();
         loop {
@@ -388,17 +431,10 @@ async fn delivery_during_initialization_does_not_fail_its_batch() {
                     ..
                 } => {
                     if member == "r" {
-                        let (value, clock) = wire_int(&mut interner, "s", 2, 2);
-                        let update = MeerkatMessage::Update {
-                            listener_service: "mid".into(),
-                            listener_def: "y".into(),
-                            source_service: "r".into(),
-                            member: "s".into(),
-                            value,
-                            clock,
-                            sources: Some(vec![("r".into(), "s".into())]),
-                        };
-                        send(&mut owner, &reply_to, update).await;
+                        // Enqueued before the reply is even sent
+                        updates
+                            .send(delivery(&mut interner, ("mid", "y"), 2, 2))
+                            .unwrap();
                     }
                     let (val, counter) = if member == "r" { (10, 1) } else { (2, 2) };
                     let (value, clock) = wire_int(&mut interner, &member, val, counter);
@@ -548,6 +584,7 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
     .await;
     let [q, b, t] = ["q", "b", "t"].map(|n| a.interner.insert(n));
     let mut txn = Transaction::new(TxnId::new(a.node_id));
+    let updates = inbox(&mut a);
     let script = async {
         let mut interner = Interner::new();
         for member in ["s", "r", "s"] {
@@ -562,22 +599,11 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
             };
             assert_eq!(asked, member);
             if member == "r" {
-                // A newer `r.s` committed elsewhere reaches `b` first
-                let (value, clock) = wire_int(&mut interner, "s", 100, 2);
-                send(
-                    &mut owner,
-                    &reply_to,
-                    MeerkatMessage::Update {
-                        listener_service: "q".into(),
-                        listener_def: "b".into(),
-                        source_service: "r".into(),
-                        member: "s".into(),
-                        value,
-                        clock,
-                        sources: Some(vec![("r".into(), "s".into())]),
-                    },
-                )
-                .await;
+                // A newer `r.s` committed elsewhere reaches `b` first: enqueued
+                // before the reply is even sent
+                updates
+                    .send(delivery(&mut interner, ("q", "b"), 100, 2))
+                    .unwrap();
             }
             let (value, clock) = if member == "s" {
                 wire_int(&mut interner, "s", 1, 1)

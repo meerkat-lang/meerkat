@@ -10,7 +10,7 @@ use meerkat_lib::runtime::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use meerkat_lib::runtime::interpreter::EvalError;
 use meerkat_lib::runtime::manager::InputState;
 use meerkat_lib::runtime::parser::parse_string;
-use meerkat_lib::runtime::txn::{TxnId, VClock, VarLock};
+use meerkat_lib::runtime::txn::{Transaction, TxnId, VClock, VarLock};
 use meerkat_lib::runtime::{Interner, Manager, Node};
 use std::collections::{HashMap, HashSet};
 
@@ -946,4 +946,69 @@ async fn test_initialization_pairs_a_computed_def_with_its_own_clock() {
         .unwrap();
     let n2 = m.interner.insert("n2");
     assert_eq!(m.services[&n2].vars[&a].value, Value::Int { val: 11 });
+}
+
+/// A `for` loop is one transaction: each write invalidates the defs computed
+/// from it, two levels down, so the reads after it follow the write.
+#[tokio::test]
+async fn test_writes_in_a_loop_refresh_memoised_defs() {
+    let (mut m, blocks) = setup(
+        "service s { var x = 0; pub def y = x + 1; pub def z = y * 2; }
+         @test(s) {
+             for i in 1..4 {
+                 assert(z == x * 2 + 2);
+                 x = i;
+                 assert(y == i + 1);
+                 assert(z == i * 2 + 2);
+             }
+         }",
+    )
+    .await;
+    let s = m.interner.insert("s");
+    m.execute_test_block(s, &blocks[0].1).await.unwrap();
+}
+
+/// A def read twice in one transaction is computed once: the second read is
+/// served from the transaction's memo, without reading its remote input again.
+/// The input is moved to an unreachable node between the reads, so a second
+/// computation would fail.
+#[tokio::test]
+async fn test_memoised_def_is_not_computed_again() {
+    let (mut m, _) = setup(
+        "service rmt { var b = 100; pub def gb = b; }
+         service q { pub def z = rmt.gb + 1; }",
+    )
+    .await;
+    let [rmt, q, z] = ["rmt", "q", "z"].map(|n| m.interner.insert(n));
+    let mut txn = Transaction::new(TxnId::new(m.node_id));
+    let first = m.lookup(z, q, Some(&mut txn)).await.unwrap();
+    m.remote_services.insert(
+        rmt,
+        meerkat_lib::net::Address::new("/ip4/127.0.0.1/tcp/1/p2p/12D3KooWTest"),
+    );
+    let second = m.lookup(z, q, Some(&mut txn)).await.unwrap();
+    assert_eq!(
+        (first, second),
+        (Value::Int { val: 101 }, Value::Int { val: 101 })
+    );
+}
+
+/// Invalidating a memoised def forgets its value, not what it was computed
+/// from: an input read only through the def stays in the commit stamp.
+#[tokio::test]
+async fn test_invalidated_def_leaves_its_inputs_in_the_commit_stamp() {
+    let (mut m, blocks) = setup(
+        "service s { var u = 0; var v = 0; var out = 0; pub def y = u + v; }
+         @test(s) { u = 1; v = 2; }
+         @test(s) { for i in 0..1 { let before = y; u = 5; out = y + before; } }",
+    )
+    .await;
+    let [s, u, v, out] = ["s", "u", "v", "out"].map(|n| m.interner.insert(n));
+    for (_, stmts) in &blocks {
+        m.execute_test_block(s, stmts).await.unwrap();
+    }
+    let state = &m.services[&s].vars[&out];
+    assert_eq!(state.value, Value::Int { val: 10 });
+    assert_eq!(state.vector_clock.get(&(s, v)), Some(&1));
+    assert_eq!(state.vector_clock.get(&(s, u)), Some(&2));
 }

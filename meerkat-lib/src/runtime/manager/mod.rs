@@ -1448,7 +1448,7 @@ impl Manager {
                     Some(Sources::from([(service, member)])),
                 ));
             }
-            if let Some(cached) = t.read_cache.get(&key) {
+            if let Some(cached) = t.read_cache.get(&key).or_else(|| t.computed.get(&key)) {
                 return Ok(cached.clone());
             }
             if !t.locked.contains(&key) {
@@ -1456,7 +1456,9 @@ impl Manager {
                 t.locked.insert(key.clone());
             }
             if let Some(code) = self.def_code(service, member) {
-                return self.compute_on_read((service, member), &code, t).await;
+                let entry = self.compute_on_read((service, member), &code, t).await?;
+                t.computed.insert(key, entry.clone());
+                return Ok(entry);
             }
             let entry = self.stored_entry(service, member)?;
             t.read_cache.insert(key, entry.clone());
@@ -1563,7 +1565,7 @@ impl Manager {
                     return Some(pair);
                 }
                 let key = (self.service_net_id_for_name(owner), member);
-                if let Some(pair) = txn.read_cache.get(&key) {
+                if let Some(pair) = txn.read_cache.get(&key).or_else(|| txn.computed.get(&key)) {
                     return Some(pair.clone());
                 }
                 if self.remote_services.contains_key(&owner) {
@@ -1587,8 +1589,9 @@ impl Manager {
             .map(|fields| fields.iter().map(|f| f.name).collect())
     }
 
-    /// Lock an existing action target, upgrading a read lock if necessary.
-    fn lock_action_target(
+    /// Prepare to write an existing action target: lock it, upgrading a read
+    /// lock if necessary, and forget the defs computed from it
+    fn begin_write(
         &mut self,
         service: Symbol,
         member: Symbol,
@@ -1598,7 +1601,28 @@ impl Manager {
         self.acquire_write_lock(service, member, &txn.id, false)?;
         let key = (self.service_net_id_for_name(service), member);
         txn.locked.insert(key.clone());
+        self.invalidate(txn, key.clone());
         Ok(key)
+    }
+
+    /// Forget the defs on this node that `txn` computed from `member`, directly
+    /// or through other defs (§3a of task 12): a walk of the listeners that
+    /// evaluates nothing and cannot fail. The next read recomputes them
+    fn invalidate(&self, txn: &mut Transaction, member: (ServiceNetId, Symbol)) {
+        let mut stack = vec![member];
+        let mut seen = HashSet::new();
+        while let Some(key) = stack.pop() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            txn.computed.remove(&key);
+            if let Some(listeners) = self
+                .service_name_for_net_id(&key.0)
+                .and_then(|svc| self.services[&svc].listeners.get(&key.1))
+            {
+                stack.extend(listeners.iter().cloned());
+            }
+        }
     }
 
     /// Stage an assignment until commit. Later reads in this transaction
@@ -1610,7 +1634,7 @@ impl Manager {
         value: Value,
         txn: &mut Transaction,
     ) -> Result<(), EvalError> {
-        let key = self.lock_action_target(service_name, var_name, txn)?;
+        let key = self.begin_write(service_name, var_name, txn)?;
         txn.written.insert(key, BufferedWrite::Set(value));
         Ok(())
     }
@@ -1678,7 +1702,7 @@ impl Manager {
     ) -> Result<(), EvalError> {
         use std::collections::hash_map::Entry;
 
-        let key = self.lock_action_target(service_name, table_name, txn)?;
+        let key = self.begin_write(service_name, table_name, txn)?;
         match txn.written.entry(key) {
             Entry::Occupied(mut entry) => {
                 if let BufferedWrite::Set(Value::List { vals }) | BufferedWrite::Append(vals) =
@@ -3336,6 +3360,10 @@ impl Manager {
         // and stop here if a parked run already completed it (`composed_done`)
         let mut claim = None;
         if let Some(t) = txn.as_deref_mut() {
+            // The action may write, on another node, what a def here was
+            // computed from, so forget them all (§3b of task 12). A replay
+            // that skips the action forgets them just the same
+            t.computed.clear();
             let seq = t.composed_seq;
             t.composed_seq += 1;
             let call = ComposedCall {
@@ -4249,11 +4277,17 @@ impl Manager {
 
     /// Check out existing participant state or start a fresh attempt. All
     /// pre-commit execution uses the same owner/registration lifetime.
+    ///
+    /// Participant state forgets its computed defs (§3c of task 12): while it
+    /// waited here, the transaction may have written their inputs on other
+    /// nodes, and only this event reaches the participant. Defs computed only
+    /// from this node's members could stay, but cost no round trip to redo.
     pub(crate) fn checkout_transaction(&mut self, tid: TxnId) -> RunningTransaction {
-        let txn = self
+        let mut txn = self
             .pending_txns
             .remove(&tid)
             .unwrap_or_else(|| Transaction::new(tid));
+        txn.computed.clear();
         self.running.checkout(txn)
     }
 

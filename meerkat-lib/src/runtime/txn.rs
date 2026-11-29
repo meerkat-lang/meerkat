@@ -322,9 +322,14 @@ pub struct Transaction {
     /// Services this transaction currently holds a whole-service lock on
     pub service_locked: HashSet<ServiceNetId>,
     /// Read snapshots of vars keyed by (service, member). Local reads reuse the
-    /// pair; a def is computed on every read. Initialization also records
-    /// remote pairs without skipping later RPCs.
+    /// pair. Initialization also records remote pairs without skipping later
+    /// RPCs. The commit stamp joins their clocks.
     pub read_cache: HashMap<(ServiceNetId, Symbol), ReadEntry>,
+    /// The defs computed on read, memoised until something they were computed
+    /// from may change: a local write to an input, a composed action, or the
+    /// transaction's return to a participant. Not part of the commit stamp:
+    /// what each was computed from is recorded on its own
+    pub(crate) computed: HashMap<(ServiceNetId, Symbol), ReadEntry>,
     /// Values written by this transaction, keyed by (service, variable),
     /// buffered and applied only on successful commit (so a failed
     /// transaction leaves no partial writes)
@@ -383,6 +388,7 @@ impl Transaction {
             locked: HashSet::new(),
             service_locked: HashSet::new(),
             read_cache: HashMap::new(),
+            computed: HashMap::new(),
             written: HashMap::new(),
             participants: HashSet::new(),
             participant_history: VClock::new(),

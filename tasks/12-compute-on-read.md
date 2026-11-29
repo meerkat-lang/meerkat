@@ -81,8 +81,9 @@ Inside a transaction, when the member is a def (`service.defs.contains_key`):
    replace the def's *expression* while this transaction is evaluating and
    memoising it. Locking dependencies protects the inputs; this protects the
    definition.
-2. Serve from `txn.read_cache` if present (see §3 on what invalidates it).
-3. Otherwise recompute it (§2), insert the result into `txn.read_cache` with
+2. Serve from `txn.computed`, the transaction's memo of computed defs, if
+   present (see §3 on what invalidates it).
+3. Otherwise recompute it (§2), insert the result into `txn.computed` with
    the clock and Sources of §1a, and return it.
 
 Once #293 lands, a def is never in `txn.written`, because an action cannot
@@ -122,9 +123,10 @@ the reads this evaluation made:
   receipt; for this transaction's buffered write, no clock and its own name
   as a Source;
 - an input the evaluation did not read, such as one in a branch not taken,
-  contributes the pair this transaction read earlier, if any (`read_cache`,
-  which keeps remote pairs only during initialization); else a local one
-  contributes its current state (`vars[member].entry()`);
+  contributes the pair this transaction read or computed earlier, if any
+  (`read_cache`, which keeps remote pairs only during initialization, or
+  `computed`); else a local one contributes its current state
+  (`vars[member].entry()`);
 - a remote input neither read contributes no clock and makes the receipt's
   Sources unknown, without a network read. Do not use a `dep_cache` delivery
   for it: a delivery would give known Sources with a clock unrelated to
@@ -151,9 +153,9 @@ computed def's reads are recorded on their own: a local var's snapshot in
 (`remote_lookup`). An unread input cannot affect the value, so its clock would
 only make the stamp larger than the reads require, and a later batch check
 would then wait for history the value never used. So `transaction_history`
-does not join a def's receipt; once §3 memoises defs in `read_cache`, it skips
-their entries. The receipt includes unread inputs only to agree with the def's
-static Sources, as above.
+does not join a def's receipt, and §3 memoises defs apart from `read_cache`.
+The receipt includes unread inputs only to agree with the def's static
+Sources, as above.
 
 The receipt is consumed in two places:
 
@@ -212,8 +214,8 @@ of the work and each part of it is load-bearing:
   while this recompute awaits a remote read cannot leak its inputs into it, and
   there is nothing to save and restore.
 
-  Memoisation is not lost: `lookup` serves from `txn.read_cache` (§3), which is
-  the transactional cache and does carry locks.
+  Memoisation is not lost: `lookup` serves from `txn.computed` (§3), which is
+  transactional and rests on the locks its reads took.
 - Distinguish two kinds of error from a recompute:
   - **An evaluation error** (a runtime error in the def's code) **aborts** the
     transaction. This holds even when the def has a stored value: a def whose
@@ -236,7 +238,7 @@ Inside a transaction, then, a cross-service dependency is **always** read from
 its owner under the shared transaction id. `remote_lookup` pre-registers the
 owner in `txn.participants`, so `Commit`/`Abort` releases the read lock it takes.
 `remote_lookup` does not cache the value outside initialization; the def's own
-`read_cache` entry is what saves the round trip on a second read.
+memo entry is what saves the round trip on a second read.
 
 ### 3. Memoisation and invalidation
 
@@ -255,19 +257,19 @@ writes, broken by the very cache that makes pull affordable.
 
 Two rules apply to every invalidation below:
 
-- **Only memoised def entries are removed.** A var's `read_cache` entry is a
-  snapshot held under a read lock; removing it would not make a later read more
-  current, and buffered writes live in `txn.written`, which invalidation never
-  touches.
-- **Removing an entry forgets no read.** `transaction_history`
-  (`manager/mod.rs:1539`) skips def entries in `read_cache` (§1a): the reads a
-  def was computed from are recorded on their own, so removing its entry
-  leaves them in the commit stamp.
+- **Only memoised defs are removed.** They live in `txn.computed`, apart from
+  the var snapshots in `read_cache`. A var's snapshot is held under a read
+  lock; removing it would not make a later read more current, and buffered
+  writes live in `txn.written`, which invalidation never touches.
+- **Removing an entry forgets no read.** `transaction_history` joins
+  `read_cache`, not `computed` (§1a): the reads a def was computed from are
+  recorded on their own, so removing its entry leaves them in the commit
+  stamp.
 
 #### 3a. Invalidate on local write
 
 `assign` and `append_table_row`, inside a transaction, must **remove from
-`txn.read_cache` every def transitively downstream of the member they wrote**,
+`txn.computed` every def transitively downstream of the member they wrote**,
 after buffering the write. Both are synchronous since #294 and only buffer;
 the walk keeps them that way.
 
@@ -315,25 +317,34 @@ downstream of them. Do that as a separate change, from the existing field,
 not with a new protocol.
 
 This transaction's own buffered writes cannot be evicted: since #294 they live
-only in `txn.written`, which `lookup` checks before `read_cache`, and
-invalidation removes def entries only. Test 7 keeps that true.
+only in `txn.written`, which `lookup` checks before its caches, and
+invalidation removes memoised defs only. Test 7 keeps that true.
+
+Clear the memo where `remote_action` claims the action's dispatch position,
+before it sends: that one place covers both the original dispatch and a
+replay that skips a completed one, and nothing reads under the transaction
+until the action returns.
 
 #### 3c. A participant invalidates on its own requests
 
 §3a and §3b both run on the node that writes or composes, and neither can reach
-a **participant's** `pending_txns[tid].read_cache`. That cache has the mirror
+a **participant's** `pending_txns[tid].computed`. That memo has the mirror
 problem: with `def b.y = a.x` on B and the transaction originating at A, A reads
 `b.y`, writes `x`, reads `b.y` again — and B serves the `y` it memoised from the
 pre-write `x`.
 
 A participant can only act on the one event it sees, so: **when a request
-arrives under a transaction id already in `pending_txns`, invalidate before
-running it.** At the top of `execute_action_participant` and
-`remote_read_participant`, in the branch where the transaction came out of the
-map rather than being freshly created, seed §3a's walk with every memoised def
-whose `graphs.cross_deps` are non-empty. Locally derived defs stay: their inputs
-are on this node, read-locked by this transaction, and this node's own writes
-already invalidate through §3a.
+arrives under a transaction id already in `pending_txns`, forget the memo
+before running it.** `checkout_transaction`, which every such request goes
+through, clears `computed`. Defs derived only from this node's members could
+stay, since their inputs are read-locked by this transaction and this node's
+own writes invalidate them through §3a, but recomputing them costs no round
+trip, so keeping them is not worth a walk.
+
+A parked participant action needs nothing more: its replay checks the
+transaction out again, so it starts with an empty memo, and anything it
+memoises reflects the composed actions the parked run completed, whose
+effects are already buffered on the other nodes.
 
 That is sufficient whenever the writer is another *participant* — its buffered
 write is in its own `pending_txns` entry and the forced re-read finds it.
@@ -683,8 +694,8 @@ those two hooks in place.
    updated value on the second read. This is the test for §3b. Include the
    transitive form (`def y = remote.x`, `def z = y + 1`, read `z` first), and
    check that var snapshots and the transaction's accumulated history survive
-   the clearing. Repeat it with a participant that parks and replays, so the
-   replayed run clears memoised defs where the original did.
+   the clearing. (A participant that parks and replays starts its replay with
+   an empty memo, §3c, so the replay needs no case of its own.)
 7. **New — a composed action does not evict this transaction's own writes.**
    Write a local member, compose an action, then read that member back; it must
    still be the buffered value. Since #294 this holds by construction; the test

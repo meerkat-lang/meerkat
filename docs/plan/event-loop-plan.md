@@ -13,8 +13,9 @@ A node accepts input and network events through one runtime dispatcher.
 An idle REPL continues serving subscriptions and code updates. A local
 originator that encounters a lock wait discards its attempt, returns control
 to the dispatcher, and restarts when the lock changes. Waiting no longer
-fails because a retry budget ran out. Server, watch, REPL and browser clients
-use the same dispatch policy.
+fails because a retry budget ran out. Server, watch and REPL clients use the
+same dispatch policy. Slice W later integrates the browser frontend; it is
+not required to close #28.
 
 This is step 3 of the design. An executing action still owns `&mut Manager`
 across its remote calls. During those calls the existing limited set of
@@ -87,18 +88,24 @@ dispatcher routes them by request id to the waiter's registration, as
 network ingress in #28. In step 3 a reply cannot queue behind the action
 waiting for it, because that action's RPC pump is what drains the inbox, and
 a nested pump routes an outer request's reply the same way. One inbox keeps
-arrival order between a reply and the deliveries and callbacks received
+enqueue order between a reply and the deliveries and callbacks received
 before it, which task 12's delivery-during-computation and
 delivery-during-initialization tests rely on; two delivery paths would need
 a drain rule to restore it. Revisit a separate registry in #213 only if
 suspended tasks need replies while the loop is busy.
 
+This preserves the order observed at ingress, not send order across separate
+network streams. Tests must establish the intended receipt order explicitly,
+using injected inbox events or acknowledgements/barriers at the receiver.
+
 Use one persistent per-request mailbox for `WaitParked` and the terminal
 response; the terminal response completes and removes the registration.
 Today a `WaitParked` consumes the one-shot, and the waiter re-registers only
-when its own loop runs again, so a final reply arriving while that waiter is
-inside a nested RPC wait is dropped (#307). Fix that first, on its own, with
-a back-to-back keepalive/final-reply test during a nested wait.
+when its own loop runs again. If one dispatch pass drains both the keepalive
+and final reply, the final reply is dropped even without a nested RPC (#307;
+confirmed with a deterministic dispatcher probe). A nested RPC extends the
+same vulnerable interval. Fix that first, on its own, with tests for both
+one-pass delivery and a back-to-back keepalive/final reply during a nested wait.
 
 Late replies, duplicate replies, send failure, timeout and normal completion
 must leave no registration. A guard can unregister a dropped waiter, but is
@@ -114,7 +121,7 @@ RPC deadline. Preserve existing wire messages and timeout values.
 | Registered response / `WaitParked` | Route to the request's mailbox | Route to the request's mailbox |
 | `Update`, `RequestUpdates` | Serve | Serve |
 | `ServiceCodeRequest` | Serve | Serve |
-| `UpdateServiceRequest` | Serve, or park it as an operation on a local lock wait | Admit it; if it needs a lock, park it as an operation served at a boundary. Never wait in place |
+| `UpdateServiceRequest` | Attempt inline; on actual `WaitOn`, clean up and park only an originator-owned update (no supplied transaction ID). An inherited-ID update retains its contention error | Same attempt policy; schedule a parked originator-owned update at a boundary. Never wait in place or defer merely because an update acquires locks |
 | `LockRequest` | Serve or park | Preserve nested-lock handling; reject doomed/aborting transactions |
 | Lookup/action targeting a running transaction | Reject if still running | Reject promptly with the existing read-back error |
 | `Abort` targeting a running transaction | Doom and acknowledge | Doom and acknowledge immediately; owner performs cleanup |
@@ -236,12 +243,14 @@ output path for asynchronous watch updates. A partial line must not stop the
 server. Do not spawn an uninterruptible `readline` on the async worker pool and
 then wait forever for that worker at shutdown.
 
-In the browser, DOM callbacks enqueue existing action-closure commands and
+In slice W, browser DOM callbacks enqueue existing action-closure commands and
 the runtime emits render changes; remove the borrow-retry and render polling
 loops. Keep existing supported handler semantics; richer handlers are #271.
 Use the existing wasm spawn/timer facilities, with no new Tokio runtime in
 the browser. A click can be accepted while an RPC is pending, but execution
-of that command waits until a safe boundary in #28.
+of that command waits until a safe boundary under step 3's execution model.
+Until W lands, retain compatibility with the existing browser adapter through
+the shared library's entry points; closing #28 does not remove that adapter.
 
 Define EOF and shutdown explicitly: EOF exits a client REPL; on an interactive
 server it detaches input and leaves the server running. Ctrl-C at an idle
@@ -261,9 +270,10 @@ optional, for the shape of the one-attempt originator driver:
 
 - A's remote operation on B triggers a lock callback to A; A services it and
   receives its reply while the outer handler retains `&mut Manager` (A).
-- A keepalive immediately followed by the final response, both during a
-  nested wait, is never lost; an outer request stays live while an inner
-  callback waits; late replies leave no state (#307, A).
+- A keepalive immediately followed by the final response in one dispatch
+  pass is never lost. Cover a nested wait separately: an outer request stays
+  live while an inner callback waits, and its final response remains
+  available. Late replies leave no state (#307, A).
 - A queued ordinary commit remains deferred during the RPC, while an abort
   of the running transaction gets an immediate acknowledgement and cleanup
   (B).
@@ -295,11 +305,13 @@ update work lands. Keep refactoring and behavioral changes reviewable.
 | F: cleanup and completion | Remove obsolete production loops, adapt tests/docs, reconcile issue checklists | Full regression evidence below; removal audit; explicit accounting of retained #213 scaffolding and unrelated failures. |
 | W: browser frontend | `meerkat-wasm/src/lib.rs` | Browser commands and rendering work without manager polling or borrow retries; the browser smoke evidence below. Follows B; not required to close #28. |
 
-Order: #307, then A → B → C → D → E → F, with D after sequential-update E2.
-W can follow any time after B; it is a separate frontend with separate
-evidence, so #28 closes without it. Frontend adapter work can be prepared
-after B, but final integration depends on C/D. If a helper extraction is too
-small to justify a separate PR, include it with its first consumer. Do not
+Order: #307 → A → B → C. D follows C and sequential-update E2; CLI slice E
+follows C and can land before D, preserving existing update behavior until
+D lands. F follows both D and E, so completion of #28 (and then #213) still
+depends on E2, but CLI integration need not wait for it. W can follow any time
+after B; it has separate evidence and does not gate #28. Frontend adapter
+work can be prepared after B. If a helper extraction is too small to justify
+a separate PR, include it with its first consumer. Do not
 land an unused second dispatcher. A/B's compatibility entry points delegate
 to the new implementation and are removed or retained as thin library
 wrappers in F.
@@ -324,11 +336,15 @@ In addition to each slice's tests, the final review must demonstrate:
 5. RPC callback, running read-back rejection, doom/abort, lock-reservation
    ownership and participant replay tests retain their behavior. Add a nested
    wait with keepalives and a terminal reply arriving back to back.
-6. An update blocked before installation restarts cleanly, including an
-   initializer that acquired remote locks. A failure after installation
+6. An originator-owned update blocked before installation restarts cleanly,
+   including an initializer that acquired remote locks. A failure after installation
    reports committed state and never reruns its effects. A missing first
    value times out even with no incoming traffic; a later delivery completes
-   it without polling. Admission slots are released exactly once.
+   it without polling. Admission slots are released exactly once. Test an
+   incoming update with no transaction ID and a forwarded update with an
+   inherited ID separately: only the former parks on `WaitOn`; the latter
+   preserves its contention error. Uncontended updates still execute inline
+   during an RPC wait.
 7. Native and wasm use the same runtime policy; the library builds for wasm.
    Slice W, not #28's final review, adds browser smoke evidence: loading via
    WebSocket, a pushed render update without polling, a click invoking an

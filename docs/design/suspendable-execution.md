@@ -315,8 +315,9 @@ because a parked originator leaves the loop free to process the release.
   persistent mailbox per request, kept across `WaitParked` keepalives until
   the terminal reply (#307). A reply cannot queue behind the action waiting
   for it: until step 4 that action drains the channel while it waits (next
-  item), and in step 4 the loop itself does. One channel also keeps arrival
-  order between a reply and the deliveries and callbacks received before it.
+  item), and in step 4 the loop itself does. One channel also keeps enqueue
+  order between a reply and the deliveries and callbacks received before it;
+  this does not impose send order across separate network streams.
 - Incoming requests stay served during a remote wait, until step 4.  While an
   action runs inside the loop, nothing else handles them, and some are
   needed for its own reply: the request it sent may trigger a `LockRequest`

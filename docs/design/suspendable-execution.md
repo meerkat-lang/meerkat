@@ -1,5 +1,11 @@
 # Design for suspendable execution
 
+The [implementation plan for #28](../plan/event-loop-plan.md) maps step 3 to
+the code after task 12, proposes PR boundaries and acceptance tests, and
+reconciles the older issue checklist with this design. Its originator table
+section specifies checked-out attempt ownership during step 3; successful
+read-backs and shared access to executing transactions still wait for step 4.
+
 ## Motivation
 
 Two goals for Meerkat's runtime cannot be met by the current execution model.

@@ -1,10 +1,11 @@
 # Implementation plan: one event loop (#28)
 
-Status: proposed, 2026-11-28. Based on the code at `9e01633` (merged PR
-#305), the [suspendable-execution design](../design/suspendable-execution.md),
+Status: proposed, 2026-11-28; revised after review 2026-11-29. Based on the
+code at `90108cc` (main after PR #305), the
+[suspendable-execution design](../design/suspendable-execution.md),
 and the current discussions on [#28](https://github.com/meerkat-lang/meerkat/issues/28)
 and [#213](https://github.com/meerkat-lang/meerkat/issues/213).
-The spike and acceptance tests below are planned work, not completed evidence.
+The tests and acceptance evidence below are planned work, not completed evidence.
 
 ## Outcome and scope
 
@@ -31,8 +32,8 @@ particular polling implementation.
 
 | Area | Current implementation | Work for #28 |
 | --- | --- | --- |
-| Network input | `net/actor.rs`: the swarm already runs independently; `NetworkActor` exposes `event_rx` | Route registered replies independently of `Manager`; forward other events into the runtime inbox. Keep the existing swarm and transports. |
-| RPCs | `Manager::send_and_await_reply`: sends, registers a one-shot, pumps messages and sleeps for 10 ms | Register before sending; keep registration across keepalives; await inbox/reply/deadline readiness without polling. |
+| Network input | `net/actor.rs`: the swarm already runs independently; `NetworkActor` exposes `event_rx` | Forward every event, replies included, into the one ordered runtime inbox. Keep the existing swarm and transports. |
+| RPCs | `Manager::send_and_await_reply`: sends, registers a one-shot that a `WaitParked` consumes, pumps messages with `try_recv` and sleeps for 10 ms | Keep one registration per request until its terminal reply (#307); await inbox/reply/deadline readiness without polling. |
 | Dispatch | `dispatch_events(serve)` plus server and watch matches in `meerkat/src/main.rs` | One message classifier and handler implementation, with explicit boundary and RPC-wait modes. |
 | Originators | `execute_transaction`: action, cleanup, bounded retry and sleep | One-attempt execution plus an owned operation record that can return to the runtime scheduler. |
 | Participants | `pending_txns`, `ParkedRequest`, `wait_queue`, `wake_freed` | Reuse the lock-release wake mechanism; retain participant rollback/replay and running-transaction guards. |
@@ -80,12 +81,24 @@ remain available, but cannot compete with an attached runtime for its inbox.
 
 ### 2. Reply routing and liveness
 
-Put a small reply registry beside the network ingress, reachable without
-borrowing `Manager`. Register before submitting the send. Use one persistent
-per-request mailbox for `WaitParked` and the terminal response; the first
-terminal response completes/removes the registration. This closes the gap
-between receiving a keepalive and registering another one-shot. Registry
-access is synchronous and short; no registry lock crosses an await.
+Replies arrive through the same ordered inbox as every other event, and the
+dispatcher routes them by request id to the waiter's registration, as
+`pending_replies` does today. Do not add a separate reply path beside the
+network ingress in #28. In step 3 a reply cannot queue behind the action
+waiting for it, because that action's RPC pump is what drains the inbox, and
+a nested pump routes an outer request's reply the same way. One inbox keeps
+arrival order between a reply and the deliveries and callbacks received
+before it, which task 12's delivery-during-computation and
+delivery-during-initialization tests rely on; two delivery paths would need
+a drain rule to restore it. Revisit a separate registry in #213 only if
+suspended tasks need replies while the loop is busy.
+
+Use one persistent per-request mailbox for `WaitParked` and the terminal
+response; the terminal response completes and removes the registration.
+Today a `WaitParked` consumes the one-shot, and the waiter re-registers only
+when its own loop runs again, so a final reply arriving while that waiter is
+inside a nested RPC wait is dropped (#307). Fix that first, on its own, with
+a back-to-back keepalive/final-reply test during a nested wait.
 
 Late replies, duplicate replies, send failure, timeout and normal completion
 must leave no registration. A guard can unregister a dropped waiter, but is
@@ -94,20 +107,14 @@ Keepalives update that request's liveness using arrival time, including while
 its caller is inside a nested callback. Unrelated traffic cannot extend an
 RPC deadline. Preserve existing wire messages and timeout values.
 
-Replies bypass the runtime's ordinary event queue so a busy action cannot
-block its own response. The RPC pump must still process eligible callbacks
-already received before completing the wait; preserve task 12's tests for a
-delivery arriving during computation and initialization. Do not assume that
-separate libp2p streams establish a global message order. The spike must
-settle the exact inbox/reply drain boundary and test it explicitly.
-
 ### 3. Dispatch during remote waits
 
 | Event | At a request boundary | While awaiting an RPC |
 | --- | --- | --- |
-| Registered response / `WaitParked` | Direct to request mailbox | Direct to request mailbox |
+| Registered response / `WaitParked` | Route to the request's mailbox | Route to the request's mailbox |
 | `Update`, `RequestUpdates` | Serve | Serve |
-| `ServiceCodeRequest`, `UpdateServiceRequest` | Serve | Preserve current service policy; never wait in place on a new local lock wait |
+| `ServiceCodeRequest` | Serve | Serve |
+| `UpdateServiceRequest` | Serve, or park it as an operation on a local lock wait | Admit it; if it needs a lock, park it as an operation served at a boundary. Never wait in place |
 | `LockRequest` | Serve or park | Preserve nested-lock handling; reject doomed/aborting transactions |
 | Lookup/action targeting a running transaction | Reject if still running | Reject promptly with the existing read-back error |
 | `Abort` targeting a running transaction | Doom and acknowledge | Doom and acknowledge immediately; owner performs cleanup |
@@ -179,6 +186,12 @@ tests need this path too, not only the CLI.
 
 ### 5. Code updates and maintenance
 
+Sequence slice D after unit E2 of the
+[sequential code updates plan](sequential-code-updates-plan.md), which
+rewrites update execution with ordered steps and staged vars; D then adds
+parking to E2's attempt, or E2 defines the restart seam D uses. Do not
+restructure `update.rs` twice in parallel.
+
 Locally originated updates use the same pre-commit scheduler. Expose a typed
 attempt outcome before `apply` renders `WaitOn` as a user error. On restart,
 rebuild the update transaction from its immutable update statements, clearing
@@ -239,31 +252,32 @@ with one terminal result. Finish in-flight cleanup/commit paths before normal
 shutdown; do not claim recovery from a forced process exit. Record a separate
 decision if existing CLI signal conventions require different behavior.
 
-## Spike before the production refactor (S)
+## Risky interleavings to test first
 
-Use an isolated branch with the real TCP helpers from `read_back_tests.rs`.
-Prototype the smallest inbox/reply registry and one-attempt originator driver.
-Do not migrate the CLI or interpreter. Establish these results:
+With one inbox, reply ordering needs no spike. Write these cases as the first
+regression tests of the slice that needs them, using the real TCP helpers
+from `read_back_tests.rs` and scripted peers. A throwaway spike branch is
+optional, for the shape of the one-attempt originator driver:
 
 - A's remote operation on B triggers a lock callback to A; A services it and
-  receives its reply while the outer handler retains `&mut Manager`.
-- A keepalive immediately followed by the final response is never lost;
-  an outer request stays live while an inner callback waits. Registration
-  precedes an immediate response, and late replies leave no state.
+  receives its reply while the outer handler retains `&mut Manager` (A).
+- A keepalive immediately followed by the final response, both during a
+  nested wait, is never lost; an outer request stays live while an inner
+  callback waits; late replies leave no state (#307, A).
 - A queued ordinary commit remains deferred during the RPC, while an abort
-  of the running transaction gets an immediate acknowledgement and cleanup.
+  of the running transaction gets an immediate acknowledgement and cleanup
+  (B).
 - After an originator returns `WaitOn`, a holder releases during abort
   cleanup, before waiter insertion. The originator restarts rather than
-  sleeping forever. Exercise both release-before-insertion and release-after.
+  sleeping forever. Exercise both release-before-insertion and release-after
+  (C).
 - The existing task 12 delivery-during-computation and initialization tests
-  still exercise their intended interleavings with direct reply routing.
+  still exercise their intended interleavings (A, B).
 
 Use barriers/scripted peers to control ordering, not sleeps intended to win a
-race. Write down receiver ownership, reply-drain ordering, and any required
-API changes. If the spike requires sharing `Manager` across awaits, serving
+race. If a slice turns out to need sharing `Manager` across awaits, serving
 all requests during RPCs, or replaying originator remote effects, stop and
-revise the plan: those approaches cross the #213 boundary. Keep the regression
-tests when extracting the production slices; discard spike scaffolding.
+revise the plan: those approaches cross the #213 boundary.
 
 ## Implementation slices
 
@@ -273,14 +287,17 @@ update work lands. Keep refactoring and behavioral changes reviewable.
 
 | Slice | Change and principal files | Evidence required before merge |
 | --- | --- | --- |
-| A: reply routing | `net/actor.rs`, a small reply-registry module, `manager::send_and_await_reply`, bootstrap handoff | S's callback, immediate-response, keepalive/final-response and registration-cleanup tests; existing real TCP and import tests. Old frontend loops can still consume unhandled events. |
+| A: awaited inbox | `manager::send_and_await_reply`, `dispatch_events`, `net/actor.rs` receive API, bootstrap handoff; #307's persistent mailbox first if not already landed | Callback, keepalive/final-response and registration-cleanup tests above; no polling; existing real TCP and import tests. Old frontend loops can still consume unhandled events. |
 | B: runtime dispatch | Library runtime/inbox module; factor `dispatch_events` into one classifier; deferred queue and timer intake | Same messages handled in idle and RPC modes according to the table; deferred FIFO, no busy polling, held-update deadlines and keepalives during otherwise idle periods and nested waits. Preserve read-back/abort-cycle tests. |
-| C: originator parking | `execute_transaction`, operation records, `wait_queue`/wake scheduling; adapt top-level statement/test drivers | S's lost-wakeup cases; older originator waits beyond the former budget and succeeds; remote effects from discarded attempts are aborted; die retries remain bounded independently; bindings/session clock advance only on successful commit. |
-| D: update lifecycle | `update.rs`, `apply_service_update`, `await_first_values`, `completing_updates` | Local update lock/initializer waits discard all state before restart; no restart after installation; inherited-ID forwarding behavior retained; admission accounting, keepalives and first-value deadlines correct in all phases. |
-| E: frontend integration | `meerkat/src/main.rs`, `repl.rs`, `meerkat-wasm/src/lib.rs`; client/watch/bootstrap adapters | Server with interactive input serves subscriptions, lock/action requests and code updates while a line is incomplete; watches update without Enter; session order survives a park; browser commands/rendering work without manager polling; EOF/shutdown contract. |
-| F: cleanup and completion | Remove obsolete production loops, adapt tests/docs, reconcile issue checklists | Full regression and browser evidence below; removal audit; explicit accounting of retained #213 scaffolding and unrelated failures. |
+| C: originator parking | `execute_transaction`, operation records, `wait_queue`/wake scheduling; adapt top-level statement/test drivers | The lost-wakeup cases above; older originator waits beyond the former budget and succeeds; remote effects from discarded attempts are aborted; die retries remain bounded independently; bindings/session clock advance only on successful commit. |
+| D: update lifecycle (after sequential-update E2) | `update.rs`, `apply_service_update`, `await_first_values`, `completing_updates` | Local update lock/initializer waits discard all state before restart; no restart after installation; inherited-ID forwarding behavior retained; admission accounting, keepalives and first-value deadlines correct in all phases. |
+| E: CLI frontends | `meerkat/src/main.rs`, `repl.rs`; client/watch/bootstrap adapters | Server with interactive input serves subscriptions, lock/action requests and code updates while a line is incomplete; watches update without Enter; session order survives a park; EOF/shutdown contract. |
+| F: cleanup and completion | Remove obsolete production loops, adapt tests/docs, reconcile issue checklists | Full regression evidence below; removal audit; explicit accounting of retained #213 scaffolding and unrelated failures. |
+| W: browser frontend | `meerkat-wasm/src/lib.rs` | Browser commands and rendering work without manager polling or borrow retries; the browser smoke evidence below. Follows B; not required to close #28. |
 
-Order: S, then A → B → C → D → E → F. Frontend adapter work can be prepared
+Order: #307, then A → B → C → D → E → F, with D after sequential-update E2.
+W can follow any time after B; it is a separate frontend with separate
+evidence, so #28 closes without it. Frontend adapter work can be prepared
 after B, but final integration depends on C/D. If a helper extraction is too
 small to justify a separate PR, include it with its first consumer. Do not
 land an unused second dispatcher. A/B's compatibility entry points delegate
@@ -312,9 +329,10 @@ In addition to each slice's tests, the final review must demonstrate:
    reports committed state and never reruns its effects. A missing first
    value times out even with no incoming traffic; a later delivery completes
    it without polling. Admission slots are released exactly once.
-7. Native and wasm use the same runtime policy. Browser smoke evidence covers
-   loading via WebSocket, a pushed render update without polling, a click
-   invoking an action, and a queued click while another RPC is pending.
+7. Native and wasm use the same runtime policy; the library builds for wasm.
+   Slice W, not #28's final review, adds browser smoke evidence: loading via
+   WebSocket, a pushed render update without polling, a click invoking an
+   action, and a queued click while another RPC is pending.
 8. Shutdown closes frontend/result channels and removes parked work without
    dropping an active transaction future. No owned background task survives
    an explicitly shut-down runtime in an embedding test.
@@ -331,8 +349,8 @@ Before the final merge, run the checks in `.github/workflows/ci.yml`:
 formatting, warnings-as-errors Clippy, the wasm library check, all workspace
 tests with the existing `multiple_message` exclusion, CLI `--help`, then
 `cargo build -p meerkat` and `python3 scripts/test_mkn.py`. Also compile the
-`meerkat-wasm` crate for wasm and record the browser smoke results: the library
-check alone does not validate the frontend adapter. Use ephemeral ports in
+`meerkat-wasm` crate for wasm. Slice W records the browser smoke results: the
+library check alone does not validate the frontend adapter. Use ephemeral ports in
 new network tests. Check #244 before attributing a `cascade_lock_wait` failure
 to the change. No need to run these suites for this documentation-only plan.
 
@@ -344,7 +362,7 @@ the replacement meanings; this plan does not post changes to GitHub:
 
 | Earlier wording | Reconciled requirement |
 | --- | --- |
-| The loop delivers every reply | The background ingress delivers replies directly to registered waiters; a reply cannot queue behind its caller. |
+| The loop delivers every reply | The dispatcher routes every reply from the one ordered inbox to its request's persistent mailbox; the caller's own RPC pump drains that inbox, so a reply cannot queue behind its caller. |
 | Remove `send_and_await_reply` processing events | Remove reply polling and duplicated handlers. Retain the restricted callback pump until #213. |
 | Remove `active_txns`; reads can succeed once transactions are in a table | `active_txns` is now the running registry. Retain rejection and doom/abort handling; successful read-backs and reservation hand-back removal belong to #213. |
 | `execute_action_with_txn` retry loop | Current common driver is `execute_transaction`. Separate wait restarts from die retry accounting, including top-level statements. |
@@ -374,7 +392,7 @@ file I/O can use a worker/completion event if needed for the measured latency
 contract, but a new file-serving design is not a prerequisite to consolidate
 dispatch. Track any remaining blocking I/O explicitly at final review.
 
-The final architecture has one network ingress, one reply registry, one
+The final architecture has one ordered inbox, one reply routing table, one
 runtime message policy and one lock-release scheduling path. #213 removes
 the restricted RPC pump, originator abort-and-restart, participant replay and
 nested reservation hand-back. Name #213 beside retained scaffolding so it is

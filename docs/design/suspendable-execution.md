@@ -2,9 +2,7 @@
 
 The [implementation plan for #28](../plan/event-loop-plan.md) maps step 3 to
 the code after task 12, proposes PR boundaries and acceptance tests, and
-reconciles the older issue checklist with this design. Its originator table
-section specifies checked-out attempt ownership during step 3; successful
-read-backs and shared access to executing transactions still wait for step 4.
+reconciles the older issue checklist with this design.
 
 ## Motivation
 
@@ -312,15 +310,13 @@ because a parked originator leaves the loop free to process the release.
   source over another, can be had with a second channel if ever needed.  An
   actor framework (#28's other suggestion) gives the same shape with more
   machinery than this needs.
-- Network replies bypass the loop.  The network actor delivers each reply
-  directly to its request's `pending_replies` channel, instead of
-  `send_and_await_reply` finding it among the events it processes.  Those
-  channels already are a table of continuations, but today `pending_replies`
-  is a field of the `Manager`, which the network actor cannot reach, so the
-  table moves into the network actor, or into a small registry shared with
-  it; requests register there.  A reply must never queue behind the loop:
-  until step 4 an action runs to completion inside the loop, and an action
-  waiting for a reply that sits in the loop's own queue would wait forever.
+- Network replies arrive through the loop's channel, like every other event,
+  and are routed by request id to the request's `pending_replies` entry: one
+  persistent mailbox per request, kept across `WaitParked` keepalives until
+  the terminal reply (#307). A reply cannot queue behind the action waiting
+  for it: until step 4 that action drains the channel while it waits (next
+  item), and in step 4 the loop itself does. One channel also keeps arrival
+  order between a reply and the deliveries and callbacks received before it.
 - Incoming requests stay served during a remote wait, until step 4.  While an
   action runs inside the loop, nothing else handles them, and some are
   needed for its own reply: the request it sent may trigger a `LockRequest`
@@ -344,11 +340,14 @@ because a parked originator leaves the loop free to process the release.
   onto B, which composes back onto A under the same transaction id) therefore
   still fails promptly.  Serving that callback waits for step 4, when the
   loop runs while A's action waits.
-- Originator transactions should live in a table while they run, keyed by id,
-  like `pending_txns`.  Task 12 registers running transactions by id so it
-  can reject read-backs and accept aborts into them (#300); the table holds
-  the transaction itself.  It does not let a read-back be served, though,
-  which waits for step 4 (see "Cleanup").
+- Originators are scheduled from a table of operation records, like
+  `pending_txns`: the action, its environment, its age and current attempt
+  id, and where its result goes, which survive a park.  The attempt itself
+  stays checked out as a `RunningTransaction` while it runs, registered by id
+  so it can reject read-backs and accept aborts into it (#300).  Neither lets
+  a read-back be served, which waits for step 4 (see "Cleanup"), when the
+  table holds the transaction itself and suspended actions reach it through
+  the handle.
 - An originator that must wait should park and restart, not replay.  On
   `WaitOn` it does what #202's retry does: it aborts its participants,
   releases its locks and discards its buffers.  Then, instead of sleeping and

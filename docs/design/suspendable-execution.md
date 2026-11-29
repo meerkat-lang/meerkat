@@ -418,6 +418,9 @@ to the new.
   The die retry stays: that is wait-die itself.
 - `send_and_await_reply` serving incoming requests while it waits, from
   step 3.  The loop itself runs during the wait now, so it serves them.
+- A local update's wait for its first values on the caller's stack, which
+  keeps the `Manager` borrowed and serves the dispatcher in place after
+  commit, kept through step 3.  A suspended command waits for them instead.
 
 The itemised checklists, with the names of functions, constants and tests, are
 on #28 for step 3 and on #213 for step 4.  Code that is scaffolding for a later

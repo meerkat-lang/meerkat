@@ -406,6 +406,7 @@ dispatch. Track any remaining blocking I/O explicitly at final review.
 
 The final architecture has one ordered inbox, one reply routing table, one
 runtime message policy and one lock-release scheduling path. #213 removes
-the restricted RPC pump, the bounded originator retry, participant replay and
-nested reservation hand-back. Name #213 beside retained scaffolding so it is
+the restricted RPC pump, the bounded originator retry, the local first-value
+wait on the caller's stack, participant replay and nested reservation
+hand-back. Name #213 beside retained scaffolding so it is
 not mistaken for the final suspension design.

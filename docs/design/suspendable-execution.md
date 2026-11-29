@@ -87,8 +87,10 @@ of waiting on it.
 
 The first goal does not strictly need suspension.  An older transaction only
 has to wait without failing, and parking plus replay already does that for
-participants.  Originators can park too once there is an event loop for them
-to park in, though they restart rather than replay (see step 3).
+participants.  Originators could park too once there is an event loop, by
+restarting rather than replaying, but step 4 would delete that, so step 3
+keeps their bounded retry and step 4 lets them wait by suspending (see step
+3).
 
 The second goal does need it.  In principle replay could do this too: park at
 every remote call, and re-run the action from the start when each reply
@@ -110,8 +112,10 @@ continuation is data in a table.  This is closer to #28's description of a
 table of continuations, but it means rewriting the evaluator and executor.
 
 We propose the first.  The interpreter's contact with the `Manager` is narrow:
-`lookup`, `assign`, a few reads of `services`, the service name and id
-conversions, and `reactive_cache`.  Changing that part is mostly mechanical.
+`lookup`, `assign`, a few reads of `services`, and the service name and id
+conversions.  Changing that part is mostly mechanical, and can be done
+before step 4, behind the handle described next, implemented for now by
+`&mut Manager`.
 
 The real work is in the `Manager` methods that await while holding `&mut self`:
 `send_and_await_reply`, remote `lookup`, `remote_action`,
@@ -223,9 +227,9 @@ by Dustin Juliano; see the discussion on #28 and #213.
 
 State that assumes one action runs at a time also has to change:
 
-- `reactive_cache` is a single field on the `Manager`, saved and restored
-  around nested recomputes.  Interleaved actions would overwrite each other's
-  caches, so it has to move into each execution's own context.
+- Per-action evaluation state must live in each execution's context, not on
+  the `Manager`.  This already holds: #217 removed `reactive_cache`, and
+  task 12's frames of reads and memo of computed defs live on `Transaction`.
 - `execute_action_participant` takes its transaction out of `pending_txns`
   while it runs.  An `Abort` that arrives while the action is suspended would
   not find it.  The transaction has to stay addressable, with the running
@@ -341,40 +345,23 @@ because a parked originator leaves the loop free to process the release.
   onto B, which composes back onto A under the same transaction id) therefore
   still fails promptly.  Serving that callback waits for step 4, when the
   loop runs while A's action waits.
-- Originators are scheduled from a table of operation records, like
-  `pending_txns`: the action, its environment, its age and current attempt
-  id, and where its result goes, which survive a park.  The attempt itself
-  stays checked out as a `RunningTransaction` while it runs, registered by id
-  so it can reject read-backs and accept aborts into it (#300).  Neither lets
-  a read-back be served, which waits for step 4 (see "Cleanup"), when the
-  table holds the transaction itself and suspended actions reach it through
+- The loop starts every local command through one function, which runs it to
+  completion in step 3 and spawns it in step 4.  The command's running
+  attempt stays checked out as a `RunningTransaction`, registered by id so
+  it can reject read-backs and accept aborts into it (#300).  That does not
+  let a read-back be served, which waits for step 4 (see "Cleanup"), when
+  the transaction lives in a table and suspended actions reach it through
   the handle.
-- An originator that must wait should park and restart, not replay.  On
-  `WaitOn` it does what #202's retry does: it aborts its participants,
-  releases its locks and discards its buffers.  Then, instead of sleeping and
-  trying again, it checks the contended key once more and, with no `await` in
-  between, either parks on `wait_queue` under it or, if the key freed during
-  the cleanup, restarts at once.  The cleanup awaits the participants' abort
-  acknowledgements, so the holder can release the key in that window, and
-  `release_locks` records a freed key only when something is already parked
-  on it: parking after that release would never be woken.  Either way, the
-  restart runs the action again from its first statement as a new attempt
-  (`TxnId::retry`) with the same timestamp.  A wait counts against no retry
-  cap, so an older transaction never fails because it waited.
-
-  Replaying the way a participant does would need more than the table.  A
-  waiting originator may already have sent composed actions, whose
-  participants hold its writes buffered under the transaction id, and a
-  replay would send them again.  Preventing that means carrying #209's
-  rollback and position records over to `execute_action_with_txn`, only for
-  step 4 to delete them.  Restarting needs none of that, because aborting the
-  participants discards what they hold.
-
-  Restarting has two costs.  The new attempt redoes the work of the old one.
-  And a parked originator holds no locks, so a younger transaction can take
-  one it gave up and make it wait again.  It keeps its timestamp, so it
-  still never dies, and step 4 removes both costs: a suspended originator
-  keeps its locks and resumes where it stopped.
+- Originators keep #202's bounded retry in step 3; they do not park.
+  Parking would mean restarting the action after aborting its participants,
+  releasing its locks and discarding its buffers, and closing a lost-wakeup
+  race: the holder can release the contended key during that cleanup,
+  before the originator registers to wait for it.  Step 4 replaces all of it
+  with suspension that keeps the locks.  So until step 4 an older originator
+  can still give up under sustained contention, as today.  The retry bound
+  is short, so the loop stalls only briefly.  (An earlier version of this
+  design had originators park and restart in step 3; it was dropped when
+  planning #28, because step 4 deletes it.)
 
 The loop itself stays the same in step 4; only its handlers change, from
 running an action to completion to spawning it.
@@ -395,12 +382,8 @@ is part of that step, not follow-up work.  Otherwise the runtime ends up with
 two mechanisms for the same thing, and the old one keeps constraining changes
 to the new.
 
-**After step 3**, when there is one event loop and originators park:
+**After step 3**, when there is one event loop:
 
-- #202's backoff and retry cap for a wait, which parking replaces.  The
-  abort before parking stays until step 4, and so does the restart, which
-  the lock freeing now triggers instead of a timer.  The die retry stays:
-  that is wait-die itself.
 - The separate places that handle network messages outside the loop: the
   `--watch` loop and the server loop in `main.rs`, and the REPL's lack of
   any.
@@ -422,12 +405,11 @@ to the new.
   with their tests.  Task 12's additions to it go too.
 - Task 09's re-dispatch of parked requests, which becomes waking suspended
   actions.
-- The originator's abort and restart on a wait, from step 3.  A waiting
-  originator suspends with its locks held, as a participant does.
+- #202's backoff and retry cap for a waiting originator, kept through step 3.
+  A waiting originator suspends with its locks held, as a participant does.
+  The die retry stays: that is wait-die itself.
 - `send_and_await_reply` serving incoming requests while it waits, from
   step 3.  The loop itself runs during the wait now, so it serves them.
-- `reactive_cache` as a field on the `Manager`, which moves into each
-  execution's context.
 
 The itemised checklists, with the names of functions, constants and tests, are
 on #28 for step 3 and on #213 for step 4.  Code that is scaffolding for a later

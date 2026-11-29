@@ -10,7 +10,7 @@ use meerkat_lib::runtime::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use meerkat_lib::runtime::interpreter::EvalError;
 use meerkat_lib::runtime::manager::InputState;
 use meerkat_lib::runtime::parser::parse_string;
-use meerkat_lib::runtime::txn::{TxnId, VClock, VarLock};
+use meerkat_lib::runtime::txn::{Transaction, TxnId, VClock, VarLock};
 use meerkat_lib::runtime::{Interner, Manager, Node};
 use std::collections::{HashMap, HashSet};
 
@@ -837,13 +837,14 @@ async fn test_wait_inside_a_recompute_parks_and_resumes() {
         .unwrap();
 }
 
-/// Initialization pairs each def with the Sources of its static inputs,
-/// including those of a branch not taken, and reads an earlier def's value
-/// computed under its transaction. A remote input not read leaves the Sources
-/// unknown, and an untaken input whose clock has advanced does not stop a
-/// downstream def from initializing.
+/// Initialization pairs each def, as a def computed on read is paired, with
+/// what its evaluation read, including an earlier def's pair computed under
+/// its transaction. An input of a branch not taken is not among its Sources,
+/// so its advanced clock does not stop a downstream def that reads it
+/// directly from initializing, and an unread remote input does not leave the
+/// Sources unknown.
 #[tokio::test]
-async fn test_initialization_keeps_the_sources_of_untaken_branches() {
+async fn test_initialization_pairs_defs_with_what_they_read() {
     let (mut m, blocks) = setup(
         "service s { var flag = true; var x = 1; var y = 2; }
          service rmt { var w = 0; }
@@ -853,11 +854,14 @@ async fn test_initialization_keeps_the_sources_of_untaken_branches() {
     .await;
     let [s, flag, x, y, n, a, b, rmt] =
         ["s", "flag", "x", "y", "n", "a", "b", "rmt"].map(|name| m.interner.insert(name));
-    let sources = Some(HashSet::from([(s, flag), (s, x), (s, y)]));
-    assert_eq!(m.services[&n].vars[&b].sources, sources);
+    assert_eq!(
+        m.services[&n].vars[&a].sources,
+        Some(HashSet::from([(s, flag), (s, x)]))
+    );
+    let both = Some(HashSet::from([(s, flag), (s, x), (s, y)]));
+    assert_eq!(m.services[&n].vars[&b].sources, both);
 
-    // `s.y` advances, and a new service reads it both through the untaken
-    // branch of `a` and directly
+    // `s.y` advances; `b` reads it directly, `a` not at all
     m.execute_test_block(s, &blocks[0].1).await.unwrap();
     create(
         &mut m,
@@ -867,7 +871,8 @@ async fn test_initialization_keeps_the_sources_of_untaken_branches() {
     .unwrap();
     let n2 = m.interner.insert("n2");
     assert_eq!(m.services[&n2].vars[&b].value, Value::Int { val: 4 });
-    assert_eq!(m.services[&n2].vars[&b].sources, sources);
+    assert_eq!(m.services[&n2].vars[&b].sources, both);
+    assert_eq!(m.services[&n2].vars[&a].vector_clock.get(&(s, y)), None);
 
     // A remote branch not taken
     m.services.remove(&rmt);
@@ -882,14 +887,16 @@ async fn test_initialization_keeps_the_sources_of_untaken_branches() {
     .await
     .unwrap();
     let n3 = m.interner.insert("n3");
+    let [f, v] = ["f", "v"].map(|name| m.interner.insert(name));
+    let read = Some(HashSet::from([(n3, f), (n3, v)]));
     assert_eq!(m.services[&n3].vars[&b].value, Value::Int { val: 2 });
-    assert_eq!(m.services[&n3].vars[&a].sources, None);
-    assert_eq!(m.services[&n3].vars[&b].sources, None);
+    assert_eq!(m.services[&n3].vars[&a].sources, read);
+    assert_eq!(m.services[&n3].vars[&b].sources, read);
 }
 
 /// The commit stamp covers what a transaction read. A def's input in a branch
-/// not taken cannot affect its value, so it stays out of the stamp, though
-/// the def's own pair includes it to agree with its static Sources.
+/// not taken cannot affect its value, so it stays out of the stamp, as it
+/// stays out of the def's own pair.
 #[tokio::test]
 async fn test_untaken_input_of_a_def_stays_out_of_the_commit_stamp() {
     let (mut m, blocks) = setup(
@@ -946,4 +953,93 @@ async fn test_initialization_pairs_a_computed_def_with_its_own_clock() {
         .unwrap();
     let n2 = m.interner.insert("n2");
     assert_eq!(m.services[&n2].vars[&a].value, Value::Int { val: 11 });
+}
+
+/// A `for` loop is one transaction: each write invalidates the defs computed
+/// from it, two levels down, so the reads after it follow the write.
+#[tokio::test]
+async fn test_writes_in_a_loop_refresh_memoised_defs() {
+    let (mut m, blocks) = setup(
+        "service s { var x = 0; pub def y = x + 1; pub def z = y * 2; }
+         @test(s) {
+             for i in 1..4 {
+                 assert(z == x * 2 + 2);
+                 x = i;
+                 assert(y == i + 1);
+                 assert(z == i * 2 + 2);
+             }
+         }",
+    )
+    .await;
+    let s = m.interner.insert("s");
+    m.execute_test_block(s, &blocks[0].1).await.unwrap();
+}
+
+/// A def read twice in one transaction is computed once: the second read is
+/// served from the transaction's memo, without reading its remote input again.
+/// The input is moved to an unreachable node between the reads, so a second
+/// computation would fail.
+#[tokio::test]
+async fn test_memoised_def_is_not_computed_again() {
+    let (mut m, _) = setup(
+        "service rmt { var b = 100; pub def gb = b; }
+         service q { pub def z = rmt.gb + 1; }",
+    )
+    .await;
+    let [rmt, q, z] = ["rmt", "q", "z"].map(|n| m.interner.insert(n));
+    let mut txn = Transaction::new(TxnId::new(m.node_id));
+    let first = m.lookup(z, q, Some(&mut txn)).await.unwrap();
+    m.remote_services.insert(
+        rmt,
+        meerkat_lib::net::Address::new("/ip4/127.0.0.1/tcp/1/p2p/12D3KooWTest"),
+    );
+    let second = m.lookup(z, q, Some(&mut txn)).await.unwrap();
+    assert_eq!(
+        (first, second),
+        (Value::Int { val: 101 }, Value::Int { val: 101 })
+    );
+}
+
+/// Invalidating a memoised def forgets its value, not what it was computed
+/// from: an input read only through the def stays in the commit stamp.
+#[tokio::test]
+async fn test_invalidated_def_leaves_its_inputs_in_the_commit_stamp() {
+    let (mut m, blocks) = setup(
+        "service s { var u = 0; var v = 0; var out = 0; pub def y = u + v; }
+         @test(s) { u = 1; v = 2; }
+         @test(s) { for i in 0..1 { let before = y; u = 5; out = y + before; } }",
+    )
+    .await;
+    let [s, u, v, out] = ["s", "u", "v", "out"].map(|n| m.interner.insert(n));
+    for (_, stmts) in &blocks {
+        m.execute_test_block(s, stmts).await.unwrap();
+    }
+    let state = &m.services[&s].vars[&out];
+    assert_eq!(state.value, Value::Int { val: 10 });
+    assert_eq!(state.vector_clock.get(&(s, v)), Some(&1));
+    assert_eq!(state.vector_clock.get(&(s, u)), Some(&2));
+}
+
+/// A def initialized with what it read, without the input of its untaken
+/// branch, goes on propagating correctly as the branch flips back and forth:
+/// its first propagation pairs it with all its static inputs again.
+#[tokio::test]
+async fn test_def_initialized_with_its_reads_propagates_as_its_branch_flips() {
+    let (mut m, blocks) = setup(
+        "service s { var flag = true; var x = 1; var y = 2;
+                     pub def a = if flag then x else y; pub def b = a + y; }
+         @test(s) { y = 3; } @test(s) { flag = false; } @test(s) { y = 7; }
+         @test(s) { flag = true; } @test(s) { x = 5; }",
+    )
+    .await;
+    let [s, a, b, y] = ["s", "a", "b", "y"].map(|n| m.interner.insert(n));
+    let a_sources = m.services[&s].vars[&a].sources.clone().unwrap();
+    assert!(!a_sources.contains(&(s, y)));
+    for ((_, stmts), expected) in blocks.iter().zip([4, 6, 14, 8, 12]) {
+        m.execute_test_block(s, stmts).await.unwrap();
+        assert_eq!(
+            m.lookup(b, s, None).await.unwrap(),
+            Value::Int { val: expected }
+        );
+    }
 }

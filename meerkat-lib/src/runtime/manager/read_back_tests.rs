@@ -1,6 +1,6 @@
 //! Real managers and real TCP dispatch, including recursive abort forwarding.
 use super::*;
-use crate::net::NodeType;
+use crate::net::{ClockEntry, NodeType};
 use crate::runtime::txn::VarLock;
 use crate::runtime::{parser::parse_string, Node};
 use futures::future::join_all;
@@ -9,7 +9,8 @@ async fn node(name: &str) -> (Manager, Address) {
     node_with(&format!("service {name} {{ var x = 0; var y = 0; }}")).await
 }
 
-async fn node_with(source: &str) -> (Manager, Address) {
+/// A network layer listening on an ephemeral port, with its dialable address
+async fn listening() -> (NetworkActor, Address) {
     let mut net = NetworkActor::new(NodeType::Server).await.unwrap();
     let NetworkReply::ListenSuccess { addr } = net
         .handle_command(NetworkCommand::Listen {
@@ -20,6 +21,26 @@ async fn node_with(source: &str) -> (Manager, Address) {
         panic!("listen failed")
     };
     let addr = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
+    (net, addr)
+}
+
+/// `r.<member>` as a scripted owner sends it: the value, and a clock at
+/// `counter` on that member's dimension
+fn wire_int(
+    interner: &mut Interner,
+    member: &str,
+    val: i32,
+    counter: u64,
+) -> (NetValue, Vec<ClockEntry>) {
+    let key = (interner.insert("r"), interner.insert(member));
+    (
+        codec::encode_value(&Value::Int { val }, interner).unwrap(),
+        codec::encode_clock(&VClock::from([(key, counter)]), interner),
+    )
+}
+
+async fn node_with(source: &str) -> (Manager, Address) {
+    let (net, addr) = listening().await;
     let mut node = Node::new();
     node.unified_ast = parse_string(source, &mut node.interner).unwrap();
     node.static_checks().unwrap();
@@ -199,18 +220,40 @@ fn import(reader: &mut Manager, service: &str, address: &Address) {
         .insert(symbol, Address::new(format!("{}/{service}", address.0)));
 }
 
-/// Run `stmts` on `origin` in one transaction while `peer` serves
-async fn run_with(
+/// Run `stmts` on `origin` in one transaction while `peers` serve
+async fn run_with<const N: usize>(
     origin: &mut Manager,
     service: &str,
     stmts: &[ActionStmt],
-    peer: &mut Manager,
+    peers: [&mut Manager; N],
 ) -> Result<(), EvalError> {
     let svc = origin.interner.insert(service);
     tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(5), origin.execute_action(svc, stmts)) => result.expect("whole operation exceeded 5s (reply timeout is 15s)"),
-        _ = serve(peer) => unreachable!(),
+        _ = join_all(peers.into_iter().map(serve)) => unreachable!(),
     }
+}
+
+/// `do` an action with `stmts` on `service` at `address`
+fn remote_do(address: &Address, service: &str, stmts: Vec<ActionStmt>) -> ActionStmt {
+    ActionStmt::Do(Expr::Literal {
+        val: Value::ActionClosure {
+            stmts,
+            env: vec![],
+            service_net_id: ServiceNetId(format!("{}/{service}", address.0)),
+        },
+    })
+}
+
+/// A node whose services' code is `source`, except that `remote`, at
+/// `address`, is imported: its declaration is in `source` only for the
+/// static checks and initialization
+async fn node_importing(source: &str, remote: &str, address: &Address) -> (Manager, Address) {
+    let (mut manager, own) = node_with(source).await;
+    let symbol = manager.interner.insert(remote);
+    manager.services.remove(&symbol);
+    import(&mut manager, remote, address);
+    (manager, own)
 }
 
 fn parse_action(manager: &mut Manager, body: &str) -> Vec<ActionStmt> {
@@ -238,15 +281,15 @@ fn parse_action(manager: &mut Manager, body: &str) -> Vec<ActionStmt> {
 #[tokio::test]
 async fn def_over_the_reader_is_rejected_as_a_read_back() {
     let (mut a, a_address) = node("a").await;
-    let (mut b, b_address) =
-        node_with("service a { var x = 0; } service e { pub def d = a.x + 1; }").await;
+    let (mut b, b_address) = node_importing(
+        "service a { var x = 0; } service e { pub def d = a.x + 1; }",
+        "a",
+        &a_address,
+    )
+    .await;
     import(&mut a, "e", &b_address);
     let stmts = parse_action(&mut a, "assert(e.d == 1);");
-    // `e.d` was initialized while `a` was local to its node; reads now cross
-    let a_symbol = b.interner.insert("a");
-    b.services.remove(&a_symbol);
-    import(&mut b, "a", &a_address);
-    let error = run_with(&mut a, "a", &stmts, &mut b).await.unwrap_err();
+    let error = run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap_err();
     assert!(
         matches!(&error, EvalError::RunningTransaction(m) if m.contains("read-back")),
         "{error}"
@@ -258,7 +301,7 @@ async fn def_over_the_reader_is_rejected_as_a_read_back() {
         VarLock::Unlocked
     ));
     let write = parse_action(&mut a, "x = 1;");
-    run_with(&mut a, "a", &write, &mut b).await.unwrap();
+    run_with(&mut a, "a", &write, [&mut b]).await.unwrap();
 }
 
 /// A remote def read under a transaction is computed by its owner from the
@@ -276,20 +319,295 @@ async fn remote_def_reflects_the_transaction_and_carries_its_history() {
     let [a_svc, x, e, u] = ["a", "x", "e", "u"].map(|n| a.interner.insert(n));
 
     let stmts = parse_action(&mut a, "x = e.d + 1;");
-    run_with(&mut a, "a", &stmts, &mut b).await.unwrap();
+    run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
     let state = &a.services[&a_svc].vars[&x];
     assert_eq!(state.value, Value::Int { val: 6 });
     assert_eq!(state.vector_clock.get(&(e, u)), Some(&1));
 
-    let set_u = Value::ActionClosure {
-        stmts: parse_action(&mut a, "u = 9;"),
-        env: vec![],
-        service_net_id: ServiceNetId(format!("{}/e", b_address.0)),
-    };
-    let mut stmts = vec![ActionStmt::Do(Expr::Literal { val: set_u })];
+    let mut stmts = vec![remote_do(&b_address, "e", parse_action(&mut a, "u = 9;"))];
     stmts.extend(parse_action(&mut a, "x = e.d;"));
-    run_with(&mut a, "a", &stmts, &mut b).await.unwrap();
+    run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
     assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 10 });
+}
+
+/// A remote def's owner pairs it with what its evaluation read, so the
+/// reader's commit stamp leaves out an input of a branch not taken, as it
+/// would for a local def (#304)
+#[tokio::test]
+async fn remote_def_brings_only_what_it_read_into_the_stamp() {
+    let (mut b, b_address) = node_with(
+        "service e { var flag = true; var x = 1; var y = 0; pub def d = if flag then x else y; }",
+    )
+    .await;
+    let e = b.interner.insert("e");
+    for body in ["x = 3;", "y = 2;"] {
+        let write = parse_action(&mut b, body);
+        b.execute_action(e, &write).await.unwrap();
+    }
+    let (mut a, _) = node("a").await;
+    import(&mut a, "e", &b_address);
+    let stmts = parse_action(&mut a, "x = e.d;");
+    run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
+    let [a_svc, x, e, y] = ["a", "x", "e", "y"].map(|n| a.interner.insert(n));
+    let state = &a.services[&a_svc].vars[&x];
+    assert_eq!(state.value, Value::Int { val: 3 });
+    assert_eq!(state.vector_clock.get(&(e, x)), Some(&1));
+    assert_eq!(state.vector_clock.get(&(e, y)), None);
+}
+
+/// The race a computed def's pair once had: `seed` memoises `a`, and while
+/// `b`'s initialization waits on `r.r`, a delivery advances `mid.y`, which `b`
+/// then reads directly. `a`'s pair must not hold an older sample of `mid.y`,
+/// or `b`'s batch check fails, though `a` does not read `mid.y` while `flag`
+/// is true. Reported by review of #305; the owner of `r` is scripted
+#[tokio::test]
+async fn delivery_during_initialization_does_not_fail_its_batch() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut m, _) = node_importing(
+        "service r { var s = 1; var r = 10; } service mid { pub def y = r.s; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let [r, s, mid, y, a, b] = ["r", "s", "mid", "y", "a", "b"].map(|v| m.interner.insert(v));
+    m.services
+        .get_mut(&mid)
+        .unwrap()
+        .vars
+        .get_mut(&y)
+        .unwrap()
+        .vector_clock = VClock::from([((r, s), 1)]);
+    let script = async {
+        let mut interner = Interner::new();
+        loop {
+            match receive(&mut owner).await {
+                MeerkatMessage::LookupRequest {
+                    request_id,
+                    member,
+                    reply_to,
+                    ..
+                } => {
+                    if member == "r" {
+                        let (value, clock) = wire_int(&mut interner, "s", 2, 2);
+                        let update = MeerkatMessage::Update {
+                            listener_service: "mid".into(),
+                            listener_def: "y".into(),
+                            source_service: "r".into(),
+                            member: "s".into(),
+                            value,
+                            clock,
+                            sources: Some(vec![("r".into(), "s".into())]),
+                        };
+                        send(&mut owner, &reply_to, update).await;
+                    }
+                    let (val, counter) = if member == "r" { (10, 1) } else { (2, 2) };
+                    let (value, clock) = wire_int(&mut interner, &member, val, counter);
+                    let reply = MeerkatMessage::LookupResponse {
+                        request_id,
+                        value,
+                        clock: Some(clock),
+                        sources: Some(vec![("r".into(), member)]),
+                    };
+                    send(&mut owner, &reply_to, reply).await;
+                }
+                MeerkatMessage::Commit {
+                    request_id,
+                    reply_to,
+                    ..
+                } => {
+                    let reply = MeerkatMessage::CommitResponse {
+                        request_id,
+                        success: true,
+                        error: None,
+                    };
+                    send(&mut owner, &reply_to, reply).await;
+                }
+                MeerkatMessage::Abort {
+                    request_id,
+                    reply_to,
+                    ..
+                } => {
+                    send(
+                        &mut owner,
+                        &reply_to,
+                        MeerkatMessage::AbortResponse { request_id },
+                    )
+                    .await;
+                }
+                MeerkatMessage::RequestUpdates { .. } => {}
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+    };
+    let source = "service n { var flag = true; var x = 0; pub def a = if flag then x else mid.y;
+                  pub def seed = a; pub def b = r.r + a + mid.y; }";
+    let created = async {
+        let ast = parse_string(source, &mut m.interner).unwrap();
+        let Stmt::Service { name, decls } = ast[0].clone() else {
+            unreachable!()
+        };
+        m.create_service(name, decls).await
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(5), created) => result.unwrap().unwrap(),
+        _ = script => unreachable!(),
+    }
+    let n = m.interner.insert("n");
+    assert_eq!(m.services[&mid].vars[&y].value, Value::Int { val: 2 });
+    assert_eq!(m.services[&n].vars[&b].value, Value::Int { val: 12 });
+    assert!(!m.services[&n].vars[&a]
+        .sources
+        .as_ref()
+        .unwrap()
+        .contains(&(r, s)));
+}
+
+/// A def memoised on the originator and computed from a remote def is
+/// forgotten when a composed action may write its inputs, two levels down
+/// (§3b), and the owner recomputes the remote def for the new request (§3c).
+/// The transaction's own buffered write survives the clearing
+#[tokio::test]
+async fn composed_action_refreshes_memoised_defs() {
+    let (mut b, b_address) = node_with("service e { var u = 0; pub def d = u + 1; }").await;
+    let (mut a, _) = node_importing(
+        "service e { var u = 0; pub def d = u + 1; }
+         service a { var x = 0; var keep = 0; pub def w = e.d + 1; pub def z = w + 1; }",
+        "e",
+        &b_address,
+    )
+    .await;
+    let mut stmts = parse_action(&mut a, "let z0 = z; keep = 3;");
+    stmts.push(remote_do(&b_address, "e", parse_action(&mut a, "u = 9;")));
+    stmts.extend(parse_action(&mut a, "x = z * 100 + z0; assert(keep == 3);"));
+    run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
+    let [a_svc, x] = ["a", "x"].map(|n| a.interner.insert(n));
+    assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 1203 });
+}
+
+/// A write made two hops away, `client -> mid -> rc`, reaches a def on the
+/// client over `rc` that the client memoised before the composed action
+#[tokio::test]
+async fn nested_composed_write_refreshes_a_memoised_def() {
+    let (mut c, c_address) = node_with("service rc { var r = 0; }").await;
+    let (mut b, b_address) = node_with("service mid { var y = 0; }").await;
+    let (mut a, _) = node_importing(
+        "service rc { var r = 0; } service a { var x = 0; pub def w = rc.r + 1; }",
+        "rc",
+        &c_address,
+    )
+    .await;
+    let write_rc = remote_do(&c_address, "rc", parse_action(&mut a, "r = 7;"));
+    let mut stmts = parse_action(&mut a, "let w0 = w;");
+    stmts.push(remote_do(&b_address, "mid", vec![write_rc]));
+    stmts.extend(parse_action(&mut a, "x = w * 10 + w0;"));
+    run_with(&mut a, "a", &stmts, [&mut b, &mut c])
+        .await
+        .unwrap();
+    let [a_svc, x] = ["a", "x"].map(|n| a.interner.insert(n));
+    assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 81 });
+}
+
+/// A participant's def over a second participant's var, read before and
+/// after a composed action writes that var, reflects the write: the
+/// participant forgets what it memoised when the transaction returns (§3c)
+#[tokio::test]
+async fn participant_forgets_memoised_defs_when_the_transaction_returns() {
+    let (mut c, c_address) = node_with("service c { var w = 0; }").await;
+    let (mut b, b_address) = node_importing(
+        "service c { var w = 0; } service b { pub def y = c.w + 1; }",
+        "c",
+        &c_address,
+    )
+    .await;
+    let (mut a, _) = node("a").await;
+    import(&mut a, "b", &b_address);
+    let mut stmts = parse_action(&mut a, "let y0 = b.y;");
+    stmts.push(remote_do(&c_address, "c", parse_action(&mut a, "w = 5;")));
+    stmts.extend(parse_action(&mut a, "x = b.y * 10 + y0;"));
+    run_with(&mut a, "a", &stmts, [&mut b, &mut c])
+        .await
+        .unwrap();
+    let [a_svc, x] = ["a", "x"].map(|n| a.interner.insert(n));
+    assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 61 });
+}
+
+/// One snapshot under a concurrent delivery: `t = a + r.r + b`, with `a` and
+/// `b` defs over the same remote `r.s`. While the transaction waits on `r.r`,
+/// a delivery of a newer `r.s` reaches `b` by propagation. The transaction
+/// still combines `a` and `b` from its own snapshot of `r.s`, which its read
+/// lock keeps stable on the owner, here a scripted peer
+#[tokio::test]
+async fn delivery_during_a_computation_does_not_split_its_snapshot() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut a, _) = node_importing(
+        "service r { var s = 1; var r = 10; }
+         service q { pub def a = r.s; pub def b = r.s; pub def t = a + r.r + b; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let [q, b, t] = ["q", "b", "t"].map(|n| a.interner.insert(n));
+    let mut txn = Transaction::new(TxnId::new(a.node_id));
+    let script = async {
+        let mut interner = Interner::new();
+        for member in ["s", "r", "s"] {
+            let MeerkatMessage::LookupRequest {
+                request_id,
+                member: asked,
+                reply_to,
+                ..
+            } = receive(&mut owner).await
+            else {
+                panic!("expected a lookup")
+            };
+            assert_eq!(asked, member);
+            if member == "r" {
+                // A newer `r.s` committed elsewhere reaches `b` first
+                let (value, clock) = wire_int(&mut interner, "s", 100, 2);
+                send(
+                    &mut owner,
+                    &reply_to,
+                    MeerkatMessage::Update {
+                        listener_service: "q".into(),
+                        listener_def: "b".into(),
+                        source_service: "r".into(),
+                        member: "s".into(),
+                        value,
+                        clock,
+                        sources: Some(vec![("r".into(), "s".into())]),
+                    },
+                )
+                .await;
+            }
+            let (value, clock) = if member == "s" {
+                wire_int(&mut interner, "s", 1, 1)
+            } else {
+                wire_int(&mut interner, "r", 10, 1)
+            };
+            send(
+                &mut owner,
+                &reply_to,
+                MeerkatMessage::LookupResponse {
+                    request_id,
+                    value,
+                    clock: Some(clock),
+                    sources: Some(vec![("r".into(), member.into())]),
+                },
+            )
+            .await;
+        }
+        std::future::pending::<()>().await;
+    };
+    let value = tokio::select! {
+        value = a.lookup(t, q, Some(&mut txn)) => value.unwrap(),
+        _ = script => unreachable!(),
+    };
+    assert_eq!(value, Value::Int { val: 12 });
+    assert_eq!(
+        a.services[&q].vars[&b].value,
+        Value::Int { val: 100 },
+        "the delivery must have arrived during the computation"
+    );
 }
 
 #[test]

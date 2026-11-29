@@ -361,8 +361,11 @@ impl Node {
     ///   `my_addr` (`&str`): Canonical listening multiaddress
     ///   `net` (`&mut NetworkActor`): Active network actor
     ///
+    /// Events it receives but does not handle stay queued on `net`, in order,
+    /// for whoever receives next, normally the `Manager` it is handed to.
+    ///
     /// Returns:
-    ///   `Result<(Vec<Stmt>, Vec<NetworkEvent>)>`: Imported statements and events
+    ///   `Result<Vec<Stmt>>`: Imported statements
     ///
     /// Errors:
     ///   `Error`: If network fetching or parsing fails
@@ -373,7 +376,7 @@ impl Node {
         remote_url_map: HashMap<String, String>,
         my_addr: &str,
         net: &mut NetworkActor,
-    ) -> Result<(Vec<Stmt>, Vec<NetworkEvent>)> {
+    ) -> Result<Vec<Stmt>> {
         let (mut imports, initial_cmds) = Imports::new(
             &mut self.interner,
             remote_url_map,
@@ -466,12 +469,13 @@ impl Node {
             }
         }
 
+        net.requeue(buffered_events);
         // Before `finalize`, which consumes the state machine.
         let owners = imports.remote_service_owners();
         let (stmts, local_imports) = imports.finalize()?;
         self.discovered_remote_services = owners;
         self.local_imports = local_imports;
-        Ok((stmts, buffered_events))
+        Ok(stmts)
     }
 
     /// Assemble `unified_ast` from a program and its resolved imports.
@@ -511,8 +515,9 @@ impl Node {
     ///   `identity` (`Option<Keypair>`): Optional network identity
     ///
     /// Returns:
-    ///   `Result<(Option<NetworkActor>, Vec<NetworkEvent>, Vec<Stmt>)>`:
-    ///   Tuple of network actor, buffered events, and local program
+    ///   `Result<(Option<NetworkActor>, Vec<Stmt>)>`: The network actor, with
+    ///   any events received during import resolution still queued on it, and
+    ///   the local program
     ///
     /// Errors:
     ///   `Error`: If dependency fetching or static checks fail
@@ -521,20 +526,18 @@ impl Node {
         file: &str,
         remote_url_map: HashMap<String, String>,
         identity: Option<Keypair>,
-    ) -> Result<(Option<NetworkActor>, Vec<NetworkEvent>, Vec<Stmt>)> {
+    ) -> Result<(Option<NetworkActor>, Vec<Stmt>)> {
         let local_prog = self.load_file(file)?;
         let base_dir = Path::new(file).parent().unwrap_or_else(|| Path::new("."));
 
         let mut opt_net = None;
-        let mut buffered_events = Vec::new();
 
         let imported_ast = if (!remote_url_map.is_empty()) || (identity.is_some()) {
             let (mut net, my_addr) = self.init_network(identity).await?;
-            let (stmts, events) = self
+            let stmts = self
                 .fetch_network_imports(&local_prog, base_dir, remote_url_map, &my_addr, &mut net)
                 .await?;
             opt_net = Some(net);
-            buffered_events = events;
             stmts
         } else {
             self.resolve_local_imports(&local_prog, base_dir)?
@@ -544,7 +547,7 @@ impl Node {
 
         self.static_checks()?;
 
-        Ok((opt_net, buffered_events, self.resolved_local_program()))
+        Ok((opt_net, self.resolved_local_program()))
     }
 
     /// Resolve local disk and remote P2P dependencies into unified AST
@@ -595,16 +598,12 @@ impl Node {
         let imported_ast = if remote_url_map.is_empty() {
             self.resolve_local_imports(&local_prog, base_dir)?
         } else if let (Some(net), Some(addr)) = (provided_net, provided_addr) {
-            let (stmts, _events) = self
-                .fetch_network_imports(&local_prog, base_dir, remote_url_map, addr, net)
-                .await?;
-            stmts
+            self.fetch_network_imports(&local_prog, base_dir, remote_url_map, addr, net)
+                .await?
         } else {
             let (mut net, my_addr) = self.init_network(None).await?;
-            let (stmts, _events) = self
-                .fetch_network_imports(&local_prog, base_dir, remote_url_map, &my_addr, &mut net)
-                .await?;
-            stmts
+            self.fetch_network_imports(&local_prog, base_dir, remote_url_map, &my_addr, &mut net)
+                .await?
         };
 
         self.set_unified_ast(&local_prog, imported_ast);
@@ -1640,7 +1639,7 @@ mod tests {
         std::fs::write(&path, src).unwrap();
 
         let mut node = Node::new();
-        let (_net, _events, prog) = node
+        let (_net, prog) = node
             .on_node_startup(path.to_str().unwrap(), HashMap::new(), None)
             .await
             .expect("loaded file");

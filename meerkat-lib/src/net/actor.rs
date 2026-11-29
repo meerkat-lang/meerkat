@@ -7,7 +7,7 @@ use libp2p::core::transport::ListenerId;
 use libp2p::Stream;
 use libp2p::{Multiaddr, PeerId};
 use libp2p_stream as stream;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot::Sender;
@@ -73,6 +73,9 @@ pub struct NetworkActor {
     node_type: NodeType,
     command_tx: mpsc::UnboundedSender<SwarmCommand>,
     pub event_rx: mpsc::UnboundedReceiver<NetworkEvent>,
+    /// Events a previous consumer received but did not handle, handed to the
+    /// next one ahead of `event_rx`, in order
+    requeued: VecDeque<NetworkEvent>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -285,11 +288,31 @@ impl NetworkActor {
             node_type,
             command_tx,
             event_rx,
+            requeued: VecDeque::new(),
         })
     }
 
     pub fn local_peer_id(&self) -> String {
         self.local_peer_id.to_string()
+    }
+
+    /// Hand `events` back, to be received again in order, ahead of anything
+    /// still queued: how a consumer such as bootstrap import resolution
+    /// passes the next one what it received but does not handle
+    pub fn requeue(&mut self, events: impl IntoIterator<Item = NetworkEvent>) {
+        let events: Vec<_> = events.into_iter().collect();
+        for event in events.into_iter().rev() {
+            self.requeued.push_front(event);
+        }
+    }
+
+    /// The next event, waiting for one; `None` once the network has shut
+    /// down. Safe to cancel: an event is only ever taken when returned
+    pub async fn recv_event(&mut self) -> Option<NetworkEvent> {
+        match self.requeued.pop_front() {
+            Some(event) => Some(event),
+            None => self.event_rx.recv().await,
+        }
     }
 
     pub async fn handle_command(&mut self, cmd: NetworkCommand) -> NetworkReply {
@@ -877,6 +900,8 @@ impl super::network_layer::NetworkLayer for NetworkActor {
     }
 
     fn try_recv_event(&mut self) -> Option<NetworkEvent> {
-        self.event_rx.try_recv().ok()
+        self.requeued
+            .pop_front()
+            .or_else(|| self.event_rx.try_recv().ok())
     }
 }

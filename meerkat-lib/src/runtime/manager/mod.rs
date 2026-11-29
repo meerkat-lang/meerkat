@@ -77,6 +77,70 @@ async fn retry_backoff(ms: u64) {
     send_wrapper::SendWrapper::new(gloo_timers::future::TimeoutFuture::new(ms as u32)).await;
 }
 
+/// The clock RPC deadlines and keepalives use: tokio's natively, so tests can
+/// pause it, and the browser's on wasm, which has no tokio timer driver
+#[cfg(not(target_arch = "wasm32"))]
+type TimerInstant = tokio::time::Instant;
+#[cfg(target_arch = "wasm32")]
+type TimerInstant = web_time::Instant;
+
+async fn sleep_until(at: TimerInstant) {
+    #[cfg(not(target_arch = "wasm32"))]
+    tokio::time::sleep_until(at).await;
+    // #39: SendWrapper makes the browser-thread-only timer `Send`, for the
+    // Send-bounded eval path. Safe: wasm is single-threaded.
+    #[cfg(target_arch = "wasm32")]
+    {
+        // A browser timer fires through a callback even at 0 ms, and a select
+        // that recreates it on each pass could put a passed deadline off
+        if TimerInstant::now() >= at {
+            return;
+        }
+        let ms = at
+            .saturating_duration_since(TimerInstant::now())
+            .as_millis();
+        let ms = u32::try_from(ms).unwrap_or(u32::MAX);
+        send_wrapper::SendWrapper::new(gloo_timers::future::TimeoutFuture::new(ms)).await;
+    }
+}
+
+/// A request awaiting its reply: its mailbox, registered in
+/// `Manager::pending_replies` until the terminal reply (#307), and its
+/// deadline. Awaiting it needs no `Manager`
+struct ReplyWait {
+    mailbox: mpsc::UnboundedReceiver<MeerkatMessage>,
+    deadline: TimerInstant,
+    timeout_msg: String,
+}
+
+impl ReplyWait {
+    /// The terminal reply, or the error for none by the deadline. A
+    /// `WaitParked` keepalive means the owner parked the request and it is
+    /// still queued, so it moves the deadline. Safe to cancel: a keepalive
+    /// taken has already moved it
+    async fn reply(&mut self) -> Result<MeerkatMessage, EvalError> {
+        loop {
+            tokio::select! {
+                biased;
+                msg = self.mailbox.recv() => match msg {
+                    Some(MeerkatMessage::WaitParked { .. }) => {
+                        self.deadline = TimerInstant::now() + REPLY_TIMEOUT;
+                    }
+                    Some(msg) => return Ok(msg),
+                    None => {
+                        return Err(EvalError::LocalDispatchFailed(
+                            "Reply channel closed".to_string(),
+                        ))
+                    }
+                },
+                () = sleep_until(self.deadline) => {
+                    return Err(EvalError::LocalDispatchFailed(self.timeout_msg.clone()))
+                }
+            }
+        }
+    }
+}
+
 /// A delivery of function code refused for now, see `Manager::deferred_deliveries`
 struct DeferredDelivery {
     listener: ServiceNetId,
@@ -2613,188 +2677,192 @@ impl Manager {
         } else {
             self.network.as_mut().and_then(|n| n.try_recv_event())
         } {
-            match event {
-                NetworkEvent::MessageReceived { msg, peer } => match msg {
-                    // #24: reactive messages are not replies; handle them inline
-                    // here in async context rather than buffering them.
-                    msg @ (MeerkatMessage::RequestUpdates { .. }
-                    | MeerkatMessage::Update { .. }) => {
-                        self.serve_reactive(msg).await;
-                    }
-                    MeerkatMessage::UpdateServiceRequest {
-                        request_id,
-                        txn_id,
-                        service_name,
-                        source,
-                        reply_to,
-                    } => {
-                        self.apply_service_update(
-                            peer,
-                            request_id,
-                            txn_id,
-                            &service_name,
-                            &source,
-                            reply_to,
-                        )
-                        .await;
-                    }
-                    msg @ MeerkatMessage::ServiceCodeRequest { .. } => {
-                        Box::pin(self.serve_request(msg)).await;
-                    }
-                    MeerkatMessage::Abort {
-                        request_id,
-                        txn_id,
-                        reply_to,
-                    } if self.running.doom(&txn_id) => {
-                        self.send_oneway(
-                            Address::new(reply_to),
-                            MeerkatMessage::AbortResponse { request_id },
-                        )
-                        .await;
-                    }
-                    // Scaffolding, removed by #213: a read-back into a running
-                    // transaction can't be served while its execution holds the
-                    // `Manager`, so reject it rather than queue it until timeout.
-                    // Once execution suspends, route these to that execution.
-                    MeerkatMessage::LookupRequest {
-                        request_id,
-                        txn_id: Some(tid),
-                        reply_to,
-                        ..
-                    } if self.running.contains(&tid) => {
-                        let error = self.read_back_error(&tid).to_string();
-                        self.send_oneway(
-                            Address::new(reply_to),
-                            MeerkatMessage::LookupError { request_id, error },
-                        )
-                        .await;
-                    }
-                    MeerkatMessage::ActionRequest {
-                        request_id,
-                        txn_id: Some(tid),
-                        reply_to,
-                        ..
-                    } if self.running.contains(&tid) => {
-                        let error = Some(self.read_back_error(&tid).to_string());
-                        self.send_oneway(
-                            Address::new(reply_to),
-                            MeerkatMessage::ActionResponse {
-                                request_id,
-                                success: false,
-                                error,
-                                history: Vec::new(),
-                                writes: Vec::new(),
-                            },
-                        )
-                        .await;
-                    }
-                    msg @ (MeerkatMessage::LookupRequest { .. }
-                    | MeerkatMessage::ActionRequest { .. }
-                    | MeerkatMessage::Commit { .. }
-                    | MeerkatMessage::Abort { .. }) => {
-                        if serve {
-                            Box::pin(self.serve_request(msg)).await;
-                        } else {
-                            self.deferred_events
-                                .push_back(NetworkEvent::MessageReceived { msg, peer });
-                        }
-                    }
-                    MeerkatMessage::LockRequest {
-                        request_id,
-                        txn_id,
-                        reply_to,
-                        ..
-                    } if self.running.rejects_locks(&txn_id) => {
-                        self.send_oneway(
-                            Address::new(reply_to),
-                            MeerkatMessage::LockResponse {
-                                request_id,
-                                txn_id,
-                                success: false,
-                                error: Some(
-                                    EvalError::RunningTransaction(
-                                        "cannot acquire locks for an aborting transaction".into(),
-                                    )
-                                    .to_string(),
-                                ),
-                            },
-                        )
-                        .await;
-                    }
-                    msg @ MeerkatMessage::LockRequest { .. } if serve => {
-                        Box::pin(self.serve_request(msg)).await;
-                    }
-                    MeerkatMessage::LockRequest {
-                        request_id,
-                        txn_id,
-                        services,
-                        reply_to,
-                    } => {
-                        let res =
-                            Box::pin(self.handle_lock_request(txn_id.clone(), services)).await;
-                        let (success, error) = match res {
-                            Ok(()) => (true, None),
-                            Err(e) => (false, Some(e.to_string())),
-                        };
-                        let reply_msg = MeerkatMessage::LockResponse {
-                            request_id,
-                            txn_id: txn_id.clone(),
-                            success,
-                            error,
-                        };
-                        // `peer` is a bare PeerId, not a dialable address.
-                        self.send_oneway(Address::new(reply_to), reply_msg).await;
-                    }
-                    // Everything else is a reply: route it to its waiter.
-                    other => {
-                        let rid = match &other {
-                            // #39: code responses are replies routed to the waiting client.
-                            MeerkatMessage::LookupResponse { request_id, .. }
-                            | MeerkatMessage::LookupError { request_id, .. }
-                            | MeerkatMessage::ActionResponse { request_id, .. }
-                            | MeerkatMessage::CommitResponse { request_id, .. }
-                            | MeerkatMessage::AbortResponse { request_id, .. }
-                            | MeerkatMessage::LockResponse { request_id, .. }
-                            | MeerkatMessage::WaitParked { request_id, .. }
-                            | MeerkatMessage::ServiceCodeResponse { request_id, .. }
-                            | MeerkatMessage::ServiceCodeError { request_id, .. }
-                            | MeerkatMessage::UpdateServiceResponse { request_id, .. } => {
-                                Some(*request_id)
-                            }
-                            MeerkatMessage::Ping { .. }
-                            | MeerkatMessage::Pong { .. }
-                            | MeerkatMessage::Announce { .. }
-                            | MeerkatMessage::Transaction { .. }
-                            | MeerkatMessage::Propagation { .. }
-                            | MeerkatMessage::LookupRequest { .. }
-                            | MeerkatMessage::ActionRequest { .. }
-                            | MeerkatMessage::Commit { .. }
-                            | MeerkatMessage::Abort { .. }
-                            | MeerkatMessage::LockRequest { .. }
-                            | MeerkatMessage::RequestUpdates { .. }
-                            // #39: an incoming code request is handled server-side, not a reply.
-                            | MeerkatMessage::ServiceCodeRequest { .. }
-                            | MeerkatMessage::UpdateServiceRequest { .. }
-                            | MeerkatMessage::Update { .. } => None,
-                        };
-                        if let Some(request_id) = rid {
-                            let mailbox = if matches!(other, MeerkatMessage::WaitParked { .. }) {
-                                self.pending_replies.get(&request_id).cloned()
-                            } else {
-                                self.pending_replies.remove(&request_id)
-                            };
-                            if let Some(mailbox) = mailbox {
-                                let _ = mailbox.send(other);
-                            }
-                        }
-                    }
-                },
-                NetworkEvent::SendFailed { .. } => {}
-                NetworkEvent::PeerConnected { .. } => {}
-                NetworkEvent::PeerDisconnected { .. } => {}
-            }
+            self.dispatch_event(event, serve).await;
         }
         self.complete_code_updates().await;
+    }
+
+    /// Handle one event, at a request boundary (`serve`) or while awaiting an
+    /// RPC, when requests that need the caller's state are deferred
+    async fn dispatch_event(&mut self, event: NetworkEvent, serve: bool) {
+        match event {
+            NetworkEvent::MessageReceived { msg, peer } => match msg {
+                // #24: reactive messages are not replies; handle them inline
+                // here in async context rather than buffering them.
+                msg @ (MeerkatMessage::RequestUpdates { .. } | MeerkatMessage::Update { .. }) => {
+                    self.serve_reactive(msg).await;
+                }
+                MeerkatMessage::UpdateServiceRequest {
+                    request_id,
+                    txn_id,
+                    service_name,
+                    source,
+                    reply_to,
+                } => {
+                    self.apply_service_update(
+                        peer,
+                        request_id,
+                        txn_id,
+                        &service_name,
+                        &source,
+                        reply_to,
+                    )
+                    .await;
+                }
+                msg @ MeerkatMessage::ServiceCodeRequest { .. } => {
+                    Box::pin(self.serve_request(msg)).await;
+                }
+                MeerkatMessage::Abort {
+                    request_id,
+                    txn_id,
+                    reply_to,
+                } if self.running.doom(&txn_id) => {
+                    self.send_oneway(
+                        Address::new(reply_to),
+                        MeerkatMessage::AbortResponse { request_id },
+                    )
+                    .await;
+                }
+                // Scaffolding, removed by #213: a read-back into a running
+                // transaction can't be served while its execution holds the
+                // `Manager`, so reject it rather than queue it until timeout.
+                // Once execution suspends, route these to that execution.
+                MeerkatMessage::LookupRequest {
+                    request_id,
+                    txn_id: Some(tid),
+                    reply_to,
+                    ..
+                } if self.running.contains(&tid) => {
+                    let error = self.read_back_error(&tid).to_string();
+                    self.send_oneway(
+                        Address::new(reply_to),
+                        MeerkatMessage::LookupError { request_id, error },
+                    )
+                    .await;
+                }
+                MeerkatMessage::ActionRequest {
+                    request_id,
+                    txn_id: Some(tid),
+                    reply_to,
+                    ..
+                } if self.running.contains(&tid) => {
+                    let error = Some(self.read_back_error(&tid).to_string());
+                    self.send_oneway(
+                        Address::new(reply_to),
+                        MeerkatMessage::ActionResponse {
+                            request_id,
+                            success: false,
+                            error,
+                            history: Vec::new(),
+                            writes: Vec::new(),
+                        },
+                    )
+                    .await;
+                }
+                msg @ (MeerkatMessage::LookupRequest { .. }
+                | MeerkatMessage::ActionRequest { .. }
+                | MeerkatMessage::Commit { .. }
+                | MeerkatMessage::Abort { .. }) => {
+                    if serve {
+                        Box::pin(self.serve_request(msg)).await;
+                    } else {
+                        self.deferred_events
+                            .push_back(NetworkEvent::MessageReceived { msg, peer });
+                    }
+                }
+                MeerkatMessage::LockRequest {
+                    request_id,
+                    txn_id,
+                    reply_to,
+                    ..
+                } if self.running.rejects_locks(&txn_id) => {
+                    self.send_oneway(
+                        Address::new(reply_to),
+                        MeerkatMessage::LockResponse {
+                            request_id,
+                            txn_id,
+                            success: false,
+                            error: Some(
+                                EvalError::RunningTransaction(
+                                    "cannot acquire locks for an aborting transaction".into(),
+                                )
+                                .to_string(),
+                            ),
+                        },
+                    )
+                    .await;
+                }
+                msg @ MeerkatMessage::LockRequest { .. } if serve => {
+                    Box::pin(self.serve_request(msg)).await;
+                }
+                MeerkatMessage::LockRequest {
+                    request_id,
+                    txn_id,
+                    services,
+                    reply_to,
+                } => {
+                    let res = Box::pin(self.handle_lock_request(txn_id.clone(), services)).await;
+                    let (success, error) = match res {
+                        Ok(()) => (true, None),
+                        Err(e) => (false, Some(e.to_string())),
+                    };
+                    let reply_msg = MeerkatMessage::LockResponse {
+                        request_id,
+                        txn_id: txn_id.clone(),
+                        success,
+                        error,
+                    };
+                    // `peer` is a bare PeerId, not a dialable address.
+                    self.send_oneway(Address::new(reply_to), reply_msg).await;
+                }
+                // Everything else is a reply: route it to its waiter.
+                other => {
+                    let rid = match &other {
+                    // #39: code responses are replies routed to the waiting client.
+                    MeerkatMessage::LookupResponse { request_id, .. }
+                    | MeerkatMessage::LookupError { request_id, .. }
+                    | MeerkatMessage::ActionResponse { request_id, .. }
+                    | MeerkatMessage::CommitResponse { request_id, .. }
+                    | MeerkatMessage::AbortResponse { request_id, .. }
+                    | MeerkatMessage::LockResponse { request_id, .. }
+                    | MeerkatMessage::WaitParked { request_id, .. }
+                    | MeerkatMessage::ServiceCodeResponse { request_id, .. }
+                    | MeerkatMessage::ServiceCodeError { request_id, .. }
+                    | MeerkatMessage::UpdateServiceResponse { request_id, .. } => {
+                        Some(*request_id)
+                    }
+                    MeerkatMessage::Ping { .. }
+                    | MeerkatMessage::Pong { .. }
+                    | MeerkatMessage::Announce { .. }
+                    | MeerkatMessage::Transaction { .. }
+                    | MeerkatMessage::Propagation { .. }
+                    | MeerkatMessage::LookupRequest { .. }
+                    | MeerkatMessage::ActionRequest { .. }
+                    | MeerkatMessage::Commit { .. }
+                    | MeerkatMessage::Abort { .. }
+                    | MeerkatMessage::LockRequest { .. }
+                    | MeerkatMessage::RequestUpdates { .. }
+                    // #39: an incoming code request is handled server-side, not a reply.
+                    | MeerkatMessage::ServiceCodeRequest { .. }
+                    | MeerkatMessage::UpdateServiceRequest { .. }
+                    | MeerkatMessage::Update { .. } => None,
+                };
+                    if let Some(request_id) = rid {
+                        let mailbox = if matches!(other, MeerkatMessage::WaitParked { .. }) {
+                            self.pending_replies.get(&request_id).cloned()
+                        } else {
+                            self.pending_replies.remove(&request_id)
+                        };
+                        if let Some(mailbox) = mailbox {
+                            let _ = mailbox.send(other);
+                        }
+                    }
+                }
+            },
+            NetworkEvent::SendFailed { .. } => {}
+            NetworkEvent::PeerConnected { .. } => {}
+            NetworkEvent::PeerDisconnected { .. } => {}
+        }
     }
 
     /// Rebuild a structured error from a failure a remote node reported.
@@ -2860,7 +2928,9 @@ impl Manager {
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// shared by remote_lookup and remote_action.
+    /// Send `msg` as request `request_id` and await its reply, serving the
+    /// events allowed during an RPC meanwhile. Shared by remote reads,
+    /// composed actions, lock requests and the other RPCs.
     pub async fn send_and_await_reply(
         &mut self,
         addr: Address,
@@ -2868,10 +2938,35 @@ impl Manager {
         request_id: u64,
         timeout_msg: String,
     ) -> Result<MeerkatMessage, EvalError> {
-        // Send the message
-        let net = self.network.as_mut().ok_or_else(|| {
-            EvalError::LocalDispatchFailed("No network layer available".to_string())
-        })?;
+        let mut wait = self
+            .send_request(addr, msg, request_id, timeout_msg)
+            .await?;
+        let reply = self.serve_until(&mut wait).await;
+        if reply.is_err() {
+            self.pending_replies.remove(&request_id);
+        }
+        reply
+    }
+
+    /// Send `msg` and register `request_id`'s mailbox, the part of an RPC that
+    /// needs the `Manager`
+    async fn send_request(
+        &mut self,
+        addr: Address,
+        msg: MeerkatMessage,
+        request_id: u64,
+        timeout_msg: String,
+    ) -> Result<ReplyWait, EvalError> {
+        if self.network.is_none() {
+            return Err(EvalError::LocalDispatchFailed(
+                "No network layer available".to_string(),
+            ));
+        }
+        // Registered before sending, so a reply can never precede it. The
+        // terminal reply removes it; a keepalive leaves it (#307)
+        let (tx, mailbox) = mpsc::unbounded_channel::<MeerkatMessage>();
+        self.pending_replies.insert(request_id, tx);
+        let net = self.network.as_mut().expect("checked above");
         let reply = net
             .handle_command(NetworkCommand::SendMessage {
                 addr: addr.clone(),
@@ -2879,109 +2974,60 @@ impl Manager {
             })
             .await;
         if let NetworkReply::Failure(e) = reply {
+            self.pending_replies.remove(&request_id);
             log::warn!("Failed to dispatch request to {}: {}", addr.0, e);
             return Err(EvalError::LocalDispatchFailed(e));
         }
+        Ok(ReplyWait {
+            mailbox,
+            deadline: TimerInstant::now() + REPLY_TIMEOUT,
+            timeout_msg,
+        })
+    }
 
-        // Register this request's mailbox; the terminal reply removes it
-        let (tx, mut rx) = mpsc::unbounded_channel::<MeerkatMessage>();
-        self.pending_replies.insert(request_id, tx);
-        let mut last_keepalive = web_time::Instant::now();
-
-        // Loop dispatching pending network events then checking for reply,
-        // timeout, or a short yield. The loop is required until the background
-        // message-loop architecture is implemented as a follow-up.
-        //
-        // #39: the timer is platform-split. Native uses tokio's timer; wasm has
-        // no tokio timer driver in the browser, so it uses gloo-timers, the same
-        // way spawn_event_loop is split between tokio and wasm_bindgen_futures.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let timeout = tokio::time::sleep(REPLY_TIMEOUT);
-            tokio::pin!(timeout);
-
-            loop {
-                self.dispatch_network_events().await;
-                if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-                    self.keepalive_waiters().await;
-                    last_keepalive = web_time::Instant::now();
-                }
-                tokio::select! {
-                    biased;
-                    result = rx.recv() => {
-                        match result {
-                            // Owner parked our request (wait-die wait): it is
-                            // alive and still queued, so reset the timeout and
-                            // keep waiting on the same mailbox.
-                            Some(MeerkatMessage::WaitParked { .. }) => {
-                                timeout
-                                    .as_mut()
-                                    .reset(tokio::time::Instant::now() + REPLY_TIMEOUT);
-                            }
-                            Some(msg) => return Ok(msg),
-                            None => {
-                                return Err(EvalError::LocalDispatchFailed(
-                                    "Reply channel closed".to_string(),
-                                ))
-                            }
-                        }
-                    }
-                    _ = &mut timeout => {
-                        self.pending_replies.remove(&request_id);
-                        return Err(EvalError::LocalDispatchFailed(timeout_msg));
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-            }
+    /// Step 3's pump: until `wait` has its reply, handle each event as it
+    /// arrives, as allowed during an RPC, and keep this node's parked requests
+    /// alive. Nothing polls: it awaits the reply, the inbox and the keepalive
+    /// timer together, and handles what arrived afterwards. #213 removes it,
+    /// when a suspended caller awaits `wait.reply()` with the `Manager` released
+    async fn serve_until(&mut self, wait: &mut ReplyWait) -> Result<MeerkatMessage, EvalError> {
+        enum Woke {
+            Reply(Result<MeerkatMessage, EvalError>),
+            Keepalive,
+            Event(NetworkEvent),
         }
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            use futures::FutureExt;
-
-            // Deadline tracked with performance.now() via instant/web-time-free
-            // arithmetic: recreate the timeout each iteration rather than reset.
-            let mut remaining_ms = REPLY_TIMEOUT.as_millis() as i64;
-            loop {
-                self.dispatch_network_events().await;
-                if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-                    self.keepalive_waiters().await;
-                    last_keepalive = web_time::Instant::now();
+        let mut keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
+        loop {
+            let net = self.network.as_mut().ok_or_else(|| {
+                EvalError::LocalDispatchFailed("No network layer available".to_string())
+            })?;
+            let woke = tokio::select! {
+                biased;
+                reply = wait.reply() => Woke::Reply(reply),
+                () = sleep_until(keepalive_due) => Woke::Keepalive,
+                event = net.recv_event() => match event {
+                    Some(event) => Woke::Event(event),
+                    None => {
+                        return Err(EvalError::LocalDispatchFailed(
+                            "The network layer shut down".to_string(),
+                        ))
+                    }
+                },
+            };
+            match woke {
+                // At the deadline, the request times out even if its reply is
+                // in the inbox but not yet routed, as if it arrived a moment
+                // later; routing it would mean serving every queued event
+                Woke::Reply(reply) => return reply,
+                Woke::Event(event) => {
+                    self.dispatch_event(event, false).await;
+                    // Any others that arrived meanwhile, then maintenance
+                    self.dispatch_network_events().await;
                 }
-
-                // #39: SendWrapper makes the (browser-thread-only) timer
-                // futures Send so callers on the Send-bounded eval path still
-                // compile. Safe: wasm is single-threaded, so the future is only
-                // ever polled on its origin thread.
-                let mut timeout = send_wrapper::SendWrapper::new(
-                    gloo_timers::future::TimeoutFuture::new(remaining_ms.max(0) as u32),
-                )
-                .fuse();
-                let mut yield_tick =
-                    send_wrapper::SendWrapper::new(gloo_timers::future::TimeoutFuture::new(10))
-                        .fuse();
-
-                futures::select! {
-                    result = rx.recv().fuse() => {
-                        match result {
-                            Some(MeerkatMessage::WaitParked { .. }) => {
-                                remaining_ms = REPLY_TIMEOUT.as_millis() as i64;
-                            }
-                            Some(msg) => return Ok(msg),
-                            None => {
-                                return Err(EvalError::LocalDispatchFailed(
-                                    "Reply channel closed".to_string(),
-                                ))
-                            }
-                        }
-                    }
-                    _ = timeout => {
-                        self.pending_replies.remove(&request_id);
-                        return Err(EvalError::LocalDispatchFailed(timeout_msg));
-                    }
-                    _ = yield_tick => {
-                        remaining_ms -= 10;
-                    }
+                Woke::Keepalive => {
+                    self.keepalive_waiters().await;
+                    self.complete_code_updates().await;
+                    keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
                 }
             }
         }

@@ -139,24 +139,6 @@ impl ReplyWait {
             }
         }
     }
-
-    /// The terminal reply already in the mailbox, if any, without waiting;
-    /// a keepalive found on the way moves the deadline, as in `reply`
-    fn take_queued(&mut self) -> Option<MeerkatMessage> {
-        while let Ok(msg) = self.mailbox.try_recv() {
-            match msg {
-                MeerkatMessage::WaitParked { .. } => {
-                    self.deadline = TimerInstant::now() + REPLY_TIMEOUT;
-                }
-                msg => return Some(msg),
-            }
-        }
-        None
-    }
-
-    fn expired(&self) -> bool {
-        TimerInstant::now() >= self.deadline
-    }
 }
 
 /// A delivery of function code refused for now, see `Manager::deferred_deliveries`
@@ -3033,23 +3015,11 @@ impl Manager {
                 },
             };
             match woke {
-                Woke::Reply(Ok(reply)) => return Ok(reply),
-                Woke::Reply(Err(error)) if !wait.expired() => return Err(error),
-                Woke::Reply(Err(timeout)) => {
-                    // The reply, or a keepalive, may be in the inbox and not
-                    // yet routed to the mailbox: route what is there first
-                    self.dispatch_network_events().await;
-                    if let Some(reply) = wait.take_queued() {
-                        return Ok(reply);
-                    }
-                    if wait.expired() {
-                        return Err(timeout);
-                    }
-                }
+                // At the deadline, the request times out even if its reply is
+                // in the inbox but not yet routed, as if it arrived a moment
+                // later; routing it would mean serving every queued event
+                Woke::Reply(reply) => return reply,
                 Woke::Event(event) => {
-                    // Settle held updates whose deadline passed before this
-                    // event, which could otherwise satisfy them late
-                    self.complete_code_updates().await;
                     self.dispatch_event(event, false).await;
                     // Any others that arrived meanwhile, then maintenance
                     self.dispatch_network_events().await;

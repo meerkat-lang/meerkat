@@ -895,8 +895,8 @@ async fn test_initialization_pairs_defs_with_what_they_read() {
 }
 
 /// The commit stamp covers what a transaction read. A def's input in a branch
-/// not taken cannot affect its value, so it stays out of the stamp, though
-/// the def's own pair includes it to agree with its static Sources.
+/// not taken cannot affect its value, so it stays out of the stamp, as it
+/// stays out of the def's own pair.
 #[tokio::test]
 async fn test_untaken_input_of_a_def_stays_out_of_the_commit_stamp() {
     let (mut m, blocks) = setup(
@@ -1018,4 +1018,28 @@ async fn test_invalidated_def_leaves_its_inputs_in_the_commit_stamp() {
     assert_eq!(state.value, Value::Int { val: 10 });
     assert_eq!(state.vector_clock.get(&(s, v)), Some(&1));
     assert_eq!(state.vector_clock.get(&(s, u)), Some(&2));
+}
+
+/// A def initialized with what it read, without the input of its untaken
+/// branch, goes on propagating correctly as the branch flips back and forth:
+/// its first propagation pairs it with all its static inputs again.
+#[tokio::test]
+async fn test_def_initialized_with_its_reads_propagates_as_its_branch_flips() {
+    let (mut m, blocks) = setup(
+        "service s { var flag = true; var x = 1; var y = 2;
+                     pub def a = if flag then x else y; pub def b = a + y; }
+         @test(s) { y = 3; } @test(s) { flag = false; } @test(s) { y = 7; }
+         @test(s) { flag = true; } @test(s) { x = 5; }",
+    )
+    .await;
+    let [s, a, b, y] = ["s", "a", "b", "y"].map(|n| m.interner.insert(n));
+    let a_sources = m.services[&s].vars[&a].sources.clone().unwrap();
+    assert!(!a_sources.contains(&(s, y)));
+    for ((_, stmts), expected) in blocks.iter().zip([4, 6, 14, 8, 12]) {
+        m.execute_test_block(s, stmts).await.unwrap();
+        assert_eq!(
+            m.lookup(b, s, None).await.unwrap(),
+            Value::Int { val: expected }
+        );
+    }
 }

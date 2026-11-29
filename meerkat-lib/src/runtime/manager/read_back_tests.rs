@@ -1,6 +1,6 @@
 //! Real managers and real TCP dispatch, including recursive abort forwarding.
 use super::*;
-use crate::net::NodeType;
+use crate::net::{ClockEntry, NodeType};
 use crate::runtime::txn::VarLock;
 use crate::runtime::{parser::parse_string, Node};
 use futures::future::join_all;
@@ -9,7 +9,8 @@ async fn node(name: &str) -> (Manager, Address) {
     node_with(&format!("service {name} {{ var x = 0; var y = 0; }}")).await
 }
 
-async fn node_with(source: &str) -> (Manager, Address) {
+/// A network layer listening on an ephemeral port, with its dialable address
+async fn listening() -> (NetworkActor, Address) {
     let mut net = NetworkActor::new(NodeType::Server).await.unwrap();
     let NetworkReply::ListenSuccess { addr } = net
         .handle_command(NetworkCommand::Listen {
@@ -20,6 +21,26 @@ async fn node_with(source: &str) -> (Manager, Address) {
         panic!("listen failed")
     };
     let addr = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
+    (net, addr)
+}
+
+/// `r.<member>` as a scripted owner sends it: the value, and a clock at
+/// `counter` on that member's dimension
+fn wire_int(
+    interner: &mut Interner,
+    member: &str,
+    val: i32,
+    counter: u64,
+) -> (NetValue, Vec<ClockEntry>) {
+    let key = (interner.insert("r"), interner.insert(member));
+    (
+        codec::encode_value(&Value::Int { val }, interner).unwrap(),
+        codec::encode_clock(&VClock::from([(key, counter)]), interner),
+    )
+}
+
+async fn node_with(source: &str) -> (Manager, Address) {
+    let (net, addr) = listening().await;
     let mut node = Node::new();
     node.unified_ast = parse_string(source, &mut node.interner).unwrap();
     node.static_checks().unwrap();
@@ -334,6 +355,113 @@ async fn remote_def_brings_only_what_it_read_into_the_stamp() {
     assert_eq!(state.vector_clock.get(&(e, y)), None);
 }
 
+/// The race a computed def's pair once had: `seed` memoises `a`, and while
+/// `b`'s initialization waits on `r.r`, a delivery advances `mid.y`, which `b`
+/// then reads directly. `a`'s pair must not hold an older sample of `mid.y`,
+/// or `b`'s batch check fails, though `a` does not read `mid.y` while `flag`
+/// is true. Reported by review of #305; the owner of `r` is scripted
+#[tokio::test]
+async fn delivery_during_initialization_does_not_fail_its_batch() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut m, _) = node_importing(
+        "service r { var s = 1; var r = 10; } service mid { pub def y = r.s; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let [r, s, mid, y, a, b] = ["r", "s", "mid", "y", "a", "b"].map(|v| m.interner.insert(v));
+    m.services
+        .get_mut(&mid)
+        .unwrap()
+        .vars
+        .get_mut(&y)
+        .unwrap()
+        .vector_clock = VClock::from([((r, s), 1)]);
+    let script = async {
+        let mut interner = Interner::new();
+        loop {
+            match receive(&mut owner).await {
+                MeerkatMessage::LookupRequest {
+                    request_id,
+                    member,
+                    reply_to,
+                    ..
+                } => {
+                    if member == "r" {
+                        let (value, clock) = wire_int(&mut interner, "s", 2, 2);
+                        let update = MeerkatMessage::Update {
+                            listener_service: "mid".into(),
+                            listener_def: "y".into(),
+                            source_service: "r".into(),
+                            member: "s".into(),
+                            value,
+                            clock,
+                            sources: Some(vec![("r".into(), "s".into())]),
+                        };
+                        send(&mut owner, &reply_to, update).await;
+                    }
+                    let (val, counter) = if member == "r" { (10, 1) } else { (2, 2) };
+                    let (value, clock) = wire_int(&mut interner, &member, val, counter);
+                    let reply = MeerkatMessage::LookupResponse {
+                        request_id,
+                        value,
+                        clock: Some(clock),
+                        sources: Some(vec![("r".into(), member)]),
+                    };
+                    send(&mut owner, &reply_to, reply).await;
+                }
+                MeerkatMessage::Commit {
+                    request_id,
+                    reply_to,
+                    ..
+                } => {
+                    let reply = MeerkatMessage::CommitResponse {
+                        request_id,
+                        success: true,
+                        error: None,
+                    };
+                    send(&mut owner, &reply_to, reply).await;
+                }
+                MeerkatMessage::Abort {
+                    request_id,
+                    reply_to,
+                    ..
+                } => {
+                    send(
+                        &mut owner,
+                        &reply_to,
+                        MeerkatMessage::AbortResponse { request_id },
+                    )
+                    .await;
+                }
+                MeerkatMessage::RequestUpdates { .. } => {}
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+    };
+    let source = "service n { var flag = true; var x = 0; pub def a = if flag then x else mid.y;
+                  pub def seed = a; pub def b = r.r + a + mid.y; }";
+    let created = async {
+        let ast = parse_string(source, &mut m.interner).unwrap();
+        let Stmt::Service { name, decls } = ast[0].clone() else {
+            unreachable!()
+        };
+        m.create_service(name, decls).await
+    };
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(5), created) => result.unwrap().unwrap(),
+        _ = script => unreachable!(),
+    }
+    let n = m.interner.insert("n");
+    assert_eq!(m.services[&mid].vars[&y].value, Value::Int { val: 2 });
+    assert_eq!(m.services[&n].vars[&b].value, Value::Int { val: 12 });
+    assert!(!m.services[&n].vars[&a]
+        .sources
+        .as_ref()
+        .unwrap()
+        .contains(&(r, s)));
+}
+
 /// A def memoised on the originator and computed from a remote def is
 /// forgotten when a composed action may write its inputs, two levels down
 /// (§3b), and the owner recomputes the remote def for the new request (§3c).
@@ -410,19 +538,7 @@ async fn participant_forgets_memoised_defs_when_the_transaction_returns() {
 /// lock keeps stable on the owner, here a scripted peer
 #[tokio::test]
 async fn delivery_during_a_computation_does_not_split_its_snapshot() {
-    let (mut owner, owner_address) = {
-        let mut net = NetworkActor::new(NodeType::Server).await.unwrap();
-        let NetworkReply::ListenSuccess { addr } = net
-            .handle_command(NetworkCommand::Listen {
-                addr: Address::new("/ip4/127.0.0.1/tcp/0"),
-            })
-            .await
-        else {
-            panic!("listen failed")
-        };
-        let address = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
-        (net, address)
-    };
+    let (mut owner, owner_address) = listening().await;
     let (mut a, _) = node_importing(
         "service r { var s = 1; var r = 10; }
          service q { pub def a = r.s; pub def b = r.s; pub def t = a + r.r + b; }",
@@ -432,14 +548,6 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
     .await;
     let [q, b, t] = ["q", "b", "t"].map(|n| a.interner.insert(n));
     let mut txn = Transaction::new(TxnId::new(a.node_id));
-    // The value of `r.<member>` with a clock at `counter`, on the wire
-    let entry = |interner: &mut Interner, member: &str, val: i32, counter: u64| {
-        let key = (interner.insert("r"), interner.insert(member));
-        (
-            codec::encode_value(&Value::Int { val }, interner).unwrap(),
-            codec::encode_clock(&VClock::from([(key, counter)]), interner),
-        )
-    };
     let script = async {
         let mut interner = Interner::new();
         for member in ["s", "r", "s"] {
@@ -455,7 +563,7 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
             assert_eq!(asked, member);
             if member == "r" {
                 // A newer `r.s` committed elsewhere reaches `b` first
-                let (value, clock) = entry(&mut interner, "s", 100, 2);
+                let (value, clock) = wire_int(&mut interner, "s", 100, 2);
                 send(
                     &mut owner,
                     &reply_to,
@@ -472,9 +580,9 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
                 .await;
             }
             let (value, clock) = if member == "s" {
-                entry(&mut interner, "s", 1, 1)
+                wire_int(&mut interner, "s", 1, 1)
             } else {
-                entry(&mut interner, "r", 10, 1)
+                wire_int(&mut interner, "r", 10, 1)
             };
             send(
                 &mut owner,

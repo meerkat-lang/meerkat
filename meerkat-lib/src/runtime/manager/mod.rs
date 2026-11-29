@@ -23,7 +23,8 @@ use crate::runtime::limits::{
     FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_PENDING_UPDATES_PER_PEER, REPLY_TIMEOUT,
 };
 use crate::runtime::txn::{
-    BufferedWrite, ComposedCall, ReadEntry, Sources, Transaction, TxnId, VClock, VarState, WaitKey,
+    BufferedWrite, ComposedCall, Computing, ReadEntry, Sources, Transaction, TxnId, VClock,
+    VarState, WaitKey,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
@@ -243,9 +244,19 @@ fn reached(target: &VClock, (_, clock, sources): &ReadEntry) -> bool {
         .is_some_and(|clock| caught_up(target, clock, sources.as_ref()))
 }
 
-/// The clock and Sources of a def evaluated against `receipts`, a batch
-/// `close_batch` accepted: the join of their clocks, and the union of their
-/// Sources, unknown if any is
+/// Whether `pairs`, one per input, form a batch the gate of §5.3 accepts:
+/// each has caught up with the join of all their clocks. This is
+/// `close_batch` with a single candidate per input
+fn is_batch(pairs: &[ReadEntry]) -> bool {
+    let target = join_clocks(pairs.iter().filter_map(|(_, clock, _)| clock.as_ref()));
+    pairs.iter().all(|pair| reached(&target, pair))
+}
+
+/// The clock and Sources of a def evaluated against `receipts`, one pair per
+/// input it incorporated: the join of their clocks, and the union of their
+/// Sources, unknown if any is. Propagation joins a batch `close_batch`
+/// accepted; a def computed on read joins what it read, unchecked, because
+/// the pair only reports what the value is consistent with
 fn join_receipts<'a>(
     receipts: impl Iterator<Item = &'a ReadEntry> + Clone,
 ) -> (VClock, Option<Sources>) {
@@ -1161,18 +1172,24 @@ impl Manager {
                         continue;
                     }
                 };
-                // Defs resolve service members through their transactional snapshots;
-                // variable initializers retain their existing declaration environment.
-                let value = eval(
-                    &val,
-                    if is_def { &[] } else { &env },
-                    &mut EvalContext {
-                        manager: self,
-                        service_name: svc_name,
-                        txn: Some(&mut txn),
-                    },
-                )
-                .await?;
+                // A def is evaluated as a read inside a transaction computes
+                // it, recording its reads. A variable initializer keeps its
+                // declaration environment
+                let (value, reads) = if is_def {
+                    self.evaluate_def((svc_name, name), &val, &mut txn).await?
+                } else {
+                    let value = eval(
+                        &val,
+                        &env,
+                        &mut EvalContext {
+                            manager: self,
+                            service_name: svc_name,
+                            txn: Some(&mut txn),
+                        },
+                    )
+                    .await?;
+                    (value, HashMap::new())
+                };
                 let mut var_value = VarState::new(value);
                 if is_def {
                     // The functions initialization read from remote owners are
@@ -1186,40 +1203,23 @@ impl Manager {
                         self.services.get_mut(&svc_name).unwrap().graphs =
                             graphs.remove(&svc_name).unwrap_or_default();
                     }
-                    // A static input this transaction read keeps its snapshot
-                    // pair. A local one it did not read, such as one of a
-                    // branch it did not take, contributes its current state. A
-                    // remote one it did not read needs no RPC and leaves the
-                    // Sources unknown
-                    let inputs: Vec<_> = self.services[&svc_name]
-                        .graphs
-                        .inputs(svc_name, name)
-                        .collect();
+                    let (pairs, complete) = self.input_pairs((svc_name, name), reads, &txn);
                     // The pairs must form a batch, as any the def later selects
-                    let chains: Vec<_> = inputs
-                        .iter()
-                        .filter_map(|&input| {
-                            let state =
-                                self.input_candidates((svc_name, name), input, Some(&txn))?;
-                            Some(Chain { input, state })
-                        })
-                        .collect();
-                    let mut selection = vec![0; chains.len()];
-                    if !Self::close_batch(&chains, &mut selection) {
+                    if !is_batch(&pairs) {
                         return Err(EvalError::RuntimeError(format!(
                             "Cannot initialize '{}.{}': input clocks are missing or inconsistent",
                             self.interner.get(svc_name),
                             self.interner.get(name),
                         )));
                     }
-                    let (vector_clock, sources) = join_receipts(selected(&chains, &selection));
+                    let (vector_clock, sources) = join_receipts(pairs.iter());
                     codec::validate_clock_bounds(
                         vector_clock.len(),
                         vector_clock.values().copied(),
                     )
                     .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
                     var_value.vector_clock = vector_clock;
-                    var_value.sources = sources.filter(|_| chains.len() == inputs.len());
+                    var_value.sources = sources.filter(|_| complete);
                 } else {
                     var_value.sources = Some(Sources::from([(svc_name, name)]));
                 }
@@ -1388,101 +1388,193 @@ impl Manager {
         Ok(())
     }
 
-    /// Lookup a variable or def's value within a service
-    ///
-    /// Evaluates stored def expressions to ensure freshness and acquires
-    /// appropriate read locks when executed inside a transaction.
-    ///
-    /// Args:
-    ///     var_name (Symbol): The symbol of the variable or definition to look up
-    ///     service_name (Symbol): The symbol of the service containing the variable
-    ///     txn (Option<&mut Transaction>): An optional active transaction context
-    ///
-    /// Returns:
-    ///     Result<Value, EvalError>: The retrieved runtime value, or an error
-    ///
-    /// Raises:
-    ///     EvalError::VarNotFound: If the variable does not exist in the service
-    ///     EvalError::ServiceNotFound: If the service is not found
+    /// The value of a member of a service, read under `txn` if given (see
+    /// `lookup_with_clock`)
     pub async fn lookup(
         &mut self,
         var_name: Symbol,
         service_name: Symbol,
-        mut txn: Option<&mut Transaction>,
+        txn: Option<&mut Transaction>,
     ) -> Result<Value, EvalError> {
-        // Check if service is remote
-        if self.remote_services.contains_key(&service_name) {
-            return self.remote_lookup(service_name, var_name, txn).await;
-        }
-
-        self.ensure_service_visible(service_name, txn.as_deref().map(|t| &t.id))?;
-        // Local var read. If inside a transaction, return the cached value if
-        // present, otherwise acquire a read lock lazily and cache the value.
-        // Transaction state is keyed by (service id, variable) so the same name
-        // in different services never collides.
-        let key = (self.service_net_id_for_name(service_name), var_name);
-        if let Some(t) = txn.as_deref_mut() {
-            if let Some(write) = t.written.get(&key) {
-                let committed = &self.services[&service_name].vars[&var_name].value;
-                return Ok(write.read(committed));
-            }
-            if let Some(cached) = t.read_cache.get(&key) {
-                return Ok(cached.0.clone());
-            }
-            if !t.locked.contains(&key) {
-                self.acquire_read_lock(service_name, var_name, &t.id)?;
-                t.locked.insert(key.clone());
-            }
-        }
-
-        // Return stored var value (and cache it for the transaction)
-        if let Some(service) = self.services.get(&service_name) {
-            if let Some(var_state) = service.vars.get(&var_name) {
-                let value = var_state.value.clone();
-                if let Some(t) = txn {
-                    t.read_cache.insert(key, var_state.entry());
-                }
-                return Ok(value);
-            }
-        }
-        Err(EvalError::VarNotFound(format!(
-            "Variable '{}' not found in service '{}'",
-            self.interner.get(var_name),
-            self.interner.get(service_name)
-        )))
+        self.lookup_with_clock(var_name, service_name, txn)
+            .await
+            .map(|(value, _, _)| value)
     }
 
-    /// Read a value with the clock of that same snapshot, including cached
-    /// transactional reads. Used by lookup replies to preserve the pair.
+    /// Read a member with the clock and Sources of that same snapshot. Inside
+    /// a transaction, the read is locked and repeatable, and a def is computed
+    /// from the transaction's view (`compute_on_read`); a def being computed
+    /// records the pair in its frame. Outside one, it is the stored pair.
+    ///
+    /// Raises:
+    ///     EvalError::VarNotFound: If the member does not exist in the service
+    ///     EvalError::ServiceNotFound: If the service is not found
     pub async fn lookup_with_clock(
         &mut self,
-        var_name: Symbol,
-        service_name: Symbol,
+        member: Symbol,
+        service: Symbol,
         mut txn: Option<&mut Transaction>,
     ) -> Result<ReadEntry, EvalError> {
-        if self.remote_services.contains_key(&service_name) {
-            return self
-                .remote_lookup_with_clock(service_name, var_name, txn)
-                .await;
-        }
-        let value = self
-            .lookup(var_name, service_name, txn.as_deref_mut())
-            .await?;
-        let (clock, sources) = match txn {
-            Some(txn) => {
-                let key = (self.service_net_id_for_name(service_name), var_name);
-                if txn.written.contains_key(&key) {
-                    return Ok((value, None, None));
-                }
-                let entry = &txn.read_cache[&key];
-                (entry.1.clone(), entry.2.clone())
-            }
-            None => {
-                let state = &self.services[&service_name].vars[&var_name];
-                (Some(state.vector_clock.clone()), state.sources.clone())
-            }
+        let entry = if self.remote_services.contains_key(&service) {
+            self.remote_lookup(service, member, txn.as_deref_mut())
+                .await?
+        } else {
+            self.local_lookup(member, service, txn.as_deref_mut())
+                .await?
         };
-        Ok((value, clock, sources))
+        if let Some(frame) = txn.and_then(|txn| txn.computing.last_mut()) {
+            frame.reads.insert((service, member), entry.clone());
+        }
+        Ok(entry)
+    }
+
+    async fn local_lookup(
+        &mut self,
+        member: Symbol,
+        service: Symbol,
+        txn: Option<&mut Transaction>,
+    ) -> Result<ReadEntry, EvalError> {
+        self.ensure_service_visible(service, txn.as_deref().map(|t| &t.id))?;
+        if let Some(t) = txn {
+            // Transaction state is keyed by (service id, member), so the same
+            // name in different services never collides
+            let key = (self.service_net_id_for_name(service), member);
+            if let Some(write) = t.written.get(&key) {
+                let committed = &self.services[&service].vars[&member].value;
+                // Not yet committed, so it has no clock
+                return Ok((
+                    write.read(committed),
+                    None,
+                    Some(Sources::from([(service, member)])),
+                ));
+            }
+            if let Some(cached) = t.read_cache.get(&key) {
+                return Ok(cached.clone());
+            }
+            if !t.locked.contains(&key) {
+                self.acquire_read_lock(service, member, &t.id)?;
+                t.locked.insert(key.clone());
+            }
+            if let Some(code) = self.def_code(service, member) {
+                return self.compute_on_read((service, member), &code, t).await;
+            }
+            let entry = self.stored_entry(service, member)?;
+            t.read_cache.insert(key, entry.clone());
+            return Ok(entry);
+        }
+        self.stored_entry(service, member)
+    }
+
+    fn stored_entry(&self, service: Symbol, member: Symbol) -> Result<ReadEntry, EvalError> {
+        self.services
+            .get(&service)
+            .and_then(|s| s.vars.get(&member))
+            .map(VarState::entry)
+            .ok_or_else(|| {
+                EvalError::VarNotFound(format!(
+                    "Variable '{}' not found in service '{}'",
+                    self.interner.get(member),
+                    self.interner.get(service)
+                ))
+            })
+    }
+
+    /// The code of `def`, if it is one
+    fn def_code(&self, service: Symbol, def: Symbol) -> Option<Expr> {
+        self.services.get(&service)?.defs.get(&def).cloned()
+    }
+
+    /// Compute `def`, whose code is `code`, from the view of `txn` (task 12),
+    /// paired with the clock and Sources of its static inputs (§1a). Outside
+    /// a transaction a def is pushed: propagation recomputes and stores it
+    /// when an input changes. Inside one it is pulled, because a
+    /// transaction's own writes are buffered and propagate only at commit.
+    /// The asymmetry is deliberate.
+    ///
+    /// An evaluation error aborts the transaction, even though the stored
+    /// value outlives a failed propagation; a wait or a wait-die abort passes
+    /// through unchanged.
+    async fn compute_on_read(
+        &mut self,
+        def: (Symbol, Symbol),
+        code: &Expr,
+        txn: &mut Transaction,
+    ) -> Result<ReadEntry, EvalError> {
+        let (value, reads) = self.evaluate_def(def, code, txn).await?;
+        let (pairs, complete) = self.input_pairs(def, reads, txn);
+        let (clock, sources) = join_receipts(pairs.iter());
+        Ok((value, Some(clock), sources.filter(|_| complete)))
+    }
+
+    /// Evaluate `code`, the code of `def`, under `txn`, with the pair each
+    /// member read returned. Evaluation has an empty environment and no batch
+    /// of inputs, so every member it reads goes through `lookup` under `txn`,
+    /// and is locked until the transaction ends. The def's frame detects a
+    /// cycle, and is popped on every exit.
+    async fn evaluate_def(
+        &mut self,
+        def: (Symbol, Symbol),
+        code: &Expr,
+        txn: &mut Transaction,
+    ) -> Result<(Value, HashMap<(Symbol, Symbol), ReadEntry>), EvalError> {
+        if txn.computing.iter().any(|frame| frame.def == def) {
+            return Err(EvalError::RuntimeError(format!(
+                "Cyclic definition: '{}.{}' depends on itself",
+                self.interner.get(def.0),
+                self.interner.get(def.1)
+            )));
+        }
+        txn.computing.push(Computing {
+            def,
+            reads: HashMap::new(),
+        });
+        let value = eval(
+            code,
+            &[],
+            &mut EvalContext {
+                manager: self,
+                service_name: def.0,
+                txn: Some(txn),
+            },
+        )
+        .await;
+        let frame = txn.computing.pop().expect("pushed above");
+        Ok((value?, frame.reads))
+    }
+
+    /// The pairs the value of `def` rests on, one per static input (§1a of
+    /// task 12), and whether every input has one: the pair its evaluation
+    /// read (`reads`), else the one `txn` read, else the current state of a
+    /// visible local member, such as one in a branch not taken. A remote one
+    /// neither read has none, which leaves the Sources unknown. Unread inputs
+    /// count because a def's Sources are its static inputs, and the value
+    /// agrees with any value of them
+    fn input_pairs(
+        &self,
+        (svc, def): (Symbol, Symbol),
+        mut reads: HashMap<(Symbol, Symbol), ReadEntry>,
+        txn: &Transaction,
+    ) -> (Vec<ReadEntry>, bool) {
+        let inputs: Vec<_> = self.services[&svc].graphs.inputs(svc, def).collect();
+        let pairs: Vec<_> = inputs
+            .iter()
+            .filter_map(|&(owner, member)| {
+                if let Some(pair) = reads.remove(&(owner, member)) {
+                    return Some(pair);
+                }
+                let key = (self.service_net_id_for_name(owner), member);
+                if let Some(pair) = txn.read_cache.get(&key) {
+                    return Some(pair.clone());
+                }
+                if self.remote_services.contains_key(&owner) {
+                    return None;
+                }
+                self.ensure_service_visible(owner, Some(&txn.id)).ok()?;
+                self.stored_entry(owner, member).ok()
+            })
+            .collect();
+        let complete = pairs.len() == inputs.len();
+        (pairs, complete)
     }
 
     /// Column names of a table on `service_name`, in schema order.
@@ -1640,26 +1732,17 @@ impl Manager {
         }
     }
 
-    /// The pairs `def` may select for `input`, oldest first (§3.2): the pair
-    /// `txn` read; else the deliveries of a cross-service member, starting
-    /// with the one it incorporated; else the single current pair of a
-    /// visible local member. A pair without a clock is returned as read; the
-    /// gate rejects it. A remote member without a delivery, or a local one
-    /// still initializing, has none; a remote member is never read live here
+    /// The pairs `def` may select for `input`, oldest first (§3.2): the
+    /// deliveries of a cross-service member, starting with the one it
+    /// incorporated; else the single current pair of a visible local member.
+    /// A remote member without a delivery, or a local one still
+    /// initializing, has none; a remote member is never read live here
     fn input_candidates(
         &self,
         (svc, def): (Symbol, Symbol),
         (owner, member): (Symbol, Symbol),
-        txn: Option<&Transaction>,
     ) -> Option<InputState> {
-        self.ensure_service_visible(owner, txn.map(|txn| &txn.id))
-            .ok()?;
-        if let Some(entry) = txn.and_then(|txn| {
-            txn.read_cache
-                .get(&(self.service_net_id_for_name(owner), member))
-        }) {
-            return Some(InputState::seeded(entry.clone()));
-        }
+        self.ensure_service_visible(owner, None).ok()?;
         let delivered = (owner != svc)
             .then(|| {
                 self.services
@@ -1814,7 +1897,7 @@ impl Manager {
                 absent = true;
                 continue;
             }
-            let Some(state) = self.input_candidates((svc, def), input, None) else {
+            let Some(state) = self.input_candidates((svc, def), input) else {
                 return Ok(None);
             };
             chains.push(Chain { input, state });
@@ -1871,12 +1954,7 @@ impl Manager {
         (svc, def): (Symbol, Symbol),
         delivered: bool,
     ) -> (bool, Option<EvalError>) {
-        let Some(expr) = self
-            .services
-            .get(&svc)
-            .and_then(|service| service.defs.get(&def))
-            .cloned()
-        else {
+        let Some(expr) = self.def_code(svc, def) else {
             log::warn!(
                 "recompute_def: def '{}' not found in service '{}'",
                 self.interner.get(def),
@@ -3047,33 +3125,13 @@ impl Manager {
         }
     }
 
-    /// Perform a remote variable lookup over the network
-    ///
-    /// Sends a lookup query to the node owning the remote service and registers
-    /// the local node as a transaction participant.
-    ///
-    /// Args:
-    ///     service (Symbol): The remote service symbol
-    ///     member (Symbol): The member/variable symbol within the service
-    ///     txn (Option<&mut Transaction>): The active transaction context
-    ///
-    /// Returns:
-    ///     Result<Value, EvalError>: The retrieved value, or a network/timeout error
+    /// Read a member of a remote service from its owner, with the owner's
+    /// clock and Sources for it. Inside a transaction, the owner reads it
+    /// under the shared id and joins as a participant.
     ///
     /// Raises:
     ///     EvalError::LocalDispatchFailed: If a timeout or dispatch error occurs
-    pub async fn remote_lookup(
-        &mut self,
-        service: Symbol,
-        member: Symbol,
-        txn: Option<&mut Transaction>,
-    ) -> Result<Value, EvalError> {
-        self.remote_lookup_with_clock(service, member, txn)
-            .await
-            .map(|(value, _, _)| value)
-    }
-
-    async fn remote_lookup_with_clock(
+    async fn remote_lookup(
         &mut self,
         service: Symbol,
         member: Symbol,

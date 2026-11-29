@@ -6,6 +6,10 @@ use crate::runtime::{parser::parse_string, Node};
 use futures::future::join_all;
 
 async fn node(name: &str) -> (Manager, Address) {
+    node_with(&format!("service {name} {{ var x = 0; var y = 0; }}")).await
+}
+
+async fn node_with(source: &str) -> (Manager, Address) {
     let mut net = NetworkActor::new(NodeType::Server).await.unwrap();
     let NetworkReply::ListenSuccess { addr } = net
         .handle_command(NetworkCommand::Listen {
@@ -17,11 +21,7 @@ async fn node(name: &str) -> (Manager, Address) {
     };
     let addr = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
     let mut node = Node::new();
-    node.unified_ast = parse_string(
-        &format!("service {name} {{ var x = 0; var y = 0; }}"),
-        &mut node.interner,
-    )
-    .unwrap();
+    node.unified_ast = parse_string(source, &mut node.interner).unwrap();
     node.static_checks().unwrap();
     let ast = node.unified_ast.clone();
     let manager = node
@@ -189,6 +189,107 @@ async fn real_network_readback_cycles() {
         eprintln!("{shape}: {:?}: {error}", start.elapsed());
         c.assert_clean().await;
     }
+}
+
+/// `reader` imports `service` on `owner` at `address`
+fn import(reader: &mut Manager, service: &str, address: &Address) {
+    let symbol = reader.interner.insert(service);
+    reader
+        .remote_services
+        .insert(symbol, Address::new(format!("{}/{service}", address.0)));
+}
+
+/// Run `stmts` on `origin` in one transaction while `peer` serves
+async fn run_with(
+    origin: &mut Manager,
+    service: &str,
+    stmts: &[ActionStmt],
+    peer: &mut Manager,
+) -> Result<(), EvalError> {
+    let svc = origin.interner.insert(service);
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(5), origin.execute_action(svc, stmts)) => result.expect("whole operation exceeded 5s (reply timeout is 15s)"),
+        _ = serve(peer) => unreachable!(),
+    }
+}
+
+fn parse_action(manager: &mut Manager, body: &str) -> Vec<ActionStmt> {
+    let ast = parse_string(
+        &format!("service tmp {{ pub def a = action {{ {body} }}; }}"),
+        &mut manager.interner,
+    )
+    .unwrap();
+    let Stmt::Service { decls, .. } = &ast[0] else {
+        unreachable!()
+    };
+    let Decl::DefDecl {
+        val: Expr::Action(stmts),
+        ..
+    } = &decls[0]
+    else {
+        unreachable!()
+    };
+    stmts.clone()
+}
+
+/// With compute-on-read, reading a peer's def over a member of the reader is
+/// a read-back into the reader's running transaction: it fails promptly with
+/// the named error, and both nodes clean up
+#[tokio::test]
+async fn def_over_the_reader_is_rejected_as_a_read_back() {
+    let (mut a, a_address) = node("a").await;
+    let (mut b, b_address) =
+        node_with("service a { var x = 0; } service e { pub def d = a.x + 1; }").await;
+    import(&mut a, "e", &b_address);
+    let stmts = parse_action(&mut a, "assert(e.d == 1);");
+    // `e.d` was initialized while `a` was local to its node; reads now cross
+    let a_symbol = b.interner.insert("a");
+    b.services.remove(&a_symbol);
+    import(&mut b, "a", &a_address);
+    let error = run_with(&mut a, "a", &stmts, &mut b).await.unwrap_err();
+    assert!(
+        matches!(&error, EvalError::RunningTransaction(m) if m.contains("read-back")),
+        "{error}"
+    );
+    assert!(a.pending_txns.is_empty() && b.pending_txns.is_empty());
+    let x = a.interner.insert("x");
+    assert!(matches!(
+        a.services[&a.interner.insert("a")].vars[&x].lock,
+        VarLock::Unlocked
+    ));
+    let write = parse_action(&mut a, "x = 1;");
+    run_with(&mut a, "a", &write, &mut b).await.unwrap();
+}
+
+/// A remote def read under a transaction is computed by its owner from the
+/// transaction's view, so it reflects a write a composed action made earlier
+/// in the transaction, and the history of what it was computed from reaches
+/// the reader's commit stamp
+#[tokio::test]
+async fn remote_def_reflects_the_transaction_and_carries_its_history() {
+    let (mut a, _) = node("a").await;
+    let (mut b, b_address) = node_with("service e { var u = 0; pub def d = u + 1; }").await;
+    let e = b.interner.insert("e");
+    let write = parse_action(&mut b, "u = 4;");
+    b.execute_action(e, &write).await.unwrap();
+    import(&mut a, "e", &b_address);
+    let [a_svc, x, e, u] = ["a", "x", "e", "u"].map(|n| a.interner.insert(n));
+
+    let stmts = parse_action(&mut a, "x = e.d + 1;");
+    run_with(&mut a, "a", &stmts, &mut b).await.unwrap();
+    let state = &a.services[&a_svc].vars[&x];
+    assert_eq!(state.value, Value::Int { val: 6 });
+    assert_eq!(state.vector_clock.get(&(e, u)), Some(&1));
+
+    let set_u = Value::ActionClosure {
+        stmts: parse_action(&mut a, "u = 9;"),
+        env: vec![],
+        service_net_id: ServiceNetId(format!("{}/e", b_address.0)),
+    };
+    let mut stmts = vec![ActionStmt::Do(Expr::Literal { val: set_u })];
+    stmts.extend(parse_action(&mut a, "x = e.d;"));
+    run_with(&mut a, "a", &stmts, &mut b).await.unwrap();
+    assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 10 });
 }
 
 #[test]

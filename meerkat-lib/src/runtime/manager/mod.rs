@@ -247,9 +247,9 @@ fn reached(target: &VClock, (_, clock, sources): &ReadEntry) -> bool {
 /// Whether `pairs`, one per input, form a batch the gate of §5.3 accepts:
 /// each has caught up with the join of all their clocks. This is
 /// `close_batch` with a single candidate per input
-fn is_batch(pairs: &[ReadEntry]) -> bool {
-    let target = join_clocks(pairs.iter().filter_map(|(_, clock, _)| clock.as_ref()));
-    pairs.iter().all(|pair| reached(&target, pair))
+fn is_batch<'a>(mut pairs: impl Iterator<Item = &'a ReadEntry> + Clone) -> bool {
+    let target = join_clocks(pairs.clone().filter_map(|(_, clock, _)| clock.as_ref()));
+    pairs.all(|pair| reached(&target, pair))
 }
 
 /// The clock and Sources of a def evaluated against `receipts`, one pair per
@@ -1203,23 +1203,23 @@ impl Manager {
                         self.services.get_mut(&svc_name).unwrap().graphs =
                             graphs.remove(&svc_name).unwrap_or_default();
                     }
-                    let (pairs, complete) = self.input_pairs((svc_name, name), reads, &txn);
-                    // The pairs must form a batch, as any the def later selects
-                    if !is_batch(&pairs) {
+                    // Paired, as a def computed on read, with what it read,
+                    // which must form a batch, as any the def later selects
+                    if !is_batch(reads.values()) {
                         return Err(EvalError::RuntimeError(format!(
                             "Cannot initialize '{}.{}': input clocks are missing or inconsistent",
                             self.interner.get(svc_name),
                             self.interner.get(name),
                         )));
                     }
-                    let (vector_clock, sources) = join_receipts(pairs.iter());
+                    let (vector_clock, sources) = join_receipts(reads.values());
                     codec::validate_clock_bounds(
                         vector_clock.len(),
                         vector_clock.values().copied(),
                     )
                     .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
                     var_value.vector_clock = vector_clock;
-                    var_value.sources = sources.filter(|_| complete);
+                    var_value.sources = sources;
                 } else {
                     var_value.sources = Some(Sources::from([(svc_name, name)]));
                 }
@@ -1487,7 +1487,9 @@ impl Manager {
     }
 
     /// Compute `def`, whose code is `code`, from the view of `txn` (task 12),
-    /// paired with the clock and Sources of its static inputs (§1a). Outside
+    /// paired with the clock and Sources of what its evaluation read (§1a).
+    /// Inputs it did not read, such as those of a branch not taken, cannot
+    /// affect the value, so the pair does not depend on them. Outside
     /// a transaction a def is pushed: propagation recomputes and stores it
     /// when an input changes. Inside one it is pulled, because a
     /// transaction's own writes are buffered and propagate only at commit.
@@ -1503,9 +1505,8 @@ impl Manager {
         txn: &mut Transaction,
     ) -> Result<ReadEntry, EvalError> {
         let (value, reads) = self.evaluate_def(def, code, txn).await?;
-        let (pairs, complete) = self.input_pairs(def, reads, txn);
-        let (clock, sources) = join_receipts(pairs.iter());
-        Ok((value, Some(clock), sources.filter(|_| complete)))
+        let (clock, sources) = join_receipts(reads.values());
+        Ok((value, Some(clock), sources))
     }
 
     /// Evaluate `code`, the code of `def`, under `txn`, with the pair each
@@ -1542,41 +1543,6 @@ impl Manager {
         .await;
         let frame = txn.computing.pop().expect("pushed above");
         Ok((value?, frame.reads))
-    }
-
-    /// The pairs the value of `def` rests on, one per static input (§1a of
-    /// task 12), and whether every input has one: the pair its evaluation
-    /// read (`reads`), else the one `txn` read, else the current state of a
-    /// visible local member, such as one in a branch not taken. A remote one
-    /// neither read has none, which leaves the Sources unknown. Unread inputs
-    /// count because a def's Sources are its static inputs, and the value
-    /// agrees with any value of them
-    fn input_pairs(
-        &self,
-        (svc, def): (Symbol, Symbol),
-        mut reads: HashMap<(Symbol, Symbol), ReadEntry>,
-        txn: &Transaction,
-    ) -> (Vec<ReadEntry>, bool) {
-        let inputs: Vec<_> = self.services[&svc].graphs.inputs(svc, def).collect();
-        let pairs: Vec<_> = inputs
-            .iter()
-            .filter_map(|&(owner, member)| {
-                if let Some(pair) = reads.remove(&(owner, member)) {
-                    return Some(pair);
-                }
-                let key = (self.service_net_id_for_name(owner), member);
-                if let Some(pair) = txn.read_cache.get(&key).or_else(|| txn.computed.get(&key)) {
-                    return Some(pair.clone());
-                }
-                if self.remote_services.contains_key(&owner) {
-                    return None;
-                }
-                self.ensure_service_visible(owner, Some(&txn.id)).ok()?;
-                self.stored_entry(owner, member).ok()
-            })
-            .collect();
-        let complete = pairs.len() == inputs.len();
-        (pairs, complete)
     }
 
     /// Column names of a table on `service_name`, in schema order.

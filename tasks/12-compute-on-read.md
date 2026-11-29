@@ -111,83 +111,65 @@ path.
 #### 1a. The clock and Sources of a computed def
 
 A def has no clock dimension of its own. The pair a recompute returns is a
-receipt for the value it computed, and it must be a pair that propagation's
-batch check accepts, because initialization feeds it to that check (below).
-So build it, and a def's first pair at initialization, with **one rule**
-(`input_pairs`), over the def's **static inputs** (`graphs.inputs`), not just
-the reads this evaluation made:
+receipt for the value it computed: **the join of the clocks, and the union of
+the Sources, of exactly the pairs its evaluation read** (`join_receipts`), as
+recorded in the recompute's frame (below). A read contributes the pair it
+returned: for a local var, its snapshot pair; for a remote member, the pair in
+the lookup reply; for a def, its own receipt; for this transaction's buffered
+write, no clock and its own name as a Source. A def's first pair at
+initialization is built the same way.
 
-- an input the evaluation read contributes **the pair that read returned**,
-  as recorded in the recompute's frame (below): for a local var, its snapshot
-  pair; for a remote member, the pair in the lookup reply; for a def, its own
-  receipt; for this transaction's buffered write, no clock and its own name
-  as a Source;
-- an input the evaluation did not read, such as one in a branch not taken,
-  contributes the pair this transaction read or computed earlier, if any
-  (`read_cache`, which keeps remote pairs only during initialization, or
-  `computed`); else a local one contributes its current state
-  (`vars[member].entry()`);
-- a remote input neither read contributes no clock and makes the receipt's
-  Sources unknown, without a network read. Do not use a `dep_cache` delivery
-  for it: a delivery would give known Sources with a clock unrelated to
-  anything this transaction read.
+An input the evaluation did not read, such as one in a branch not taken,
+contributes nothing. It cannot affect the value, so the value does not depend
+on it, and Sources say what a value depends on. With `def a = if s.flag then
+s.x else s.y;` and `flag == true`, `a`'s Sources are those of `s.flag` and
+`s.x`. A downstream `def b = a + s.y;` then accepts `a` with any version of
+`s.y`, because `a` does not claim to depend on it.
 
-The receipt's clock is the join of those clocks and its Sources the union of
-those Sources (`join_receipts`). Do not build it with `input_candidates`,
-which serves propagation: for an unread remote input it returns any
-`dep_cache` delivery. Do not apply `close_batch`'s rejection to the receipt
-itself: the receipt only reports what the value is consistent with, and the
-batch check happens where it is consumed.
+So a computed def's Sources are **dynamic**: what this value read, where
+propagation's are a def's static inputs (`graphs.inputs`). Both say truthfully
+what a value depends on, so they mix in a batch: `caught_up` constrains a pair
+only on the dimensions of its own Sources. A def's stored pair gets static
+Sources again from its first propagation. An earlier version of this spec gave
+the receipt static Sources and filled in an unread input's clock by sampling
+its current state, without a lock. A memoised receipt could then keep a sample
+that a later delivery had advanced, and fail initialization's batch check
+against a direct read of the same input, although the value did not depend on
+it. Taking only what was read leaves nothing to sample.
 
-Why the unread inputs count: with `def a = if s.flag then s.x else s.y;` and
-`flag == true`, a receipt with only the reads made would have no clock for
-`s.y` while `a`'s Sources include it. If `s.y` had been updated, a downstream
-`def b = a + s.y;` would then fail `close_batch`, because `a` would appear
-not to have caught up on `s.y`. Including `s.y`'s current state is sound: `a`'s
-value is the same for any value of the branch it did not take, so it agrees
-with `s.y`'s current value too.
+Do not apply `close_batch`'s rejection to the receipt itself: the receipt only
+reports what the value is consistent with, and the batch check happens where
+it is consumed.
 
-The commit stamp covers what the transaction **read**, not the receipt. A
-computed def's reads are recorded on their own: a local var's snapshot in
-`read_cache`, a remote member's clock in `participant_history`
-(`remote_lookup`). An unread input cannot affect the value, so its clock would
-only make the stamp larger than the reads require, and a later batch check
-would then wait for history the value never used. So `transaction_history`
-does not join a def's receipt, and §3 memoises defs apart from `read_cache`.
-The receipt includes unread inputs only to agree with the def's static
-Sources, as above.
+The commit stamp covers what the transaction **read**. A computed def's reads
+are recorded on their own: a local var's snapshot in `read_cache`, a remote
+member's clock in `participant_history` (`remote_lookup`). So
+`transaction_history` does not join a def's receipt, and §3 memoises defs
+apart from `read_cache`.
 
 The receipt is consumed in two places:
 
 - **A participant answering a transactional read of a def.**
   `remote_read_participant` returns the receipt through `lookup_with_clock`,
   and the originator merges its clock into `txn.participant_history`
-  (`remote_lookup`, `manager/mod.rs:3057`). Without it, `x = remote.d + 1`
-  would not carry the history of what `d` was computed from, which is the
-  guarantee #262 added for statements. The reply carries one clock, so this
-  also merges the clocks of `d`'s unread inputs: conservative, and tracked in
-  #304. During initialization the originator also keeps the pair to seed the
-  def that read it.
+  (`remote_lookup`). Without it, `x = remote.d + 1` would not carry the
+  history of what `d` was computed from, which is the guarantee #262 added for
+  statements. As the receipt covers only what `d` read, so does the stamp,
+  as for a local def (#304). During initialization the originator also keeps
+  the pair to seed the def that read it.
 - **Service initialization.** Initialization evaluates each def as a
-  recompute does, in a frame, and builds its first pair with `input_pairs`
-  from that frame, then checks that the pairs form a batch (`is_batch`:
-  `close_batch` with one candidate per input). An input that is a def
-  contributes the receipt its read computed, not its stored pair, which can
-  lag behind its inputs until propagation catches up: the stored pair would
-  give a fresh value an old clock, or fail the batch check when the def's
-  input is also read directly.
-
-As with initialization today, the current state of an unread input is sampled
-without a read lock, so an input updated between that sample and a later
-locked read can still make a downstream batch check fail. That is today's
-behavior, not a new failure; locking unread inputs would give up "unread
-defs and branches lock nothing".
+  recompute does, in a frame, pairs it with what it read, and checks that
+  those pairs form a batch (`is_batch`: `close_batch` with one candidate per
+  input). An input that is a def contributes the receipt its read computed,
+  not its stored pair, which can lag behind its inputs until propagation
+  catches up: the stored pair would give a fresh value an old clock, or fail
+  the batch check when the def's input is also read directly.
 
 Record a recompute's reads in a frame on `Transaction`, pushed on entry and
 popped on every exit. The frame maps each member read during the recompute
-to the pair that read returned, remote reads included, so the rule above
-builds the receipt from exactly what was read. The stack of frames is also
-§4's in-progress set.
+to the pair that read returned, remote reads included, so the receipt is
+built from exactly what was read. The stack of frames is also §4's
+in-progress set.
 
 ### 2. The recompute
 
@@ -778,20 +760,21 @@ those two hooks in place.
     `u`, gives `x` a clock that includes `u`'s history; the same with a remote
     `d` includes the history of what the owner computed `d` from. And a
     memoised def invalidated by a later write still leaves its inputs' history
-    in the commit stamp. An input of a local `d` in a branch not taken is not in
-    the stamp.
+    in the commit stamp. An input of `d`, local or remote, in a branch not
+    taken is not in the stamp.
 15. **New — initialization.** A service whose def `b` reads an earlier def `a`
-    initializes, with the same Sources for `b` as before this task. Cover:
+    initializes, each def paired with what it read (§1a). Cover:
     - an unconditional chain;
     - `a` choosing between local `x` and `y` with a condition, one branch not
-      taken: both stay in `b`'s Sources;
+      taken: only the taken branch is in `a`'s Sources;
     - the case where the untaken input is also read directly downstream and
       has an advanced clock: with an existing service `s` where
       `flag == true` and `s.y` has been updated, a new service declaring
       `def a = if s.flag then s.x else s.y;` and `def b = a + s.y;`
       initializes `b` without a batch error;
     - `a` choosing between a local input and a remote one, with the remote
-      branch not taken: `b`'s Sources stay unknown, as today.
+      branch not taken: `a`'s and `b`'s Sources are known, from what they
+      read.
 16. **New — tables.** A def that folds over a table sees rows inserted earlier
     in the same transaction (`BufferedWrite::Append`), including in a `for`
     loop in a `@test` block.

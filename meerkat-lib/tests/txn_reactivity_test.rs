@@ -837,13 +837,14 @@ async fn test_wait_inside_a_recompute_parks_and_resumes() {
         .unwrap();
 }
 
-/// Initialization pairs each def with the Sources of its static inputs,
-/// including those of a branch not taken, and reads an earlier def's value
-/// computed under its transaction. A remote input not read leaves the Sources
-/// unknown, and an untaken input whose clock has advanced does not stop a
-/// downstream def from initializing.
+/// Initialization pairs each def, as a def computed on read is paired, with
+/// what its evaluation read, including an earlier def's pair computed under
+/// its transaction. An input of a branch not taken is not among its Sources,
+/// so its advanced clock does not stop a downstream def that reads it
+/// directly from initializing, and an unread remote input does not leave the
+/// Sources unknown.
 #[tokio::test]
-async fn test_initialization_keeps_the_sources_of_untaken_branches() {
+async fn test_initialization_pairs_defs_with_what_they_read() {
     let (mut m, blocks) = setup(
         "service s { var flag = true; var x = 1; var y = 2; }
          service rmt { var w = 0; }
@@ -853,11 +854,14 @@ async fn test_initialization_keeps_the_sources_of_untaken_branches() {
     .await;
     let [s, flag, x, y, n, a, b, rmt] =
         ["s", "flag", "x", "y", "n", "a", "b", "rmt"].map(|name| m.interner.insert(name));
-    let sources = Some(HashSet::from([(s, flag), (s, x), (s, y)]));
-    assert_eq!(m.services[&n].vars[&b].sources, sources);
+    assert_eq!(
+        m.services[&n].vars[&a].sources,
+        Some(HashSet::from([(s, flag), (s, x)]))
+    );
+    let both = Some(HashSet::from([(s, flag), (s, x), (s, y)]));
+    assert_eq!(m.services[&n].vars[&b].sources, both);
 
-    // `s.y` advances, and a new service reads it both through the untaken
-    // branch of `a` and directly
+    // `s.y` advances; `b` reads it directly, `a` not at all
     m.execute_test_block(s, &blocks[0].1).await.unwrap();
     create(
         &mut m,
@@ -867,7 +871,8 @@ async fn test_initialization_keeps_the_sources_of_untaken_branches() {
     .unwrap();
     let n2 = m.interner.insert("n2");
     assert_eq!(m.services[&n2].vars[&b].value, Value::Int { val: 4 });
-    assert_eq!(m.services[&n2].vars[&b].sources, sources);
+    assert_eq!(m.services[&n2].vars[&b].sources, both);
+    assert_eq!(m.services[&n2].vars[&a].vector_clock.get(&(s, y)), None);
 
     // A remote branch not taken
     m.services.remove(&rmt);
@@ -882,9 +887,11 @@ async fn test_initialization_keeps_the_sources_of_untaken_branches() {
     .await
     .unwrap();
     let n3 = m.interner.insert("n3");
+    let [f, v] = ["f", "v"].map(|name| m.interner.insert(name));
+    let read = Some(HashSet::from([(n3, f), (n3, v)]));
     assert_eq!(m.services[&n3].vars[&b].value, Value::Int { val: 2 });
-    assert_eq!(m.services[&n3].vars[&a].sources, None);
-    assert_eq!(m.services[&n3].vars[&b].sources, None);
+    assert_eq!(m.services[&n3].vars[&a].sources, read);
+    assert_eq!(m.services[&n3].vars[&b].sources, read);
 }
 
 /// The commit stamp covers what a transaction read. A def's input in a branch

@@ -309,6 +309,31 @@ async fn remote_def_reflects_the_transaction_and_carries_its_history() {
     assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 10 });
 }
 
+/// A remote def's owner pairs it with what its evaluation read, so the
+/// reader's commit stamp leaves out an input of a branch not taken, as it
+/// would for a local def (#304)
+#[tokio::test]
+async fn remote_def_brings_only_what_it_read_into_the_stamp() {
+    let (mut b, b_address) = node_with(
+        "service e { var flag = true; var x = 1; var y = 0; pub def d = if flag then x else y; }",
+    )
+    .await;
+    let e = b.interner.insert("e");
+    for body in ["x = 3;", "y = 2;"] {
+        let write = parse_action(&mut b, body);
+        b.execute_action(e, &write).await.unwrap();
+    }
+    let (mut a, _) = node("a").await;
+    import(&mut a, "e", &b_address);
+    let stmts = parse_action(&mut a, "x = e.d;");
+    run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
+    let [a_svc, x, e, y] = ["a", "x", "e", "y"].map(|n| a.interner.insert(n));
+    let state = &a.services[&a_svc].vars[&x];
+    assert_eq!(state.value, Value::Int { val: 3 });
+    assert_eq!(state.vector_clock.get(&(e, x)), Some(&1));
+    assert_eq!(state.vector_clock.get(&(e, y)), None);
+}
+
 /// A def memoised on the originator and computed from a remote def is
 /// forgotten when a composed action may write its inputs, two levels down
 /// (§3b), and the owner recomputes the remote def for the new request (§3c).

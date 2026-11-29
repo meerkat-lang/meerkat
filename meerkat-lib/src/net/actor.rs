@@ -296,11 +296,14 @@ impl NetworkActor {
         self.local_peer_id.to_string()
     }
 
-    /// Hand `events` back, to be received again in order, ahead of the
-    /// channel: how bootstrap import resolution passes the next consumer what
-    /// it received but does not handle
+    /// Hand `events` back, to be received again in order, ahead of anything
+    /// still queued: how a consumer such as bootstrap import resolution
+    /// passes the next one what it received but does not handle
     pub fn requeue(&mut self, events: impl IntoIterator<Item = NetworkEvent>) {
-        self.requeued.extend(events);
+        let events: Vec<_> = events.into_iter().collect();
+        for event in events.into_iter().rev() {
+            self.requeued.push_front(event);
+        }
     }
 
     /// The next event, waiting for one; `None` once the network has shut

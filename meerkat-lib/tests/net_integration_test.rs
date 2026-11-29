@@ -1360,3 +1360,29 @@ async fn test_events_received_during_import_resolution_reach_the_next_receiver()
     }
     assert_eq!(requests, vec![1, 2]);
 }
+
+/// Events handed back to a network actor are received again first, in their
+/// own order, ahead of events still queued from an earlier hand-back
+#[tokio::test(flavor = "multi_thread")]
+async fn test_requeued_events_come_back_first_in_order() {
+    let mut net = NetworkActor::new(NodeType::Server).await.unwrap();
+    let event = |n: u64| NetworkEvent::MessageReceived {
+        peer: "peer".into(),
+        msg: MeerkatMessage::WaitParked { request_id: n },
+    };
+    let id = |event: Option<NetworkEvent>| match event {
+        Some(NetworkEvent::MessageReceived {
+            msg: MeerkatMessage::WaitParked { request_id },
+            ..
+        }) => request_id,
+        other => panic!("unexpected {other:?}"),
+    };
+    net.requeue([event(1), event(2)]);
+    assert_eq!(id(net.recv_event().await), 1);
+    net.requeue([event(0), event(1)]);
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        order.push(id(net.recv_event().await));
+    }
+    assert_eq!(order, vec![0, 1, 2]);
+}

@@ -362,7 +362,11 @@ impl Node {
     ///   `net` (`&mut NetworkActor`): Active network actor
     ///
     /// Events it receives but does not handle stay queued on `net`, in order,
-    /// for whoever receives next, normally the `Manager` it is handed to.
+    /// for whoever receives from it next: the `Manager`, when `net` is handed
+    /// to it, as on the server path. A throwaway actor created only to resolve
+    /// imports (`resolve_imports_with_net` with no network) is dropped with its
+    /// queue. Nothing for the runtime can arrive there: its address reaches
+    /// only the import servers, and the runtime later listens on its own.
     ///
     /// Returns:
     ///   `Result<Vec<Stmt>>`: Imported statements

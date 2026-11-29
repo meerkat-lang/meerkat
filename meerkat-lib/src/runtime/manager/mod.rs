@@ -2952,9 +2952,16 @@ impl Manager {
         request_id: u64,
         timeout_msg: String,
     ) -> Result<ReplyWait, EvalError> {
-        let net = self.network.as_mut().ok_or_else(|| {
-            EvalError::LocalDispatchFailed("No network layer available".to_string())
-        })?;
+        if self.network.is_none() {
+            return Err(EvalError::LocalDispatchFailed(
+                "No network layer available".to_string(),
+            ));
+        }
+        // Registered before sending, so a reply can never precede it. The
+        // terminal reply removes it; a keepalive leaves it (#307)
+        let (tx, mailbox) = mpsc::unbounded_channel::<MeerkatMessage>();
+        self.pending_replies.insert(request_id, tx);
+        let net = self.network.as_mut().expect("checked above");
         let reply = net
             .handle_command(NetworkCommand::SendMessage {
                 addr: addr.clone(),
@@ -2962,12 +2969,10 @@ impl Manager {
             })
             .await;
         if let NetworkReply::Failure(e) = reply {
+            self.pending_replies.remove(&request_id);
             log::warn!("Failed to dispatch request to {}: {}", addr.0, e);
             return Err(EvalError::LocalDispatchFailed(e));
         }
-        // The terminal reply removes it; a keepalive leaves it (#307)
-        let (tx, mailbox) = mpsc::unbounded_channel::<MeerkatMessage>();
-        self.pending_replies.insert(request_id, tx);
         Ok(ReplyWait {
             mailbox,
             deadline: TimerInstant::now() + REPLY_TIMEOUT,

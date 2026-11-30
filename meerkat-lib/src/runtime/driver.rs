@@ -162,7 +162,11 @@ impl Runtime {
             }
         };
         match event {
-            Event::Command(operation) => self.start_operation(operation).await,
+            Event::Command(operation) => {
+                self.start_operation(operation).await;
+                // Its commits can give held updates their first values
+                self.manager.complete_code_updates().await;
+            }
             Event::Stop => {
                 let mut inbox = self.manager.inbox.take().expect("attached runtime");
                 inbox.rx.close();
@@ -180,7 +184,6 @@ impl Runtime {
             }
             other => self.manager.dispatch_runtime_event(other, true).await,
         }
-        self.manager.complete_code_updates().await;
         true
     }
 

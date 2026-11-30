@@ -54,9 +54,7 @@ pub const WAIT_DIE_RETRY_BACKOFF_MS: u64 = 2;
 /// wait must give the holder time to commit, so this is longer than a die's.
 pub const WAIT_ON_RETRY_BACKOFF_MS: u64 = 20;
 
-/// Pause between two attempts of a transaction in `execute_transaction`,
-/// and between two checks for a code update's first values in
-/// `await_first_values`.
+/// Pause between two attempts of a transaction in `execute_transaction`.
 ///
 /// Without it all `MAX_WAIT_DIE_RETRIES` attempts run back to back. A
 /// transaction with no participants awaits nothing on the retry path -- there
@@ -398,13 +396,18 @@ impl ParkedRequest {
     }
 }
 
-/// An applied code update awaiting the first values of its new defs
-struct Completing {
+/// A peer's code update request, from its admission until it is answered
+struct UpdateRequest {
     request_id: u64,
     /// The peer that sent the request
     peer: String,
     /// Where the request is answered
     reply_to: String,
+}
+
+/// An applied code update awaiting the first values of its new defs
+struct Completing {
+    request: UpdateRequest,
     defs: Vec<(Symbol, Symbol)>,
     deadline: TimerInstant,
 }
@@ -433,10 +436,9 @@ pub struct Manager {
     deferred_deliveries: Vec<DeferredDelivery>,
     /// Shared by server dispatch and RPC waits; completing never starts an RPC.
     completing_updates: Vec<Completing>,
-    /// The peers whose code updates are being applied, innermost last: one
-    /// that waits on a remote call lets the node serve other requests, more
-    /// updates among them
-    applying_updates: Vec<String>,
+    /// The code updates being applied, innermost last: one that waits on a
+    /// remote call lets the node serve other requests, more updates among them
+    applying_updates: Vec<UpdateRequest>,
     /// (Probabilistically) unique identifier of this node, used in transaction
     /// ids so ids minted on different nodes never collide.
     pub node_id: u64,
@@ -2148,12 +2150,14 @@ impl Manager {
         source: &str,
         reply_to: String,
     ) {
+        let mut request = UpdateRequest {
+            request_id,
+            peer,
+            reply_to,
+        };
         let pending = self
-            .completing_updates
-            .iter()
-            .map(|held| &held.peer)
-            .chain(&self.applying_updates)
-            .filter(|from| **from == peer)
+            .admitted_updates()
+            .filter(|admitted| admitted.peer == request.peer)
             .count();
         let stmts = if pending >= MAX_PENDING_UPDATES_PER_PEER {
             Err("Too many pending updates from this peer".to_string())
@@ -2170,28 +2174,33 @@ impl Manager {
                     Some(tid) => crate::runtime::update::Transaction::new_with_id(tid, stmts),
                     None => crate::runtime::update::Transaction::new(stmts),
                 };
-                // The update counts from here on: applying it may wait on a
-                // remote call, during which the peer can ask for another
-                self.applying_updates.push(peer.clone());
+                // The update counts, and its peer receives keepalives, from
+                // here on: applying it may wait on a remote call, during which
+                // the peer can ask for another. Nested applications finish
+                // first, so the innermost is this one
+                self.applying_updates.push(request);
                 let result = Box::pin(txn.apply(self)).await;
-                self.applying_updates.pop();
+                request = self.applying_updates.pop().expect("pushed above");
                 result.map_err(|e| e.to_string())
             }
             Err(e) => Err(e),
         };
         match result {
             Ok(defs) => self.completing_updates.push(Completing {
-                request_id,
-                peer,
-                reply_to,
+                request,
                 defs,
                 deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
             }),
-            Err(error) => {
-                self.reply_update_service(request_id, &reply_to, Some(error))
-                    .await
-            }
+            Err(error) => self.reply_update_service(&request, Some(error)).await,
         }
+    }
+
+    /// The peers' code update requests being applied or held, each once
+    fn admitted_updates(&self) -> impl Iterator<Item = &UpdateRequest> {
+        self.completing_updates
+            .iter()
+            .map(|held| &held.request)
+            .chain(&self.applying_updates)
     }
 
     /// Advance applied updates using paired inputs already available locally.
@@ -2207,34 +2216,32 @@ impl Manager {
                 Ok(Some(waiting)) => Some(self.uninitialized(waiting).to_string()),
                 Err(e) => Some(e.to_string()),
             };
-            self.reply_update_service(held.request_id, &held.reply_to, error)
-                .await;
+            self.reply_update_service(&held.request, error).await;
         }
     }
 
     /// Answer an `UpdateServiceRequest`, unless its sender gave no address
-    async fn reply_update_service(
-        &mut self,
-        request_id: u64,
-        reply_to: &str,
-        error: Option<String>,
-    ) {
-        if !reply_to.is_empty() {
+    async fn reply_update_service(&mut self, request: &UpdateRequest, error: Option<String>) {
+        if !request.reply_to.is_empty() {
             self.send_oneway(
-                Address::new(reply_to),
-                MeerkatMessage::UpdateServiceResponse { request_id, error },
+                Address::new(&request.reply_to),
+                MeerkatMessage::UpdateServiceResponse {
+                    request_id: request.request_id,
+                    error,
+                },
             )
             .await;
         }
     }
 
-    /// Reassure requests waiting on locks or the first values of a code update.
+    /// Reassure requests waiting on locks, or on a code update being applied
+    /// or awaiting first values.
     pub async fn keepalive_waiters(&mut self) {
         let mut targets = self.parked_keepalive_targets();
         targets.extend(
-            self.completing_updates
-                .iter()
-                .map(|held| (held.request_id, held.reply_to.clone())),
+            self.admitted_updates()
+                .filter(|request| !request.reply_to.is_empty())
+                .map(|request| (request.request_id, request.reply_to.clone())),
         );
         for (request_id, reply_to) in targets {
             self.send_oneway(
@@ -2245,24 +2252,37 @@ impl Manager {
         }
     }
 
-    /// Drive a top-level code update until its new defs have first values.
+    /// Serve the node as at a request boundary until a committed top-level
+    /// code update's new defs have first values, rechecking them after each
+    /// event and at the deadline; nothing polls. Commands are deferred, and
+    /// the deadline is checked after every event, so a steady stream of them
+    /// cannot postpone it. Scaffolding: the wait keeps the caller's stack and
+    /// `Manager` borrow until #213 releases the borrow while it waits
     pub async fn await_first_values(&mut self, defs: &[(Symbol, Symbol)]) -> Result<(), EvalError> {
-        let deadline = web_time::Instant::now() + FIRST_VALUE_TIMEOUT;
-        let mut keepalive = web_time::Instant::now() + KEEPALIVE_INTERVAL;
+        let deadline = TimerInstant::now() + FIRST_VALUE_TIMEOUT;
         loop {
-            self.serve_network_events().await;
             let Some(waiting) = self.first_values(defs).await? else {
                 return Ok(());
             };
-            let now = web_time::Instant::now();
-            if now >= deadline {
+            if TimerInstant::now() >= deadline {
                 return Err(self.uninitialized(waiting));
             }
-            if now >= keepalive {
-                self.keepalive_waiters().await;
-                keepalive = now + KEEPALIVE_INTERVAL;
-            }
-            retry_backoff(10).await;
+            // As at the driver's boundary, due maintenance precedes a
+            // deferred backlog
+            let event = if self.maintenance_is_due() {
+                Event::Maintenance
+            } else if let Some(event) = self.take_deferred_network() {
+                Event::Network(event)
+            } else {
+                tokio::select! {
+                    biased;
+                    () = sleep_until(deadline) => continue,
+                    // A closed legacy network would report closure forever
+                    event = self.receive_event(), if !self.network_closed => event,
+                }
+            };
+            self.dispatch_runtime_event(event, true).await;
+            self.wake_freed().await;
         }
     }
 
@@ -2700,17 +2720,24 @@ impl Manager {
         }
     }
 
-    fn maintenance_due(&self) -> TimerInstant {
+    /// The next keepalive or held-update deadline. Only parked requests and
+    /// admitted updates need keepalives, so an idle node sets no timer. After
+    /// an idle spell the first keepalive may come early, which is harmless
+    fn maintenance_due(&self) -> Option<TimerInstant> {
+        let awaited = self.admitted_updates().next().is_some()
+            || self.wait_queue.values().any(|parked| !parked.is_empty());
         self.completing_updates
             .iter()
             .map(|held| held.deadline)
-            .fold(self.keepalive_due, std::cmp::min)
+            .chain(awaited.then_some(self.keepalive_due))
+            .min()
     }
 
     /// Whether a keepalive or held-update deadline has passed, so that a
     /// boundary serving a deferred backlog handles maintenance first
     pub(crate) fn maintenance_is_due(&self) -> bool {
-        TimerInstant::now() >= self.maintenance_due()
+        self.maintenance_due()
+            .is_some_and(|at| TimerInstant::now() >= at)
     }
 
     /// Await ingress or the next maintenance deadline, computed afresh on
@@ -2722,7 +2749,12 @@ impl Manager {
         let at = self.maintenance_due();
         tokio::select! {
             biased;
-            () = sleep_until(at) => Event::Maintenance,
+            () = async {
+                match at {
+                    Some(at) => sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => Event::Maintenance,
             event = async {
                 match (self.inbox.as_mut(), self.network.as_mut()) {
                     (Some(inbox), _) => inbox.rx.recv().await.unwrap_or(Event::Stop),
@@ -2744,20 +2776,28 @@ impl Manager {
                     self.keepalive_waiters().await;
                     self.keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
                 }
-                self.complete_code_updates().await;
             }
             // Even a local post-commit first-value wait may serve network
             // requests, but must not start the next command before it finishes.
-            command @ (Event::Command(_) | Event::Stop) => self.deferred_events.push_back(command),
-            Event::NetworkClosed => self.network_closed = true,
+            command @ (Event::Command(_) | Event::Stop) => {
+                self.deferred_events.push_back(command);
+                return;
+            }
+            Event::NetworkClosed => {
+                self.network_closed = true;
+                return;
+            }
         }
+        // Deliveries, code updates and commits can give held updates their
+        // first values, and maintenance includes their deadlines
+        self.complete_code_updates().await;
     }
 
     async fn dispatch_events(&mut self, serve: bool) {
         // Take from the inbox only what was queued on entry: a producer that
         // keeps submitting commands, which this pass only defers, must not keep
-        // the caller (such as a first-value wait) from its own checks. Legacy
-        // callers read the network directly, as before.
+        // the caller from its own checks. Legacy callers read the network
+        // directly, as before.
         let mut queued = self
             .inbox
             .as_ref()
@@ -2776,6 +2816,8 @@ impl Manager {
             };
             self.dispatch_runtime_event(event, serve).await;
         }
+        // Legacy loops on this pass, such as the browser adapter's, wait on no
+        // deadline, so held updates time out here
         self.complete_code_updates().await;
     }
 
@@ -3102,7 +3144,6 @@ impl Manager {
                 event = self.receive_event() => event,
             };
             self.dispatch_runtime_event(event, false).await;
-            self.complete_code_updates().await;
             // Recheck the reply and deadline after each event. A producer can
             // keep the inbox nonempty indefinitely, including with commands
             // that this pump only defers.

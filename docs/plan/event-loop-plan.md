@@ -269,8 +269,8 @@ Slice B's current-thread transport tests establish that libp2p works with the
 native executor inside a `LocalSet`; they do not exercise suspended local action
 tasks, which #213 introduces with `spawn_local`. Blocking served-file reads
 (#253) and long synchronous evaluations can now stall the swarm on that thread;
-record this limit in B's final review. Maintenance still wakes every five seconds
-without waiters; arming only while needed is an optional slice D simplification.
+record this limit in B's final review. Slice D arms maintenance only while a
+request is parked or an update is held, so an idle node sets no timer.
 
 The slice B reviewer also observed `diamond_topology` fail during a startup RPC
 once in four branch runs and once in five runs on main (`6d955b3`). This is

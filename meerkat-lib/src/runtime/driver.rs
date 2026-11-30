@@ -1,6 +1,6 @@
 //! One owner for commands and network dispatch. Commands still run to completion
 //! here; #213 will spawn them as local tasks and remove the nested RPC pump.
-//! Embedders drive this on their existing executor. Native frontends use a
+//! Native embedders drive this on their existing Tokio runtime. Frontends use a
 //! current-thread Tokio runtime with a `LocalSet`; browsers use their executor.
 
 use super::ast::{ActionStmt, Stmt, Value};
@@ -100,6 +100,9 @@ impl Runtime {
     /// Transfer network reception, including bootstrap's returned events, to
     /// the runtime. The actor remains available for sending, with no competing
     /// receiver. No nested Tokio runtime is created.
+    ///
+    /// On native targets, call this inside a Tokio runtime with time enabled:
+    /// construction immediately spawns maintenance and network ingress tasks.
     pub fn new(mut manager: Manager) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut inbox = Inbox::new(rx, tx.clone());
@@ -131,25 +134,13 @@ impl Runtime {
         self.handle.clone()
     }
 
-    /// Drive the same dispatcher as `run`, until this submitted command finishes.
-    /// Useful for bootstrap and embedding without a background runtime task.
-    pub async fn execute(&mut self, session: u64, command: Command) -> CommandResult {
-        let mut result = self.handle.submit(session, command)?;
-        loop {
-            match result.try_recv() {
-                Ok(result) => return result,
-                Err(oneshot::error::TryRecvError::Closed) => return Err(stopped()),
-                Err(oneshot::error::TryRecvError::Empty) => {}
-            }
-            if !self.step().await {
-                return Err(stopped());
-            }
-        }
-    }
-
     /// Serve until a stop command. Unstarted commands receive an error;
     /// running commands always finish first. See `RuntimeHandle::stop` for the
     /// protocol and network lifetime limits of this dispatch-only stop.
+    ///
+    /// Drive this future to completion. To time out or abandon a command result,
+    /// drop its `CommandReply`, not this driver: cancelling the driver interrupts
+    /// transaction execution and its cleanup.
     pub async fn run(mut self) {
         while self.step().await {}
     }

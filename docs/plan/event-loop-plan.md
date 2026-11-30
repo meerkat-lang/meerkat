@@ -158,6 +158,9 @@ parked attempts. The running attempt is checked out into the existing
 nested reservation hand-back. Slice B provides the shared command entry point;
 slice E moves frontend and server bootstrap callers onto it. Until then,
 `init_server_services` still runs before the runtime takes over reception.
+Embedders drive the owning `Runtime::run` future and submit through its handle.
+Timing out a `CommandReply` does not cancel execution; cancelling the driver
+itself interrupts transactions and their cleanup.
 
 Originators keep `execute_transaction`'s bounded retry (#202): on `WaitOn`
 or `WaitDieAbort` before the commit decision, clean up, back off briefly
@@ -261,9 +264,9 @@ record this limit in B's final review. Maintenance still wakes every five second
 without waiters; arming only while needed is an optional slice D simplification.
 
 The slice B reviewer also observed `diamond_topology` fail during a startup RPC
-once in four branch runs and once in five runs on main (`6d955b3`). Track that
-separately from #28 if reproduced; those counts are reviewer evidence, not a
-confirmed diagnosis. The existing `cascade_lock_wait` diagnostic remains #244.
+once in four branch runs and once in five runs on main (`6d955b3`). This is
+tracked separately in #313; those counts are reviewer evidence, not a confirmed
+diagnosis. The existing `cascade_lock_wait` diagnostic remains #244.
 
 ## Risky interleavings to test first
 

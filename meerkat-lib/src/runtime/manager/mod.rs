@@ -423,6 +423,7 @@ pub struct Manager {
     pub(crate) deferred_events: VecDeque<Event>,
     pub(crate) inbox: Option<Inbox>,
     keepalive_due: TimerInstant,
+    network_closed: bool,
     running: RunningTransactions,
     /// Deliveries of function code the graphs of the running services could
     /// not take (a def's reads incomplete, or a cycle), kept outside the
@@ -545,6 +546,7 @@ impl Manager {
             deferred_events: VecDeque::new(),
             inbox: None,
             keepalive_due: TimerInstant::now() + KEEPALIVE_INTERVAL,
+            network_closed: false,
             running: RunningTransactions::default(),
             deferred_deliveries: Vec::new(),
             completing_updates: Vec::new(),
@@ -2755,7 +2757,7 @@ impl Manager {
             // Even a local post-commit first-value wait may serve network
             // requests, but must not start the next command before it finishes.
             command @ (Event::Command(_) | Event::Stop) => self.deferred_events.push_back(command),
-            Event::NetworkClosed => {}
+            Event::NetworkClosed => self.network_closed = true,
         }
     }
 
@@ -3090,15 +3092,19 @@ impl Manager {
                 // A passed deadline does not drain callbacks that could start
                 // another RPC. A reply already in the mailbox wins the tie.
                 reply = wait.reply() => return reply,
+                () = std::future::ready(()), if self.network_closed => {
+                    return Err(EvalError::LocalDispatchFailed(
+                        "The network layer shut down".into(),
+                    ));
+                }
                 event = self.receive_event() => event,
             };
-            if matches!(event, Event::NetworkClosed) {
-                return Err(EvalError::LocalDispatchFailed(
-                    "The network layer shut down".into(),
-                ));
-            }
             self.dispatch_runtime_event(event, false).await;
-            self.dispatch_network_events().await;
+            self.complete_code_updates().await;
+            self.schedule_maintenance();
+            // Recheck the reply and deadline after each event. A producer can
+            // keep the inbox nonempty indefinitely, including with commands
+            // that this pump only defers.
         }
     }
 

@@ -57,8 +57,10 @@ fn event(msg: MeerkatMessage) -> Event {
 }
 async fn receive(net: &mut NetworkActor) -> MeerkatMessage {
     loop {
-        if let Some(NetworkEvent::MessageReceived { msg, .. }) = net.recv_event().await {
-            return msg;
+        match net.recv_event().await {
+            Some(NetworkEvent::MessageReceived { msg, .. }) => return msg,
+            Some(_) => continue,
+            None => panic!("network event stream closed before a message arrived"),
         }
     }
 }
@@ -81,7 +83,9 @@ async fn embedding_preserves_sessions_and_stops_between_commands() {
             let mut manager = manager().await;
             let x = manager.interner.insert("x");
             let service = manager.interner.insert("s");
-            let mut runtime = Runtime::new(manager);
+            let runtime = Runtime::new(manager);
+            let handle = runtime.handle();
+            let driver = tokio::task::spawn_local(runtime.run());
             let first = Command::Statements {
                 service: Symbol::empty(),
                 statements: vec![
@@ -98,17 +102,16 @@ async fn embedding_preserves_sessions_and_stops_between_commands() {
                     ),
                 ],
             };
-            assert!(runtime.execute(1, first).await.is_err());
+            assert!(handle.submit(1, first).unwrap().await.unwrap().is_err());
             let read = || Command::Statements {
                 service: Symbol::empty(),
                 statements: vec![ActionStmt::Expr(Expr::Variable { name: x })],
             };
             assert_eq!(
-                runtime.execute(1, read()).await.unwrap(),
+                handle.submit(1, read()).unwrap().await.unwrap().unwrap(),
                 vec![Value::Int { val: 42 }]
             );
-            assert!(runtime.execute(2, read()).await.is_err());
-            let handle = runtime.handle();
+            assert!(handle.submit(2, read()).unwrap().await.unwrap().is_err());
             // Losing interest in a result must not cancel committed work.
             drop(
                 handle
@@ -130,13 +133,12 @@ async fn embedding_preserves_sessions_and_stops_between_commands() {
                 statements: vec![ActionStmt::Expr(Expr::ServiceAccess { service, member: x })],
             };
             assert_eq!(
-                runtime.execute(0, read_var).await.unwrap(),
+                handle.submit(0, read_var).unwrap().await.unwrap().unwrap(),
                 vec![Value::Int { val: 7 }]
             );
             handle.stop().unwrap();
             let queued = handle.submit(1, expression(99)).unwrap();
-            assert!(!runtime.step().await);
-            assert!(!runtime.step().await);
+            driver.await.unwrap();
             assert!(queued.await.unwrap().is_err());
             assert!(handle.submit(1, expression(100)).is_err());
         })
@@ -511,4 +513,87 @@ async fn early_maintenance_wake_rearms_the_same_deadline() {
     assert!(TimerInstant::now() >= at);
     runtime.manager.dispatch_runtime_event(event, true).await;
     assert!(runtime.manager.inbox.as_ref().unwrap().armed.unwrap() > at);
+}
+
+// Abandon the result only after initialization reaches an RPC. The owning
+// driver must finish it and serve a later command against the initialized value.
+#[tokio::test]
+async fn dropping_pending_declaration_reply_does_not_cancel_initialization() {
+    let mut manager = manager().await;
+    let (net, _) = listening(false).await;
+    let (mut owner, address) = listening(false).await;
+    manager.network = Some(net);
+    let r = manager.interner.insert("r");
+    manager
+        .remote_services
+        .insert(r, Address::new(format!("{}/r", address.0)));
+    let declaration = parse_string("service fresh { var x = r.x; }", &mut manager.interner)
+        .unwrap()
+        .remove(0);
+    let service = manager.interner.insert("fresh");
+    let member = manager.interner.insert("x");
+    let value =
+        crate::net::codec::encode_value(&Value::Int { val: 42 }, &manager.interner).unwrap();
+    let runtime = Runtime::new(manager);
+    let handle = runtime.handle();
+    let result = handle.submit(0, Command::Declaration(declaration)).unwrap();
+    let script = async {
+        let MeerkatMessage::LookupRequest {
+            request_id,
+            reply_to,
+            ..
+        } = receive(&mut owner).await
+        else {
+            panic!("initializer lookup")
+        };
+        drop(result);
+        send(
+            &mut owner,
+            &reply_to,
+            MeerkatMessage::LookupResponse {
+                request_id,
+                value,
+                clock: Some(vec![]),
+                sources: Some(vec![("r".into(), "x".into())]),
+            },
+        )
+        .await;
+        let MeerkatMessage::Commit {
+            request_id,
+            reply_to,
+            ..
+        } = receive(&mut owner).await
+        else {
+            panic!("initializer commit")
+        };
+        send(
+            &mut owner,
+            &reply_to,
+            MeerkatMessage::CommitResponse {
+                request_id,
+                success: true,
+                error: None,
+            },
+        )
+        .await;
+        let value = handle
+            .submit(
+                0,
+                Command::Statements {
+                    service,
+                    statements: vec![ActionStmt::Expr(Expr::ServiceAccess { service, member })],
+                },
+            )
+            .unwrap()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(value, vec![Value::Int { val: 42 }]);
+        handle.stop().unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(runtime.run(), script);
+    })
+    .await
+    .expect("abandoning the result interrupted initialization");
 }

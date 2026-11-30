@@ -577,11 +577,12 @@ async fn dropping_pending_declaration_reply_does_not_cancel_initialization() {
     .expect("abandoning the result interrupted initialization");
 }
 
-// A boundary drain (`serve_network_events`) takes only the inbox events
-// queued when it starts. Here its one event is a lock request
-// whose cascade to `c` waits on an RPC; the script queues three commands
-// behind the cascade's reply. The drain must leave them for the driver
-// instead of moving every newly submitted command into the deferred queue.
+// A boundary drain (`serve_network_events`, which a first-value wait runs at
+// its deadline) has a read budget of the inbox events queued when it starts.
+// Here its one event is a lock request whose cascade to `c` waits on an RPC;
+// the script queues three commands behind the cascade's reply. The drain must
+// leave them for the driver instead of moving every newly submitted command
+// into the deferred queue.
 #[tokio::test]
 async fn boundary_drain_leaves_commands_submitted_while_it_runs() {
     let (net, _) = listening(false).await;
@@ -771,19 +772,7 @@ async fn first_value_wait_completes_on_delivery() {
     let script = async {
         let reply = handle.submit(1, Command::Declaration(update)).unwrap();
         let (listener_service, listener_def, reply_to) = subscription(&mut peer).await;
-        let delivery = MeerkatMessage::Update {
-            listener_service,
-            listener_def,
-            source_service: "remote".into(),
-            member: "current".into(),
-            value: NetValue::Int { val: 20 },
-            clock: vec![ClockEntry {
-                service: "remote".into(),
-                member: "input".into(),
-                counter: 1,
-            }],
-            sources: Some(vec![("remote".into(), "input".into())]),
-        };
+        let delivery = delivery(listener_service, listener_def);
         send(&mut peer, &reply_to, delivery).await;
         let result = reply.await.unwrap();
         handle.stop().unwrap();
@@ -794,6 +783,46 @@ async fn first_value_wait_completes_on_delivery() {
     })
     .await
     .expect("the delivery completes the wait");
+    assert_eq!(result.unwrap(), Vec::new());
+}
+
+/// The peer's delivery of `remote.current` to the subscribed def
+fn delivery(listener_service: String, listener_def: String) -> MeerkatMessage {
+    MeerkatMessage::Update {
+        listener_service,
+        listener_def,
+        source_service: "remote".into(),
+        member: "current".into(),
+        value: NetValue::Int { val: 20 },
+        clock: vec![ClockEntry {
+            service: "remote".into(),
+            member: "input".into(),
+            counter: 1,
+        }],
+        sources: Some(vec![("remote".into(), "input".into())]),
+    }
+}
+
+// A value queued by the deadline still counts. The delivery is in the inbox
+// when the wait next runs, already past its deadline; the wait serves the
+// queue once before deciding, instead of reporting a timeout.
+#[tokio::test]
+async fn first_value_queued_at_deadline_completes_the_wait() {
+    let (runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let script = async {
+        let reply = handle.submit(1, Command::Declaration(update)).unwrap();
+        let (listener_service, listener_def, _) = subscription(&mut peer).await;
+        tokio::time::pause();
+        // Queue the delivery and pass the deadline before the runtime runs again
+        let delivery = delivery(listener_service, listener_def);
+        handle.0.send(event(delivery)).unwrap();
+        tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+        let result = reply.await.unwrap();
+        handle.stop().unwrap();
+        result
+    };
+    let ((), result) = tokio::join!(runtime.run(), script);
     assert_eq!(result.unwrap(), Vec::new());
 }
 

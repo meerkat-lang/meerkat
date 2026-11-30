@@ -2256,16 +2256,24 @@ impl Manager {
     /// code update's new defs have first values, rechecking them after each
     /// event and at the deadline; nothing polls. Commands are deferred, and
     /// the deadline is checked after every event, so a steady stream of them
-    /// cannot postpone it. Scaffolding: the wait keeps the caller's stack and
+    /// cannot postpone it. At the deadline, one bounded pass serves what is
+    /// already queued, so a value that arrived in time is not lost to the
+    /// timeout. Scaffolding: the wait keeps the caller's stack and
     /// `Manager` borrow until #213 releases the borrow while it waits
     pub async fn await_first_values(&mut self, defs: &[(Symbol, Symbol)]) -> Result<(), EvalError> {
         let deadline = TimerInstant::now() + FIRST_VALUE_TIMEOUT;
         loop {
-            let Some(waiting) = self.first_values(defs).await? else {
+            if self.first_values(defs).await?.is_none() {
                 return Ok(());
-            };
+            }
             if TimerInstant::now() >= deadline {
-                return Err(self.uninitialized(waiting));
+                // A value queued by now still counts, as when this wait
+                // polled: serve the queue once (one bounded pass) and recheck
+                self.serve_network_events().await;
+                return match self.first_values(defs).await? {
+                    None => Ok(()),
+                    Some(waiting) => Err(self.uninitialized(waiting)),
+                };
             }
             // As at the driver's boundary, due maintenance precedes a
             // deferred backlog
@@ -2277,8 +2285,10 @@ impl Manager {
                 tokio::select! {
                     biased;
                     () = sleep_until(deadline) => continue,
-                    // A closed legacy network would report closure forever
-                    event = self.receive_event(), if !self.network_closed => event,
+                    // A closed legacy network would report closure forever;
+                    // an attached inbox still delivers commands
+                    event = self.receive_event(),
+                        if !(self.network_closed && self.inbox.is_none()) => event,
                 }
             };
             self.dispatch_runtime_event(event, true).await;
@@ -2794,10 +2804,11 @@ impl Manager {
     }
 
     async fn dispatch_events(&mut self, serve: bool) {
-        // Take from the inbox only what was queued on entry: a producer that
-        // keeps submitting commands, which this pass only defers, must not keep
-        // the caller from its own checks. Legacy callers read the network
-        // directly, as before.
+        // A read budget: at most as many inbox reads as events queued on entry,
+        // so a producer that keeps submitting commands, which this pass only
+        // defers, cannot keep the caller (such as a first-value wait at its
+        // deadline) from its own checks. A nested RPC may still take newer
+        // events. Legacy callers read the network directly, as before.
         let mut queued = self
             .inbox
             .as_ref()

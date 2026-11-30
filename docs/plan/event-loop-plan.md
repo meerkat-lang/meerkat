@@ -197,16 +197,16 @@ After `begin_commit`/installation, neither an ordinary transaction nor an
 update may abort and restart because a reply or first value is late. Preserve
 the error that says an update committed but its first values are unavailable.
 For local `await_first_values`, keep the caller's stack and Manager borrow
-until #213. Replace its 10 ms polling with awaited inbox/deadline readiness,
-using the shared dispatcher with its existing post-commit dispatch permissions
-(`serve_network_events`, broader than the restricted RPC pump). The caller
-still awaits the result before executing the next statement; do not introduce
-a command continuation or report success before first-value completion.
-Slice B bounds each `serve_network_events` pass to the inbox events queued
-when it starts, so a producer that keeps submitting commands (which this wait
-only defers) cannot postpone the first-value check and deadline. Keep that
-property when D replaces the loop: recheck after each event or a bounded
-batch, as `serve_until` does for RPC replies. Remote updates retain their
+until #213. Slice D replaced its 10 ms polling: the wait serves the node one
+event at a time with its existing post-commit dispatch permissions (broader
+than the restricted RPC pump), awaiting the inbox and its own deadline, and
+rechecks the defs after each event, so a producer that keeps submitting
+commands (which the wait only defers) cannot postpone the deadline. At the
+deadline, one bounded `serve_network_events` pass, with a read budget of the
+inbox events queued when it starts, serves what has already arrived before
+the wait reports a timeout. The caller still awaits the result before
+executing the next statement; do not introduce a command continuation or
+report success before first-value completion. Remote updates retain their
 existing held `completing_updates` records.
 #213 releases the Manager borrow during the local wait.
 
@@ -269,8 +269,8 @@ Slice B's current-thread transport tests establish that libp2p works with the
 native executor inside a `LocalSet`; they do not exercise suspended local action
 tasks, which #213 introduces with `spawn_local`. Blocking served-file reads
 (#253) and long synchronous evaluations can now stall the swarm on that thread;
-record this limit in B's final review. Maintenance still wakes every five seconds
-without waiters; arming only while needed is an optional slice D simplification.
+record this limit in B's final review. Slice D arms maintenance only while a
+request is parked or an update is held, so an idle node sets no timer.
 
 The slice B reviewer also observed `diamond_topology` fail during a startup RPC
 once in four branch runs and once in five runs on main (`6d955b3`). This is

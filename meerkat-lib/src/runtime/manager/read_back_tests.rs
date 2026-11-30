@@ -2287,9 +2287,11 @@ async fn runtime_maintenance_wakes_for_idle_held_update_deadline() {
     );
     let start = TimerInstant::now();
     manager.completing_updates.push(Completing {
-        request_id: 1,
-        peer: "peer".into(),
-        reply_to: String::new(),
+        request: UpdateRequest {
+            request_id: 1,
+            peer: "peer".into(),
+            reply_to: String::new(),
+        },
         defs: vec![missing],
         deadline: start + Duration::from_secs(12),
     });
@@ -2304,6 +2306,27 @@ async fn runtime_maintenance_wakes_for_idle_held_update_deadline() {
             usize::from(second < 12)
         );
     }
+}
+
+/// An idle node arms no maintenance timer. A peer's update still being
+/// applied arms it and is kept alive like a held one, so the peer's wait
+/// survives a long application
+#[tokio::test]
+async fn keepalives_cover_updates_being_applied() {
+    let (mut manager, _) = node("s").await;
+    let (mut peer, address) = listening().await;
+    assert!(manager.maintenance_due().is_none());
+    manager.applying_updates.push(UpdateRequest {
+        request_id: 7,
+        peer: "peer".into(),
+        reply_to: address.0.clone(),
+    });
+    assert!(manager.maintenance_due().is_some());
+    manager.keepalive_waiters().await;
+    assert!(matches!(
+        receive(&mut peer).await,
+        MeerkatMessage::WaitParked { request_id: 7 }
+    ));
 }
 
 /// The same maintenance source runs inside the RPC pump: a held update times
@@ -2338,9 +2361,11 @@ async fn runtime_maintenance_runs_during_rpc_wait() {
     );
     let deadline = TimerInstant::now() + Duration::from_secs(2);
     manager.completing_updates.push(Completing {
-        request_id: 1,
-        peer: "peer".into(),
-        reply_to: child_address.0.clone(),
+        request: UpdateRequest {
+            request_id: 1,
+            peer: "peer".into(),
+            reply_to: child_address.0.clone(),
+        },
         defs: vec![missing],
         deadline,
     });

@@ -1,10 +1,14 @@
 use super::*;
+use crate::net::ast::NetValue;
 use crate::net::{
-    Address, LockGroup, MeerkatMessage, NetworkActor, NetworkCommand, NetworkReply, NodeType,
+    Address, ClockEntry, LockGroup, MeerkatMessage, NetworkActor, NetworkCommand, NetworkReply,
+    NodeType,
 };
 use crate::runtime::ast::Expr;
+use crate::runtime::limits::{FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL};
+use crate::runtime::manager::ParkedRequest;
 use crate::runtime::parser::parse_string;
-use crate::runtime::txn::TxnId;
+use crate::runtime::txn::{Transaction, TxnId, WaitKey};
 use crate::runtime::Node;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -573,11 +577,12 @@ async fn dropping_pending_declaration_reply_does_not_cancel_initialization() {
     .expect("abandoning the result interrupted initialization");
 }
 
-// A boundary drain (the one a local first-value wait uses) takes only the
-// inbox events queued when it starts. Here its one event is a lock request
-// whose cascade to `c` waits on an RPC; the script queues three commands
-// behind the cascade's reply. The drain must leave them for the driver
-// instead of moving every newly submitted command into the deferred queue.
+// A boundary drain (`serve_network_events`, which a first-value wait runs at
+// its deadline) has a read budget of the inbox events queued when it starts.
+// Here its one event is a lock request whose cascade to `c` waits on an RPC;
+// the script queues three commands behind the cascade's reply. The drain must
+// leave them for the driver instead of moving every newly submitted command
+// into the deferred queue.
 #[tokio::test]
 async fn boundary_drain_leaves_commands_submitted_while_it_runs() {
     let (net, _) = listening(false).await;
@@ -635,7 +640,8 @@ async fn boundary_drain_leaves_commands_submitted_while_it_runs() {
 }
 
 // Due maintenance comes before a deferred backlog: the boundary sends
-// keepalives first instead of after every deferred command has run.
+// keepalives first instead of after every deferred command has run. An idle
+// node, with nothing parked, has no maintenance due at all.
 #[tokio::test(start_paused = true)]
 async fn due_maintenance_precedes_deferred_backlog() {
     let mut runtime = Runtime::new(manager().await);
@@ -645,7 +651,24 @@ async fn due_maintenance_precedes_deferred_backlog() {
         panic!("submitted command")
     };
     runtime.manager.deferred_events.push_back(command);
-    tokio::time::advance(crate::runtime::limits::KEEPALIVE_INTERVAL).await;
+    tokio::time::advance(KEEPALIVE_INTERVAL).await;
+    assert!(
+        !runtime.manager.maintenance_is_due(),
+        "nothing to keep alive"
+    );
+    let s = runtime.manager.interner.insert("s");
+    let key = WaitKey::Service(runtime.manager.service_net_id_for_name(s));
+    let txn_id = TxnId::new(runtime.manager.node_id);
+    runtime.manager.park_request_key(
+        key,
+        ParkedRequest::Lock {
+            request_id: 1,
+            reply_to: String::new(),
+            txn_id,
+            services: HashMap::new(),
+        },
+    );
+    assert!(runtime.manager.maintenance_is_due());
     assert!(runtime.step().await);
     assert_eq!(
         runtime.manager.deferred_events.len(),
@@ -658,4 +681,217 @@ async fn due_maintenance_precedes_deferred_backlog() {
         result.try_recv().unwrap().unwrap(),
         vec![Value::Int { val: 1 }]
     );
+}
+
+/// A runtime whose service `s` gets a def of `remote.current` from `update`.
+/// The returned peer owns `remote`, so the def has no first value until the
+/// peer answers its subscription
+async fn awaiting_first_value() -> (Runtime, NetworkActor, Stmt) {
+    let (net, _) = listening(false).await;
+    let (peer, peer_addr) = listening(false).await;
+    let mut node = Node::new();
+    node.unified_ast = parse_string(
+        "service remote { var input = 20; pub def current = input; }
+        service s { var x = 0; }",
+        &mut node.interner,
+    )
+    .unwrap();
+    node.static_checks().unwrap();
+    let s = node.interner.insert("s");
+    let local: Vec<_> = node
+        .unified_ast
+        .iter()
+        .filter(|stmt| matches!(stmt, Stmt::Service { name, .. } if *name == s))
+        .cloned()
+        .collect();
+    let remote = format!("{}/remote", peer_addr.0);
+    let remote = HashMap::from([("remote".to_string(), remote)]);
+    let mut manager = node
+        .on_manager_startup(true, Some(net), remote, &local)
+        .await
+        .unwrap();
+    let source = "update s { pub def d = remote.current; }";
+    let mut update = parse_string(source, &mut manager.interner).unwrap();
+    (Runtime::new(manager), peer, update.remove(0))
+}
+
+/// The subscription an applied update sends for its new def: its listener
+/// service and def, and where to deliver
+async fn subscription(peer: &mut NetworkActor) -> (String, String, String) {
+    let subscribed = async {
+        loop {
+            if let MeerkatMessage::RequestUpdates {
+                listener_service,
+                listener_def,
+                reply_to,
+                ..
+            } = receive(peer).await
+            {
+                return (listener_service, listener_def, reply_to);
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), subscribed)
+        .await
+        .expect("an applied update subscribes its new def")
+}
+
+fn uninitialized(result: CommandResult) -> bool {
+    let Err(EvalError::RuntimeError(error)) = result else {
+        return false;
+    };
+    error.contains("'s.d' has not received consistent inputs yet")
+}
+
+// An update releases its locks before awaiting first values. Serve requests
+// parked on those locks before sleeping, without waiting for a keepalive tick.
+#[tokio::test(start_paused = true)]
+async fn first_value_wait_wakes_released_lock_before_sleeping() {
+    let mut manager = manager().await;
+    let s = manager.interner.insert("s");
+    let x = manager.interner.insert("x");
+    let missing = manager.interner.insert("missing");
+    let sid = manager.service_net_id_for_name(s);
+    let waiter = TxnId::new(manager.node_id);
+    let mut holder = Transaction::new(TxnId::new(manager.node_id));
+    manager.acquire_service_lock(s, &holder.id).unwrap();
+    holder.service_locked.insert(sid.clone());
+    manager.park_request_key(
+        WaitKey::Service(sid),
+        ParkedRequest::Lookup {
+            request_id: 42,
+            reply_to: String::new(),
+            service: s,
+            member: x,
+            tid: waiter.clone(),
+        },
+    );
+    manager.release_all_locks(&holder);
+    let mut runtime = Runtime::new(manager);
+    let defs = [(s, missing)];
+    let mut wait = Box::pin(runtime.manager.await_first_values(&defs));
+    assert!(futures::poll!(wait.as_mut()).is_pending());
+    drop(wait);
+    assert!(
+        runtime.manager.pending_txns.contains_key(&waiter),
+        "first-value wait slept without serving the request whose lock was released"
+    );
+}
+
+// A missing first value times out with no traffic at all: the wait sleeps
+// until its deadline rather than needing an event or a poll to notice it.
+// The clock is paused only once the update's network sends are done.
+#[tokio::test]
+async fn first_value_wait_times_out_without_traffic() {
+    let (runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let script = async {
+        let start = tokio::time::Instant::now();
+        let reply = handle.submit(1, Command::Declaration(update)).unwrap();
+        subscription(&mut peer).await;
+        tokio::time::pause();
+        let result = reply.await.unwrap();
+        handle.stop().unwrap();
+        (start, result)
+    };
+    let ((), (start, result)) = tokio::join!(runtime.run(), script);
+    assert!(uninitialized(result));
+    assert!(start.elapsed() >= FIRST_VALUE_TIMEOUT);
+}
+
+// A delivery for the new def completes the update's wait.
+#[tokio::test]
+async fn first_value_wait_completes_on_delivery() {
+    let (runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let script = async {
+        let reply = handle.submit(1, Command::Declaration(update)).unwrap();
+        let (listener_service, listener_def, reply_to) = subscription(&mut peer).await;
+        let delivery = delivery(listener_service, listener_def);
+        send(&mut peer, &reply_to, delivery).await;
+        let result = reply.await.unwrap();
+        handle.stop().unwrap();
+        result
+    };
+    let ((), result) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(runtime.run(), script)
+    })
+    .await
+    .expect("the delivery completes the wait");
+    assert_eq!(result.unwrap(), Vec::new());
+}
+
+/// The peer's delivery of `remote.current` to the subscribed def
+fn delivery(listener_service: String, listener_def: String) -> MeerkatMessage {
+    MeerkatMessage::Update {
+        listener_service,
+        listener_def,
+        source_service: "remote".into(),
+        member: "current".into(),
+        value: NetValue::Int { val: 20 },
+        clock: vec![ClockEntry {
+            service: "remote".into(),
+            member: "input".into(),
+            counter: 1,
+        }],
+        sources: Some(vec![("remote".into(), "input".into())]),
+    }
+}
+
+// A value queued by the deadline still counts. The delivery is in the inbox
+// when the wait next runs, already past its deadline; the wait serves the
+// queue once before deciding, instead of reporting a timeout.
+#[tokio::test]
+async fn first_value_queued_at_deadline_completes_the_wait() {
+    let (runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let script = async {
+        let reply = handle.submit(1, Command::Declaration(update)).unwrap();
+        let (listener_service, listener_def, _) = subscription(&mut peer).await;
+        tokio::time::pause();
+        // Queue the delivery and pass the deadline before the runtime runs again
+        let delivery = delivery(listener_service, listener_def);
+        handle.0.send(event(delivery)).unwrap();
+        tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+        let result = reply.await.unwrap();
+        handle.stop().unwrap();
+        result
+    };
+    let ((), result) = tokio::join!(runtime.run(), script);
+    assert_eq!(result.unwrap(), Vec::new());
+}
+
+// A continuously refilled inbox cannot postpone a local first-value deadline:
+// a command arrives every simulated second, and the wait defers each one, in
+// order, for the driver to run after it.
+#[tokio::test]
+async fn refilled_inbox_cannot_postpone_first_value_deadline() {
+    let (runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let script = async {
+        let mut reply = handle.submit(1, Command::Declaration(update)).unwrap();
+        subscription(&mut peer).await;
+        tokio::time::pause();
+        let mut queued = Vec::new();
+        let result = loop {
+            if let Ok(result) = reply.try_recv() {
+                break result;
+            }
+            assert!(
+                queued.len() < 2 * FIRST_VALUE_TIMEOUT.as_secs() as usize,
+                "a refilled inbox postponed the deadline"
+            );
+            let n = queued.len() as i32;
+            queued.push(handle.submit(2, expression(n)).unwrap());
+            tokio::time::advance(Duration::from_secs(1)).await;
+        };
+        handle.stop().unwrap();
+        (result, queued)
+    };
+    let ((), (result, queued)) = tokio::join!(runtime.run(), script);
+    assert!(uninitialized(result));
+    for (n, reply) in queued.into_iter().enumerate() {
+        let val = n as i32;
+        assert_eq!(reply.await.unwrap().unwrap(), vec![Value::Int { val }]);
+    }
 }

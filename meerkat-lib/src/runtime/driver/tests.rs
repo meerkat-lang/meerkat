@@ -421,7 +421,7 @@ async fn stopping_runtime_releases_ingress_tasks() {
     handle.stop().unwrap();
     drop(handle);
     runtime.run().await;
-    // Cancellation wakes the forwarder and timer. The swarm remains detached
+    // Cancellation wakes the forwarder. The swarm remains detached
     // until slice E adds protocol draining and network teardown.
     // No sleeps or assumptions about the order in which the executor polls them.
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -488,31 +488,6 @@ async fn stopping_runtime_preserves_queued_commit_reply() {
             ..
         }
     ));
-}
-
-#[tokio::test(start_paused = true)]
-async fn early_maintenance_wake_rearms_the_same_deadline() {
-    let mut runtime = Runtime::new(manager().await);
-    let inbox = runtime.manager.inbox.as_ref().unwrap();
-    let at = inbox.armed.unwrap();
-    let changes = inbox.deadline.subscribe();
-    assert!(TimerInstant::now() < at);
-    // Model the browser timer rounding down: it has emitted its one event,
-    // but the deadline has not arrived. The dispatcher must notify it again.
-    runtime
-        .manager
-        .dispatch_runtime_event(Event::Maintenance(at), true)
-        .await;
-    assert!(
-        changes.has_changed().unwrap(),
-        "early wake left the timer disarmed"
-    );
-    assert_eq!(runtime.manager.inbox.as_ref().unwrap().armed, Some(at));
-    let event = runtime.manager.receive_event().await;
-    assert!(matches!(event, Event::Maintenance(deadline) if deadline == at));
-    assert!(TimerInstant::now() >= at);
-    runtime.manager.dispatch_runtime_event(event, true).await;
-    assert!(runtime.manager.inbox.as_ref().unwrap().armed.unwrap() > at);
 }
 
 // Abandon the result only after initialization reaches an RPC. The owning

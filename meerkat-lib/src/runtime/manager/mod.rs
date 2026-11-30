@@ -2192,7 +2192,6 @@ impl Manager {
                     .await
             }
         }
-        self.schedule_maintenance();
     }
 
     /// Advance applied updates using paired inputs already available locally.
@@ -2708,51 +2707,38 @@ impl Manager {
             .fold(self.keepalive_due, std::cmp::min)
     }
 
-    pub(crate) fn schedule_maintenance(&mut self) {
-        let at = self.maintenance_due();
-        if let Some(inbox) = self.inbox.as_mut() {
-            inbox.arm(at);
-        }
-    }
-
-    /// Await ingress only. Handlers run after selection, never in a future
-    /// cancelled by a competing reply. Attached runtimes receive all sources
-    /// through one channel; legacy entry points keep the same dispatch policy.
+    /// Await ingress or the next maintenance deadline, computed afresh on
+    /// each call, so a handler that adds a deadline needs to schedule nothing.
+    /// Handlers run after selection, never in a future cancelled by a
+    /// competing reply. Attached runtimes receive network events and commands
+    /// through one inbox; legacy entry points read the network directly.
     pub(crate) async fn receive_event(&mut self) -> Event {
-        if let Some(inbox) = self.inbox.as_mut() {
-            return inbox.rx.recv().await.unwrap_or(Event::Stop);
-        }
         let at = self.maintenance_due();
         tokio::select! {
             biased;
-            () = sleep_until(at) => Event::Maintenance(at),
+            () = sleep_until(at) => Event::Maintenance,
             event = async {
-                match self.network.as_mut() {
-                    Some(net) => net.recv_event().await,
-                    None => std::future::pending().await,
+                match (self.inbox.as_mut(), self.network.as_mut()) {
+                    (Some(inbox), _) => inbox.rx.recv().await.unwrap_or(Event::Stop),
+                    (None, Some(net)) => net
+                        .recv_event()
+                        .await
+                        .map_or(Event::NetworkClosed, Event::Network),
+                    (None, None) => std::future::pending().await,
                 }
-            } => event.map_or(Event::NetworkClosed, Event::Network),
+            } => event,
         }
     }
 
     pub(crate) async fn dispatch_runtime_event(&mut self, event: Event, serve: bool) {
         match event {
             Event::Network(event) => self.dispatch_event(event, serve).await,
-            Event::Maintenance(at) => {
-                if let Some(inbox) = self.inbox.as_mut() {
-                    if inbox.armed != Some(at) {
-                        return;
-                    }
-                    // The timer emitted its one event. Even an early browser
-                    // wake must rearm it when the same deadline is still due.
-                    inbox.armed = None;
-                }
+            Event::Maintenance => {
                 if TimerInstant::now() >= self.keepalive_due {
                     self.keepalive_waiters().await;
                     self.keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
                 }
                 self.complete_code_updates().await;
-                self.schedule_maintenance();
             }
             // Even a local post-commit first-value wait may serve network
             // requests, but must not start the next command before it finishes.
@@ -2774,7 +2760,6 @@ impl Manager {
             self.dispatch_runtime_event(event, serve).await;
         }
         self.complete_code_updates().await;
-        self.schedule_maintenance();
     }
 
     /// Handle one event, at a request boundary (`serve`) or while awaiting an
@@ -3101,7 +3086,6 @@ impl Manager {
             };
             self.dispatch_runtime_event(event, false).await;
             self.complete_code_updates().await;
-            self.schedule_maintenance();
             // Recheck the reply and deadline after each event. A producer can
             // keep the inbox nonempty indefinitely, including with commands
             // that this pump only defers.

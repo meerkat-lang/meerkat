@@ -2296,9 +2296,7 @@ async fn runtime_maintenance_wakes_for_idle_held_update_deadline() {
     let mut runtime = Runtime::new(manager);
     for second in [5, 10, 12] {
         let event = runtime.manager.receive_event().await;
-        assert!(
-            matches!(event, Event::Maintenance(at) if at == start + Duration::from_secs(second))
-        );
+        assert!(matches!(event, Event::Maintenance));
         assert_eq!(TimerInstant::now(), start + Duration::from_secs(second));
         runtime.manager.dispatch_runtime_event(event, true).await;
         assert_eq!(

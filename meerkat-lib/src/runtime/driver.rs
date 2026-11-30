@@ -5,14 +5,13 @@
 
 use super::ast::{ActionStmt, Stmt, Value};
 use super::interpreter::EvalError;
-use super::manager::{sleep_until, TimerInstant};
 use super::txn::VClock;
 use super::{Manager, Symbol};
 use crate::net::NetworkEvent;
 use futures::future::{AbortHandle, Abortable};
 use std::collections::HashMap;
 use std::future::Future;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 /// Parsed commands for embedding, using this runtime's interner. Slice E adds
 /// raw frontend input and watch presentation; no command borrows the Manager.
@@ -46,7 +45,7 @@ pub(crate) enum Event {
     Network(NetworkEvent),
     NetworkClosed,
     Command(Operation),
-    Maintenance(TimerInstant),
+    Maintenance,
     Stop,
 }
 
@@ -102,27 +101,29 @@ impl Runtime {
     /// receiver. No nested Tokio runtime is created.
     ///
     /// On native targets, call this inside a Tokio runtime with time enabled:
-    /// construction immediately spawns maintenance and network ingress tasks.
+    /// construction immediately spawns the network ingress task, and the
+    /// driver waits on maintenance deadlines.
     pub fn new(mut manager: Manager) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
-        let mut inbox = Inbox::new(rx, tx.clone());
-        if let Some(network) = manager.network.as_mut() {
+        let ingress = manager.network.as_mut().map(|network| {
             let (queued, mut receiver) = network.take_events();
             for event in queued {
                 tx.send(Event::Network(event)).expect("new inbox");
             }
             let sender = tx.clone();
-            inbox.tasks.push(Task::spawn(async move {
+            Task::spawn(async move {
                 while let Some(event) = receiver.recv().await {
                     if sender.send(Event::Network(event)).is_err() {
                         return;
                     }
                 }
                 let _ = sender.send(Event::NetworkClosed);
-            }));
-        }
-        manager.inbox = Some(inbox);
-        manager.schedule_maintenance();
+            })
+        });
+        manager.inbox = Some(Inbox {
+            rx,
+            _ingress: ingress,
+        });
         Self {
             manager,
             sessions: HashMap::new(),
@@ -174,7 +175,6 @@ impl Runtime {
             other => self.manager.dispatch_runtime_event(other, true).await,
         }
         self.manager.complete_code_updates().await;
-        self.manager.schedule_maintenance();
         true
     }
 
@@ -256,50 +256,12 @@ impl Drop for Task {
     }
 }
 
+/// The runtime's one ordered input channel. Maintenance deadlines are not
+/// queued here: `Manager::receive_event` waits on the next one beside it.
 pub(crate) struct Inbox {
     pub rx: mpsc::UnboundedReceiver<Event>,
-    deadline: watch::Sender<Option<TimerInstant>>,
-    pub armed: Option<TimerInstant>,
-    tasks: Vec<Task>,
-}
-impl Inbox {
-    fn new(rx: mpsc::UnboundedReceiver<Event>, tx: mpsc::UnboundedSender<Event>) -> Self {
-        let (deadline, mut changes) = watch::channel(None);
-        let timer = Task::spawn(async move {
-            loop {
-                let at = *changes.borrow_and_update();
-                if let Some(at) = at {
-                    tokio::select! {
-                        () = sleep_until(at) => {
-                            if tx.send(Event::Maintenance(at)).is_err() { break; }
-                        }
-                        changed = changes.changed() => {
-                            if changed.is_err() { break; }
-                            continue;
-                        }
-                    }
-                }
-                // One event per deadline. The dispatcher rearms after handling
-                // it; an idle runtime never builds a backlog of timer ticks.
-                if changes.changed().await.is_err() {
-                    break;
-                }
-            }
-        });
-        Self {
-            rx,
-            deadline,
-            armed: None,
-            tasks: vec![timer],
-        }
-    }
-
-    pub fn arm(&mut self, at: TimerInstant) {
-        if self.armed != Some(at) {
-            self.armed = Some(at);
-            self.deadline.send_replace(Some(at));
-        }
-    }
+    /// Forwards network events in; cancelled when the inbox is dropped
+    _ingress: Option<Task>,
 }
 
 #[cfg(test)]

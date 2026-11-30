@@ -201,7 +201,11 @@ using the shared dispatcher with its existing post-commit dispatch permissions
 (`serve_network_events`, broader than the restricted RPC pump). The caller
 still awaits the result before executing the next statement; do not introduce
 a command continuation or report success before first-value completion.
-Remote updates retain their existing held `completing_updates` records.
+Today `serve_network_events` drains the inbox until it is empty, so with a
+runtime attached, a producer that keeps submitting commands (which this wait
+only defers) can postpone the first-value check and deadline indefinitely.
+Recheck them after each event or a bounded batch, as slice B's `serve_until`
+does for RPC replies. Remote updates retain their existing held `completing_updates` records.
 #213 releases the Manager borrow during the local wait.
 
 Maintain one scheduling mechanism for keepalives, RPC deadlines and
@@ -302,7 +306,7 @@ update work lands. Keep refactoring and behavioral changes reviewable.
 | --- | --- | --- |
 | A: awaited inbox | `manager::send_and_await_reply`, `dispatch_events`, `net/actor.rs` receive API, bootstrap handoff; #307's persistent mailbox first if not already landed. Split `send_and_await_reply` into register-and-send (needs `Manager`), awaiting the mailbox and deadline (needs no `Manager`), and the step-3 pump around them, so #213 deletes the pump and releases the borrow at the await | Callback, keepalive/final-response and registration-cleanup tests above; no polling; existing real TCP and import tests. Old frontend loops can still consume unhandled events. |
 | B: runtime dispatch | Library runtime/inbox module; factor `dispatch_events` into one classifier; deferred queue and timer intake; the start-operation function (§4). Run the native driver on a current-thread runtime in a `LocalSet`, validating the design's libp2p assumption before #213 adds `spawn_local`. Library entry points use the caller's runtime rather than starting a nested runtime | Same messages handled in idle and RPC modes according to the table; deferred FIFO, no busy polling, held-update deadlines and keepalives during otherwise idle periods and nested waits. Preserve read-back/abort-cycle tests. Exercise TCP, WebSocket and cascading callbacks in the intended native runtime configuration; retain embedding coverage. |
-| D: completion and maintenance | Awaited local `await_first_values` with its caller stack retained; remote held `completing_updates`; `apply_service_update`'s admission and keepalives; timers (§5) | No restart after installation or early local success; update contention and post-commit dispatch behavior unchanged; admission accounting, keepalives and first-value deadlines correct in all phases; no polling. |
+| D: completion and maintenance | Awaited local `await_first_values` with its caller stack retained; remote held `completing_updates`; `apply_service_update`'s admission and keepalives; timers (§5) | No restart after installation or early local success; update contention and post-commit dispatch behavior unchanged; admission accounting, keepalives and first-value deadlines correct in all phases; a continuously refilled inbox cannot postpone a local first-value deadline; no polling. |
 | E: CLI frontends | `meerkat/src/main.rs`, `repl.rs`; client/watch/bootstrap adapters | Server with interactive input serves subscriptions, lock/action requests and code updates while a line is incomplete; watches update without Enter; commands from one session run in order; EOF/shutdown contract. |
 | F: cleanup and completion | Remove obsolete production loops, except the browser adapter's loop and the library entry points it uses, which stay until W; adapt tests/docs, reconcile issue checklists | Full regression evidence below; removal audit; explicit accounting of retained #213 scaffolding and unrelated failures. |
 | W: browser frontend | `meerkat-wasm/src/lib.rs` | Browser commands and rendering work without manager polling or borrow retries; the browser smoke evidence below. After #213, not B: the browser already shares the `Manager` through `Rc<RefCell<…>>` on one thread, the shape step 4 adopts, so port it once, to the handle. Not required to close #28. |

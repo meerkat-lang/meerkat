@@ -572,3 +572,90 @@ async fn dropping_pending_declaration_reply_does_not_cancel_initialization() {
     .await
     .expect("abandoning the result interrupted initialization");
 }
+
+// A boundary drain (the one a local first-value wait uses) takes only the
+// inbox events queued when it starts. Here its one event is a lock request
+// whose cascade to `c` waits on an RPC; the script queues three commands
+// behind the cascade's reply. The drain must leave them for the driver
+// instead of moving every newly submitted command into the deferred queue.
+#[tokio::test]
+async fn boundary_drain_leaves_commands_submitted_while_it_runs() {
+    let (net, _) = listening(false).await;
+    let (_owner, owner_addr) = listening(false).await;
+    let (mut child, child_addr) = listening(false).await;
+    let mut manager = manager().await;
+    manager.network = Some(net);
+    let c = manager.interner.insert("c");
+    manager
+        .remote_services
+        .insert(c, Address::new(format!("{}/c", child_addr.0)));
+    let mut runtime = Runtime::new(manager);
+    let handle = runtime.handle();
+    let tid = TxnId::new(runtime.manager.node_id);
+    handle
+        .0
+        .send(event(MeerkatMessage::LockRequest {
+            request_id: Manager::next_request_id(),
+            txn_id: tid.clone(),
+            services: HashMap::from([(
+                "c".into(),
+                LockGroup {
+                    service_level_lock: false,
+                    reads: HashSet::new(),
+                    writes: HashSet::from(["x".into()]),
+                },
+            )]),
+            reply_to: owner_addr.0.clone(),
+        }))
+        .unwrap();
+    let script = async {
+        let MeerkatMessage::LockRequest { request_id, .. } = receive(&mut child).await else {
+            panic!("cascaded request")
+        };
+        handle
+            .0
+            .send(event(MeerkatMessage::LockResponse {
+                request_id,
+                txn_id: tid,
+                success: true,
+                error: None,
+            }))
+            .unwrap();
+        (1..=3)
+            .map(|n| handle.submit(1, expression(n)).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let ((), _replies) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(runtime.manager.serve_network_events(), script)
+    })
+    .await
+    .unwrap();
+    assert!(runtime.manager.deferred_events.is_empty());
+    assert_eq!(runtime.manager.inbox.as_ref().unwrap().rx.len(), 3);
+}
+
+// Due maintenance comes before a deferred backlog: the boundary sends
+// keepalives first instead of after every deferred command has run.
+#[tokio::test(start_paused = true)]
+async fn due_maintenance_precedes_deferred_backlog() {
+    let mut runtime = Runtime::new(manager().await);
+    let handle = runtime.handle();
+    let mut result = handle.submit(1, expression(1)).unwrap();
+    let Some(command) = runtime.manager.inbox.as_mut().unwrap().rx.recv().await else {
+        panic!("submitted command")
+    };
+    runtime.manager.deferred_events.push_back(command);
+    tokio::time::advance(crate::runtime::limits::KEEPALIVE_INTERVAL).await;
+    assert!(runtime.step().await);
+    assert_eq!(
+        runtime.manager.deferred_events.len(),
+        1,
+        "backlog ran first"
+    );
+    assert!(!runtime.manager.maintenance_is_due());
+    assert!(runtime.step().await);
+    assert_eq!(
+        result.try_recv().unwrap().unwrap(),
+        vec![Value::Int { val: 1 }]
+    );
+}

@@ -2707,6 +2707,12 @@ impl Manager {
             .fold(self.keepalive_due, std::cmp::min)
     }
 
+    /// Whether a keepalive or held-update deadline has passed, so that a
+    /// boundary serving a deferred backlog handles maintenance first
+    pub(crate) fn maintenance_is_due(&self) -> bool {
+        TimerInstant::now() >= self.maintenance_due()
+    }
+
     /// Await ingress or the next maintenance deadline, computed afresh on
     /// each call, so a handler that adds a deadline needs to schedule nothing.
     /// Handlers run after selection, never in a future cancelled by a
@@ -2748,14 +2754,25 @@ impl Manager {
     }
 
     async fn dispatch_events(&mut self, serve: bool) {
+        // Take from the inbox only what was queued on entry: a producer that
+        // keeps submitting commands, which this pass only defers, must not keep
+        // the caller (such as a first-value wait) from its own checks. Legacy
+        // callers read the network directly, as before.
+        let mut queued = self
+            .inbox
+            .as_ref()
+            .map_or(usize::MAX, |inbox| inbox.rx.len());
         loop {
-            let deferred = if serve {
-                self.take_deferred_network().map(Event::Network)
-            } else {
-                None
-            };
-            let Some(event) = deferred.or_else(|| self.try_incoming()) else {
-                break;
+            let event = match serve.then(|| self.take_deferred_network()).flatten() {
+                Some(event) => Event::Network(event),
+                None if queued > 0 => {
+                    queued -= 1;
+                    match self.try_incoming() {
+                        Some(event) => event,
+                        None => break,
+                    }
+                }
+                None => break,
             };
             self.dispatch_runtime_event(event, serve).await;
         }

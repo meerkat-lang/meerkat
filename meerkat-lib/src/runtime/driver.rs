@@ -151,9 +151,15 @@ impl Runtime {
             return false;
         }
         self.manager.wake_freed().await;
-        let event = match self.manager.deferred_events.pop_front() {
-            Some(event) => event,
-            None => self.manager.receive_event().await,
+        // Due maintenance goes first, as in `receive_event`: a long deferred
+        // backlog must not hold off keepalives for parked requests.
+        let event = if self.manager.maintenance_is_due() {
+            Event::Maintenance
+        } else {
+            match self.manager.deferred_events.pop_front() {
+                Some(event) => event,
+                None => self.manager.receive_event().await,
+            }
         };
         match event {
             Event::Command(operation) => self.start_operation(operation).await,

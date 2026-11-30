@@ -202,11 +202,12 @@ using the shared dispatcher with its existing post-commit dispatch permissions
 (`serve_network_events`, broader than the restricted RPC pump). The caller
 still awaits the result before executing the next statement; do not introduce
 a command continuation or report success before first-value completion.
-Today `serve_network_events` drains the inbox until it is empty, so with a
-runtime attached, a producer that keeps submitting commands (which this wait
-only defers) can postpone the first-value check and deadline indefinitely.
-Recheck them after each event or a bounded batch, as slice B's `serve_until`
-does for RPC replies. Remote updates retain their existing held `completing_updates` records.
+Slice B bounds each `serve_network_events` pass to the inbox events queued
+when it starts, so a producer that keeps submitting commands (which this wait
+only defers) cannot postpone the first-value check and deadline. Keep that
+property when D replaces the loop: recheck after each event or a bounded
+batch, as `serve_until` does for RPC replies. Remote updates retain their
+existing held `completing_updates` records.
 #213 releases the Manager borrow during the local wait.
 
 Maintain one scheduling mechanism for keepalives and first-value deadlines,

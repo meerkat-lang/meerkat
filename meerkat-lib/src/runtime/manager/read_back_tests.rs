@@ -404,6 +404,12 @@ async fn remote_def_brings_only_what_it_read_into_the_stamp() {
 /// is true. Reported by review of #305; the owner of `r` is scripted
 #[tokio::test]
 async fn delivery_during_initialization_does_not_fail_its_batch() {
+    for attached in [false, true] {
+        check_initialization_delivery(attached).await;
+    }
+}
+
+async fn check_initialization_delivery(attach_runtime: bool) {
     let (mut owner, owner_address) = listening().await;
     let (mut m, _) = node_importing(
         "service r { var s = 1; var r = 10; } service mid { pub def y = r.s; }",
@@ -420,6 +426,9 @@ async fn delivery_during_initialization_does_not_fail_its_batch() {
         .unwrap()
         .vector_clock = VClock::from([((r, s), 1)]);
     let updates = inbox(&mut m);
+    if attach_runtime {
+        m = crate::runtime::driver::Runtime::new(m).manager;
+    }
     let script = async {
         let mut interner = Interner::new();
         loop {
@@ -574,6 +583,12 @@ async fn participant_forgets_memoised_defs_when_the_transaction_returns() {
 /// lock keeps stable on the owner, here a scripted peer
 #[tokio::test]
 async fn delivery_during_a_computation_does_not_split_its_snapshot() {
+    for attached in [false, true] {
+        check_computation_delivery(attached).await;
+    }
+}
+
+async fn check_computation_delivery(attach_runtime: bool) {
     let (mut owner, owner_address) = listening().await;
     let (mut a, _) = node_importing(
         "service r { var s = 1; var r = 10; }
@@ -585,6 +600,9 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
     let [q, b, t] = ["q", "b", "t"].map(|n| a.interner.insert(n));
     let mut txn = Transaction::new(TxnId::new(a.node_id));
     let updates = inbox(&mut a);
+    if attach_runtime {
+        a = crate::runtime::driver::Runtime::new(a).manager;
+    }
     let script = async {
         let mut interner = Interner::new();
         for member in ["s", "r", "s"] {
@@ -2255,4 +2273,226 @@ async fn update_aborts_before_retry_but_not_after_installation() {
     assert!(!manager.running.contains(&tid));
     assert!(!manager.running.contains(&retried));
     assert!(manager.pending_txns.is_empty());
+}
+
+/// An otherwise idle driver wakes at each keepalive and at the held update's
+/// exact deadline, without another network event or command to notice it.
+#[tokio::test(start_paused = true)]
+async fn runtime_maintenance_wakes_for_idle_held_update_deadline() {
+    use crate::runtime::driver::{Event, Runtime};
+    let mut manager = Manager::default();
+    let missing = (
+        manager.interner.insert("missing"),
+        manager.interner.insert("x"),
+    );
+    let start = TimerInstant::now();
+    manager.completing_updates.push(Completing {
+        request_id: 1,
+        peer: "peer".into(),
+        reply_to: String::new(),
+        defs: vec![missing],
+        deadline: start + Duration::from_secs(12),
+    });
+    let mut runtime = Runtime::new(manager);
+    for second in [5, 10, 12] {
+        let event = runtime.manager.receive_event().await;
+        assert!(matches!(event, Event::Maintenance));
+        assert_eq!(TimerInstant::now(), start + Duration::from_secs(second));
+        runtime.manager.dispatch_runtime_event(event, true).await;
+        assert_eq!(
+            runtime.manager.completing_updates.len(),
+            usize::from(second < 12)
+        );
+    }
+}
+
+/// The same maintenance source runs inside the RPC pump: a held update times
+/// out while the unrelated RPC is still waiting for its eventual response.
+#[tokio::test]
+async fn runtime_maintenance_runs_during_rpc_wait() {
+    use crate::runtime::driver::Runtime;
+    let (mut manager, _) = node("s").await;
+    let (_silent, address) = listening().await;
+    let (mut child, child_address) = listening().await;
+    import(&mut manager, "c", &child_address);
+    let queue = inbox(&mut manager);
+    let tid = TxnId::new(manager.node_id);
+    queue
+        .send(reply_event(MeerkatMessage::LockRequest {
+            request_id: Manager::next_request_id(),
+            txn_id: tid.clone(),
+            services: HashMap::from([(
+                "c".into(),
+                LockGroup {
+                    service_level_lock: false,
+                    reads: HashSet::new(),
+                    writes: HashSet::from(["x".into()]),
+                },
+            )]),
+            reply_to: address.0.clone(),
+        }))
+        .unwrap();
+    let missing = (
+        manager.interner.insert("missing"),
+        manager.interner.insert("x"),
+    );
+    let deadline = TimerInstant::now() + Duration::from_secs(2);
+    manager.completing_updates.push(Completing {
+        request_id: 1,
+        peer: "peer".into(),
+        reply_to: child_address.0.clone(),
+        defs: vec![missing],
+        deadline,
+    });
+    let mut runtime = Runtime::new(manager);
+    let script = async move {
+        let MeerkatMessage::LockRequest { request_id, .. } = receive(&mut child).await else {
+            panic!("nested request")
+        };
+        assert!(
+            TimerInstant::now() < deadline,
+            "nested RPC started after expiry"
+        );
+        // Releasing the RPC requires observing the timeout, so a completion
+        // pass after LockResponse cannot satisfy this handshake.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match receive(&mut child).await {
+                    MeerkatMessage::WaitParked { request_id: 1 } => {}
+                    MeerkatMessage::UpdateServiceResponse {
+                        request_id: 1,
+                        error,
+                    } => {
+                        assert!(error.is_some());
+                        break;
+                    }
+                    msg => panic!("unexpected update response: {msg:?}"),
+                }
+            }
+        })
+        .await
+        .expect("held update did not expire during the nested RPC");
+        queue.send(reply_event(terminal(21))).unwrap();
+        queue
+            .send(reply_event(MeerkatMessage::LockResponse {
+                request_id,
+                txn_id: tid,
+                success: true,
+                error: None,
+            }))
+            .unwrap();
+    };
+    let (reply, ()) = tokio::join!(await_silent(&mut runtime.manager, &address, 21), script);
+    let reply = reply.unwrap();
+    assert!(matches!(
+        reply,
+        MeerkatMessage::LookupError { request_id: 21, .. }
+    ));
+    assert!(runtime.manager.completing_updates.is_empty());
+}
+
+/// A routed reply wins over closure; closure remains visible to subsequent RPCs
+/// whether the RPC pump or the ordinary dispatcher consumed the marker.
+#[tokio::test]
+async fn runtime_remembers_network_closure_without_stopping_local_commands() {
+    use crate::runtime::driver::{Command, Event, Runtime};
+    for drain_first in [false, true] {
+        let (mut manager, _) = node("s").await;
+        let (_remote, address) = listening().await;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        manager.network.as_mut().unwrap().event_rx = receiver;
+        drop(sender);
+        let mut runtime = Runtime::new(manager);
+        let (tx, mailbox) = mpsc::unbounded_channel();
+        tx.send(terminal(9991)).unwrap();
+        let mut wait = ReplyWait {
+            mailbox,
+            deadline: TimerInstant::now() + Duration::from_secs(60),
+            timeout_msg: "unexpected timeout".into(),
+        };
+        if drain_first {
+            let event = runtime.manager.receive_event().await;
+            assert!(matches!(event, Event::NetworkClosed));
+            runtime.manager.dispatch_runtime_event(event, true).await;
+        }
+        assert!(matches!(
+            runtime.manager.serve_until(&mut wait).await.unwrap(),
+            MeerkatMessage::LookupError {
+                request_id: 9991,
+                ..
+            }
+        ));
+        for id in [9992, 9993] {
+            let result = tokio::time::timeout(
+                Duration::from_secs(1),
+                await_silent(&mut runtime.manager, &address, id),
+            )
+            .await
+            .expect("forgot network closure");
+            assert!(
+                matches!(result, Err(EvalError::LocalDispatchFailed(message))
+                if message == "The network layer shut down")
+            );
+        }
+        assert!(runtime.manager.pending_replies.is_empty());
+        let handle = runtime.handle();
+        let result = handle
+            .submit(
+                0,
+                Command::Statements {
+                    service: Symbol::empty(),
+                    statements: vec![],
+                },
+            )
+            .unwrap();
+        handle.stop().unwrap();
+        runtime.run().await;
+        assert!(result.await.unwrap().is_ok());
+    }
+}
+
+/// Commands enqueued after a reply stay in the inbox when the RPC returns;
+/// a continuously replenished inbox cannot postpone that reply indefinitely.
+#[tokio::test]
+async fn rpc_returns_its_reply_before_draining_later_commands() {
+    use crate::runtime::driver::{Command, Event, Runtime};
+    let (mut manager, _) = node("s").await;
+    let (_remote, address) = listening().await;
+    let mut wait = manager
+        .send_request(
+            address,
+            MeerkatMessage::Ping {
+                content: "probe".into(),
+            },
+            9992,
+            "timeout".into(),
+        )
+        .await
+        .unwrap();
+    manager
+        .network
+        .as_mut()
+        .unwrap()
+        .requeue([reply_event(terminal(9992))]);
+    let mut runtime = Runtime::new(manager);
+    let handle = runtime.handle();
+    for _ in 0..1000 {
+        drop(
+            handle
+                .submit(
+                    0,
+                    Command::Statements {
+                        service: Symbol::empty(),
+                        statements: vec![],
+                    },
+                )
+                .unwrap(),
+        );
+    }
+    runtime.manager.serve_until(&mut wait).await.unwrap();
+    assert!(runtime.manager.deferred_events.is_empty());
+    assert!(matches!(
+        runtime.manager.inbox.as_mut().unwrap().rx.try_recv(),
+        Ok(Event::Command(_))
+    ));
 }

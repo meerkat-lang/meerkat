@@ -62,8 +62,9 @@ reservations. A new table must not create a second mutable copy of that state.
 ### 1. Ownership and event intake
 
 Use one library runtime driver that owns `Manager`, its inbox, operation
-records and session state. Network events, local commands and timer events
-enter a single channel. Frontends receive results and change notifications;
+records and session state. Network events and local commands enter a single
+channel; the receive that waits on it also waits on the next maintenance
+deadline. Frontends receive results and change notifications;
 they do not execute against a shared `Manager` themselves. Use concrete enums
 and existing channels, without adding an actor framework or generic scheduler.
 
@@ -155,7 +156,12 @@ handler; in #213 it spawns the command as a task. A command record holds
 only its session identity and result destination; there is no table of
 parked attempts. The running attempt is checked out into the existing
 `RunningTransaction`, registered by id; keep the running registry and
-nested reservation hand-back.
+nested reservation hand-back. Slice B provides the shared command entry point;
+slice E moves frontend and server bootstrap callers onto it. Until then,
+`init_server_services` still runs before the runtime takes over reception.
+Embedders drive the owning `Runtime::run` future and submit through its handle.
+Timing out a `CommandReply` does not cancel execution; cancelling the driver
+itself interrupts transactions and their cleanup.
 
 Originators keep `execute_transaction`'s bounded retry (#202): on `WaitOn`
 or `WaitDieAbort` before the commit decision, clean up, back off briefly
@@ -196,17 +202,25 @@ using the shared dispatcher with its existing post-commit dispatch permissions
 (`serve_network_events`, broader than the restricted RPC pump). The caller
 still awaits the result before executing the next statement; do not introduce
 a command continuation or report success before first-value completion.
-Remote updates retain their existing held `completing_updates` records.
+Slice B bounds each `serve_network_events` pass to the inbox events queued
+when it starts, so a producer that keeps submitting commands (which this wait
+only defers) cannot postpone the first-value check and deadline. Keep that
+property when D replaces the loop: recheck after each event or a bounded
+batch, as `serve_until` does for RPC replies. Remote updates retain their
+existing held `completing_updates` records.
 #213 releases the Manager borrow during the local wait.
 
-Maintain one scheduling mechanism for keepalives, RPC deadlines and
-first-value deadlines, using native/browser timer adapters. Timer sources
-wait without borrowing the manager and make deadlines ready for dispatch;
-the retained retry backoff is outside this maintenance mechanism. Ignore
-obsolete timer generations. Recheck held first values after events that can
-change them (deliveries, code/graph changes and relevant commits), and at
-their deadline. Start with a conservative scan on these events; add an index
-only if necessary. Do not scan on every input line or periodic poll.
+Maintain one scheduling mechanism for keepalives and first-value deadlines,
+using the native/browser `sleep_until` adapter: the runtime's receive selects
+on the inbox and the earliest maintenance deadline, recomputed on every
+receive, so no handler schedules or rearms a timer and no stale timer events
+exist. Each RPC waiter keeps its own reply deadline (slice A); the retained
+retry backoff is outside this mechanism. In #213 the loop computes the
+deadline, then awaits without holding the Manager. Recheck held first values
+after events that can change them (deliveries, code/graph changes and relevant
+commits), and at their deadline. Start with a conservative scan on these
+events; add an index only if necessary. Do not scan on every input line or
+periodic poll.
 
 Preserve `MAX_PENDING_UPDATES_PER_PEER`: admitted, applying and
 first-value-waiting updates count once each. Moving between phases must not
@@ -214,6 +228,17 @@ lose or double-count admission. Keepalives cover remote requests in every
 held phase. Maintenance is also serviced during nested RPC waits.
 
 ### 6. Frontends and shutdown
+
+Slice E implements the shutdown contract below. Slice B's `RuntimeHandle::stop`
+only stops dispatch at a command boundary and rejects unstarted commands; it is
+for callers whose peers have finished their protocol work, not server shutdown.
+It must neither abort a participant awaiting its originator's decision nor
+cancel queued outbound replies. The swarm retains its existing detached
+lifetime until E adds protocol draining and network teardown; B stops only its
+inbox forwarder. Returning from B's `run` does not guarantee send
+completion; the caller's executor must keep running. E must cover parked
+participants, deferred requests,
+and sends still queued, dialing or writing before releasing network resources.
 
 Keep rustyline/history/prompt handling on a dedicated input thread. Send raw
 input to the runtime so interning, parsing and execution have one owner. Return
@@ -239,6 +264,18 @@ Queued commands that have not started can be removed with one terminal
 result each. Finish in-flight cleanup/commit paths before normal
 shutdown; do not claim recovery from a forced process exit. Record a separate
 decision if existing CLI signal conventions require different behavior.
+
+Slice B's current-thread transport tests establish that libp2p works with the
+native executor inside a `LocalSet`; they do not exercise suspended local action
+tasks, which #213 introduces with `spawn_local`. Blocking served-file reads
+(#253) and long synchronous evaluations can now stall the swarm on that thread;
+record this limit in B's final review. Maintenance still wakes every five seconds
+without waiters; arming only while needed is an optional slice D simplification.
+
+The slice B reviewer also observed `diamond_topology` fail during a startup RPC
+once in four branch runs and once in five runs on main (`6d955b3`). This is
+tracked separately in #313; those counts are reviewer evidence, not a confirmed
+diagnosis. The existing `cascade_lock_wait` diagnostic remains #244.
 
 ## Risky interleavings to test first
 
@@ -273,8 +310,8 @@ update work lands. Keep refactoring and behavioral changes reviewable.
 | Slice | Change and principal files | Evidence required before merge |
 | --- | --- | --- |
 | A: awaited inbox | `manager::send_and_await_reply`, `dispatch_events`, `net/actor.rs` receive API, bootstrap handoff; #307's persistent mailbox first if not already landed. Split `send_and_await_reply` into register-and-send (needs `Manager`), awaiting the mailbox and deadline (needs no `Manager`), and the step-3 pump around them, so #213 deletes the pump and releases the borrow at the await | Callback, keepalive/final-response and registration-cleanup tests above; no polling; existing real TCP and import tests. Old frontend loops can still consume unhandled events. |
-| B: runtime dispatch | Library runtime/inbox module; factor `dispatch_events` into one classifier; deferred queue and timer intake; the start-operation function (§4). Run the native driver on a current-thread runtime in a `LocalSet`, validating the design's libp2p assumption before #213 adds `spawn_local`. Library entry points use the caller's runtime rather than starting a nested runtime | Same messages handled in idle and RPC modes according to the table; deferred FIFO, no busy polling, held-update deadlines and keepalives during otherwise idle periods and nested waits. Preserve read-back/abort-cycle tests. Exercise TCP, WebSocket and cascading callbacks in the intended native runtime configuration; retain embedding coverage. |
-| D: completion and maintenance | Awaited local `await_first_values` with its caller stack retained; remote held `completing_updates`; `apply_service_update`'s admission and keepalives; timers (§5) | No restart after installation or early local success; update contention and post-commit dispatch behavior unchanged; admission accounting, keepalives and first-value deadlines correct in all phases; no polling. |
+| B: runtime dispatch | Library runtime/inbox module; factor `dispatch_events` into one classifier; deferred queue and maintenance deadlines; the start-operation function (§4). Run the native driver on a current-thread runtime in a `LocalSet`, validating the design's libp2p assumption before #213 adds `spawn_local`. Library entry points use the caller's runtime rather than starting a nested runtime | Same messages handled in idle and RPC modes according to the table; deferred FIFO, no busy polling, held-update deadlines and keepalives during otherwise idle periods and nested waits. Preserve read-back/abort-cycle tests. Exercise TCP, WebSocket and cascading callbacks in the intended native runtime configuration; retain embedding coverage. |
+| D: completion and maintenance | Awaited local `await_first_values` with its caller stack retained; remote held `completing_updates`; `apply_service_update`'s admission and keepalives; timers (§5) | No restart after installation or early local success; update contention and post-commit dispatch behavior unchanged; admission accounting, keepalives and first-value deadlines correct in all phases; a continuously refilled inbox cannot postpone a local first-value deadline; no polling. |
 | E: CLI frontends | `meerkat/src/main.rs`, `repl.rs`; client/watch/bootstrap adapters | Server with interactive input serves subscriptions, lock/action requests and code updates while a line is incomplete; watches update without Enter; commands from one session run in order; EOF/shutdown contract. |
 | F: cleanup and completion | Remove obsolete production loops, except the browser adapter's loop and the library entry points it uses, which stay until W; adapt tests/docs, reconcile issue checklists | Full regression evidence below; removal audit; explicit accounting of retained #213 scaffolding and unrelated failures. |
 | W: browser frontend | `meerkat-wasm/src/lib.rs` | Browser commands and rendering work without manager polling or borrow retries; the browser smoke evidence below. After #213, not B: the browser already shares the `Manager` through `Rc<RefCell<…>>` on one thread, the shape step 4 adopts, so port it once, to the handle. Not required to close #28. |
@@ -312,8 +349,8 @@ In addition to each slice's tests, the final review must demonstrate:
    Slice W, not #28's final review, adds browser smoke evidence: loading via
    WebSocket, a pushed render update without polling, a click invoking an
    action, and a queued click while another RPC is pending.
-7. Shutdown closes frontend/result channels, resolves queued commands and
-   completes protocol cleanup, including parked participants, without
+7. After slice E, shutdown closes frontend/result channels, resolves queued
+   commands and completes protocol cleanup, including parked participants, without
    dropping an active transaction future. No owned background task survives
    an explicitly shut-down runtime in an embedding test.
 

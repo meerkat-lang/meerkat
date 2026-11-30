@@ -303,22 +303,32 @@ the loop processes the release.
 
 **Step 3: build the loop so that step 4 fits into it.**  Five choices matter:
 
-- The loop is one channel and a `match`.  Every source of events (the
-  network actor, a thread reading stdin, timers, later the GUI) forwards into
-  a single channel, and the loop is
-  `while let Some(event) = rx.recv().await { match event { … } }`.  Nothing
-  is raced, so nothing is cancelled; events are handled in the order they
-  arrived; the `match` over one `Event` enum is exhaustive; and tests can drive
-  the loop by pushing events into the channel.  Within step 3 an action still
-  runs to completion in the loop's body; in step 4 the loop spawns it with
-  `spawn_local` instead.
+- The loop is one channel, one deadline and a `match`.  Every source of
+  events (the network actor, a thread reading stdin, later the GUI) forwards
+  into a single channel.  Timers are not a source: each receive selects
+  between `rx.recv()` and `sleep_until` on the earliest maintenance deadline
+  (keepalives and first-value deadlines), recomputed on every receive.  Both
+  waits are safe to drop, since a losing `recv` takes no message and a
+  losing sleep holds no state, and the selected event is handled afterwards
+  in the loop's body, never inside a `select!` branch, so no work is ever
+  cancelled.  Events are handled in the order they arrived, with due
+  maintenance first; the `match` over one `Event` enum is exhaustive; and
+  tests can drive the loop by pushing events into the channel and pausing
+  the clock.  Within step 3 an action still runs to completion in the loop's
+  body; in step 4 the loop spawns it with `spawn_local` instead.
 
-  Alternatives considered: a `tokio::select!` over the sources, as #28
-  suggests, works only if every raced future is safe to drop, since the
-  branches that lose are cancelled mid-flight, and it is easy to break that
-  rule later; one channel cannot break it.  Its advantage, preferring one
-  source over another, can be had with a second channel if ever needed.  An
-  actor framework (#28's other suggestion) gives the same shape with more
+  Alternatives considered: a `tokio::select!` over the sources and their
+  handlers, as #28 suggests, is safe only if every raced future can be
+  dropped, since the branches that lose are cancelled mid-flight, and it is
+  easy to break that rule later by adding a branch that does work.  Keeping
+  the select to two drop-safe waits, with handlers run after it, makes the
+  rule easy to check.  The wider select's one advantage, preferring one
+  source over another, can be had with a second channel if ever needed.  A
+  spawned timer task that sends maintenance events into the channel (slice
+  B's first version) needed re-arming after every handler that changed a
+  deadline, filtering of stale timer events, and handling of browser timers
+  that fire early; the deadline in the receive needs none of that.  An actor
+  framework (#28's other suggestion) gives the same shape with more
   machinery than this needs.
 - Network replies arrive through the loop's channel, like every other event,
   and are routed by request id to the request's `pending_replies` entry: one

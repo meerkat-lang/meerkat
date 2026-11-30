@@ -1,4 +1,5 @@
 mod running;
+use super::driver::{Event, Inbox};
 use super::interpreter::evaluator::RUNNING_TRANSACTION_PREFIX;
 pub(crate) use running::RunningTransaction;
 use running::RunningTransactions;
@@ -42,7 +43,7 @@ use tokio::sync::mpsc;
 /// aborting each attempt's participants: `send_abort` waits for every
 /// acknowledgement, up to `send_and_await_reply`'s 15-second timeout when one
 /// is lost. The bound is inherent to retrying instead of parking, not a tuning
-/// accident; lifting it needs the background message loop of #28.
+/// accident; lifting it needs suspendable execution (#213).
 pub const MAX_WAIT_DIE_RETRIES: u32 = 10;
 
 /// Pause before re-running a transaction that died (`WaitDieAbort`). A die
@@ -65,7 +66,7 @@ pub const WAIT_ON_RETRY_BACKOFF_MS: u64 = 20;
 ///
 /// This is a yield point, not a fix for the case where the only thing that
 /// could release the lock is a message this node cannot receive while inside
-/// the retry loop; that needs the background message loop of #28.
+/// the retry loop; that needs suspendable execution (#213).
 ///
 /// Platform-split like the timeout in `send_and_await_reply`: wasm has no tokio
 /// timer driver in the browser, and `SendWrapper` keeps the (browser-thread
@@ -80,22 +81,23 @@ async fn retry_backoff(ms: u64) {
 /// The clock RPC deadlines and keepalives use: tokio's natively, so tests can
 /// pause it, and the browser's on wasm, which has no tokio timer driver
 #[cfg(not(target_arch = "wasm32"))]
-type TimerInstant = tokio::time::Instant;
+pub(crate) type TimerInstant = tokio::time::Instant;
 #[cfg(target_arch = "wasm32")]
-type TimerInstant = web_time::Instant;
+pub(crate) type TimerInstant = web_time::Instant;
 
-async fn sleep_until(at: TimerInstant) {
+pub(crate) async fn sleep_until(at: TimerInstant) {
+    // An already expired deadline must be ready on its first poll, even before
+    // the executor's timer driver has advanced. This also avoids browser callbacks
+    // for passed deadlines when select recreates the timer.
+    if TimerInstant::now() >= at {
+        return;
+    }
     #[cfg(not(target_arch = "wasm32"))]
     tokio::time::sleep_until(at).await;
     // #39: SendWrapper makes the browser-thread-only timer `Send`, for the
     // Send-bounded eval path. Safe: wasm is single-threaded.
     #[cfg(target_arch = "wasm32")]
     {
-        // A browser timer fires through a callback even at 0 ms, and a select
-        // that recreates it on each pass could put a passed deadline off
-        if TimerInstant::now() >= at {
-            return;
-        }
         let ms = at
             .saturating_duration_since(TimerInstant::now())
             .as_millis();
@@ -404,7 +406,7 @@ struct Completing {
     /// Where the request is answered
     reply_to: String,
     defs: Vec<(Symbol, Symbol)>,
-    deadline: web_time::Instant,
+    deadline: TimerInstant,
 }
 
 pub struct Manager {
@@ -418,7 +420,10 @@ pub struct Manager {
     /// removes it, so a keepalive never leaves the request unregistered (#307)
     pub pending_replies: HashMap<u64, mpsc::UnboundedSender<MeerkatMessage>>,
     /// Requests received during an RPC, to serve after its caller finishes.
-    deferred_events: VecDeque<NetworkEvent>,
+    pub(crate) deferred_events: VecDeque<Event>,
+    pub(crate) inbox: Option<Inbox>,
+    keepalive_due: TimerInstant,
+    network_closed: bool,
     running: RunningTransactions,
     /// Deliveries of function code the graphs of the running services could
     /// not take (a def's reads incomplete, or a cycle), kept outside the
@@ -539,6 +544,9 @@ impl Manager {
             network: None,
             pending_replies: HashMap::new(),
             deferred_events: VecDeque::new(),
+            inbox: None,
+            keepalive_due: TimerInstant::now() + KEEPALIVE_INTERVAL,
+            network_closed: false,
             running: RunningTransactions::default(),
             deferred_deliveries: Vec::new(),
             completing_updates: Vec::new(),
@@ -2177,7 +2185,7 @@ impl Manager {
                 peer,
                 reply_to,
                 defs,
-                deadline: web_time::Instant::now() + FIRST_VALUE_TIMEOUT,
+                deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
             }),
             Err(error) => {
                 self.reply_update_service(request_id, &reply_to, Some(error))
@@ -2192,7 +2200,7 @@ impl Manager {
         for held in std::mem::take(&mut self.completing_updates) {
             let error = match self.first_values(&held.defs).await {
                 Ok(None) => None,
-                Ok(Some(_)) if web_time::Instant::now() < held.deadline => {
+                Ok(Some(_)) if TimerInstant::now() < held.deadline => {
                     self.completing_updates.push(held);
                     continue;
                 }
@@ -2584,9 +2592,19 @@ impl Manager {
     /// Next event at a request boundary, including requests deferred by an RPC.
     /// Never use this while a request is still executing.
     pub fn try_recv_event(&mut self) -> Option<NetworkEvent> {
-        self.deferred_events
-            .pop_front()
+        self.take_deferred_network()
             .or_else(|| self.network.as_mut().and_then(|n| n.try_recv_event()))
+    }
+
+    fn take_deferred_network(&mut self) -> Option<NetworkEvent> {
+        let at = self
+            .deferred_events
+            .iter()
+            .position(|e| matches!(e, Event::Network(_)))?;
+        match self.deferred_events.remove(at) {
+            Some(Event::Network(event)) => Some(event),
+            _ => unreachable!(),
+        }
     }
 
     /// Dispatch at a request boundary, where participant transactions are stored
@@ -2671,13 +2689,92 @@ impl Manager {
         self.dispatch_events(false).await
     }
 
+    fn try_incoming(&mut self) -> Option<Event> {
+        match self.inbox.as_mut() {
+            Some(inbox) => inbox.rx.try_recv().ok(),
+            None => self
+                .network
+                .as_mut()
+                .and_then(|n| n.try_recv_event())
+                .map(Event::Network),
+        }
+    }
+
+    fn maintenance_due(&self) -> TimerInstant {
+        self.completing_updates
+            .iter()
+            .map(|held| held.deadline)
+            .fold(self.keepalive_due, std::cmp::min)
+    }
+
+    /// Whether a keepalive or held-update deadline has passed, so that a
+    /// boundary serving a deferred backlog handles maintenance first
+    pub(crate) fn maintenance_is_due(&self) -> bool {
+        TimerInstant::now() >= self.maintenance_due()
+    }
+
+    /// Await ingress or the next maintenance deadline, computed afresh on
+    /// each call, so a handler that adds a deadline needs to schedule nothing.
+    /// Handlers run after selection, never in a future cancelled by a
+    /// competing reply. Attached runtimes receive network events and commands
+    /// through one inbox; legacy entry points read the network directly.
+    pub(crate) async fn receive_event(&mut self) -> Event {
+        let at = self.maintenance_due();
+        tokio::select! {
+            biased;
+            () = sleep_until(at) => Event::Maintenance,
+            event = async {
+                match (self.inbox.as_mut(), self.network.as_mut()) {
+                    (Some(inbox), _) => inbox.rx.recv().await.unwrap_or(Event::Stop),
+                    (None, Some(net)) => net
+                        .recv_event()
+                        .await
+                        .map_or(Event::NetworkClosed, Event::Network),
+                    (None, None) => std::future::pending().await,
+                }
+            } => event,
+        }
+    }
+
+    pub(crate) async fn dispatch_runtime_event(&mut self, event: Event, serve: bool) {
+        match event {
+            Event::Network(event) => self.dispatch_event(event, serve).await,
+            Event::Maintenance => {
+                if TimerInstant::now() >= self.keepalive_due {
+                    self.keepalive_waiters().await;
+                    self.keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
+                }
+                self.complete_code_updates().await;
+            }
+            // Even a local post-commit first-value wait may serve network
+            // requests, but must not start the next command before it finishes.
+            command @ (Event::Command(_) | Event::Stop) => self.deferred_events.push_back(command),
+            Event::NetworkClosed => self.network_closed = true,
+        }
+    }
+
     async fn dispatch_events(&mut self, serve: bool) {
-        while let Some(event) = if serve {
-            self.try_recv_event()
-        } else {
-            self.network.as_mut().and_then(|n| n.try_recv_event())
-        } {
-            self.dispatch_event(event, serve).await;
+        // Take from the inbox only what was queued on entry: a producer that
+        // keeps submitting commands, which this pass only defers, must not keep
+        // the caller (such as a first-value wait) from its own checks. Legacy
+        // callers read the network directly, as before.
+        let mut queued = self
+            .inbox
+            .as_ref()
+            .map_or(usize::MAX, |inbox| inbox.rx.len());
+        loop {
+            let event = match serve.then(|| self.take_deferred_network()).flatten() {
+                Some(event) => Event::Network(event),
+                None if queued > 0 => {
+                    queued -= 1;
+                    match self.try_incoming() {
+                        Some(event) => event,
+                        None => break,
+                    }
+                }
+                None => break,
+            };
+            self.dispatch_runtime_event(event, serve).await;
         }
         self.complete_code_updates().await;
     }
@@ -2767,7 +2864,7 @@ impl Manager {
                         Box::pin(self.serve_request(msg)).await;
                     } else {
                         self.deferred_events
-                            .push_back(NetworkEvent::MessageReceived { msg, peer });
+                            .push_back(Event::Network(NetworkEvent::MessageReceived { msg, peer }));
                     }
                 }
                 MeerkatMessage::LockRequest {
@@ -2991,45 +3088,24 @@ impl Manager {
     /// timer together, and handles what arrived afterwards. #213 removes it,
     /// when a suspended caller awaits `wait.reply()` with the `Manager` released
     async fn serve_until(&mut self, wait: &mut ReplyWait) -> Result<MeerkatMessage, EvalError> {
-        enum Woke {
-            Reply(Result<MeerkatMessage, EvalError>),
-            Keepalive,
-            Event(NetworkEvent),
-        }
-        let mut keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
         loop {
-            let net = self.network.as_mut().ok_or_else(|| {
-                EvalError::LocalDispatchFailed("No network layer available".to_string())
-            })?;
-            let woke = tokio::select! {
+            let event = tokio::select! {
                 biased;
-                reply = wait.reply() => Woke::Reply(reply),
-                () = sleep_until(keepalive_due) => Woke::Keepalive,
-                event = net.recv_event() => match event {
-                    Some(event) => Woke::Event(event),
-                    None => {
-                        return Err(EvalError::LocalDispatchFailed(
-                            "The network layer shut down".to_string(),
-                        ))
-                    }
-                },
+                // A passed deadline does not drain callbacks that could start
+                // another RPC. A reply already in the mailbox wins the tie.
+                reply = wait.reply() => return reply,
+                () = std::future::ready(()), if self.network_closed => {
+                    return Err(EvalError::LocalDispatchFailed(
+                        "The network layer shut down".into(),
+                    ));
+                }
+                event = self.receive_event() => event,
             };
-            match woke {
-                // At the deadline, the request times out even if its reply is
-                // in the inbox but not yet routed, as if it arrived a moment
-                // later; routing it would mean serving every queued event
-                Woke::Reply(reply) => return reply,
-                Woke::Event(event) => {
-                    self.dispatch_event(event, false).await;
-                    // Any others that arrived meanwhile, then maintenance
-                    self.dispatch_network_events().await;
-                }
-                Woke::Keepalive => {
-                    self.keepalive_waiters().await;
-                    self.complete_code_updates().await;
-                    keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
-                }
-            }
+            self.dispatch_runtime_event(event, false).await;
+            self.complete_code_updates().await;
+            // Recheck the reply and deadline after each event. A producer can
+            // keep the inbox nonempty indefinitely, including with commands
+            // that this pump only defers.
         }
     }
 

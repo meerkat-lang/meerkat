@@ -292,6 +292,23 @@ impl NetworkActor {
         })
     }
 
+    /// Transfer reception to the library runtime, including events returned by
+    /// bootstrap. The actor's receive methods are closed after this handoff.
+    /// The swarm retains its detached lifetime: dropping the receiver must not
+    /// discard queued sends. Protocol draining and network teardown are slice E.
+    pub(crate) fn take_events(
+        &mut self,
+    ) -> (
+        VecDeque<NetworkEvent>,
+        mpsc::UnboundedReceiver<NetworkEvent>,
+    ) {
+        let (_, closed) = mpsc::unbounded_channel();
+        (
+            std::mem::take(&mut self.requeued),
+            std::mem::replace(&mut self.event_rx, closed),
+        )
+    }
+
     pub fn local_peer_id(&self) -> String {
         self.local_peer_id.to_string()
     }

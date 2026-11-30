@@ -2263,6 +2263,8 @@ impl Manager {
     pub async fn await_first_values(&mut self, defs: &[(Symbol, Symbol)]) -> Result<(), EvalError> {
         let deadline = TimerInstant::now() + FIRST_VALUE_TIMEOUT;
         loop {
+            // Applying the update may have released locks before this wait began.
+            self.wake_freed().await;
             if self.first_values(defs).await?.is_none() {
                 return Ok(());
             }
@@ -2292,7 +2294,6 @@ impl Manager {
                 }
             };
             self.dispatch_runtime_event(event, true).await;
-            self.wake_freed().await;
         }
     }
 

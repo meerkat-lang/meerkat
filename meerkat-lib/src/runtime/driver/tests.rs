@@ -8,7 +8,7 @@ use crate::runtime::ast::Expr;
 use crate::runtime::limits::{FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL};
 use crate::runtime::manager::ParkedRequest;
 use crate::runtime::parser::parse_string;
-use crate::runtime::txn::{TxnId, WaitKey};
+use crate::runtime::txn::{Transaction, TxnId, WaitKey};
 use crate::runtime::Node;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -741,6 +741,41 @@ fn uninitialized(result: CommandResult) -> bool {
         return false;
     };
     error.contains("'s.d' has not received consistent inputs yet")
+}
+
+// An update releases its locks before awaiting first values. Serve requests
+// parked on those locks before sleeping, without waiting for a keepalive tick.
+#[tokio::test(start_paused = true)]
+async fn first_value_wait_wakes_released_lock_before_sleeping() {
+    let mut manager = manager().await;
+    let s = manager.interner.insert("s");
+    let x = manager.interner.insert("x");
+    let missing = manager.interner.insert("missing");
+    let sid = manager.service_net_id_for_name(s);
+    let waiter = TxnId::new(manager.node_id);
+    let mut holder = Transaction::new(TxnId::new(manager.node_id));
+    manager.acquire_service_lock(s, &holder.id).unwrap();
+    holder.service_locked.insert(sid.clone());
+    manager.park_request_key(
+        WaitKey::Service(sid),
+        ParkedRequest::Lookup {
+            request_id: 42,
+            reply_to: String::new(),
+            service: s,
+            member: x,
+            tid: waiter.clone(),
+        },
+    );
+    manager.release_all_locks(&holder);
+    let mut runtime = Runtime::new(manager);
+    let defs = [(s, missing)];
+    let mut wait = Box::pin(runtime.manager.await_first_values(&defs));
+    assert!(futures::poll!(wait.as_mut()).is_pending());
+    drop(wait);
+    assert!(
+        runtime.manager.pending_txns.contains_key(&waiter),
+        "first-value wait slept without serving the request whose lock was released"
+    );
 }
 
 // A missing first value times out with no traffic at all: the wait sleeps

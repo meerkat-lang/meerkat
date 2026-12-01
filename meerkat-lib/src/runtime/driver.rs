@@ -207,8 +207,13 @@ impl Runtime {
     /// or arriving, is rejected, and session outputs close. Work owed to
     /// peers drains for up to `REPLY_TIMEOUT`: participant transactions
     /// awaiting their originators' decisions, requests parked behind them or
-    /// deferred by an RPC, and held code updates. A request still parked then
-    /// is refused. Last, the network finishes the sends already queued,
+    /// deferred by an RPC, and held code updates. A request that would start
+    /// new work meanwhile is refused. A request still parked at the deadline
+    /// is refused. A participant transaction still awaiting its originator's
+    /// decision then is dropped unresolved: this node forwards no abort, so
+    /// locks it took on other nodes stay held, and the originator's decision
+    /// goes unanswered. Choosing a resolution belongs with #191. Last, the
+    /// network finishes the sends already queued,
     /// dialing or writing, and closes, ending the tasks it and the runtime
     /// spawned. Streams still pending after another `REPLY_TIMEOUT` are
     /// dropped with the swarm before this returns.

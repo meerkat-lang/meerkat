@@ -424,6 +424,41 @@ struct Completing {
     deadline: TimerInstant,
 }
 
+/// A request a node shutting down will not serve
+enum Refused {
+    Lookup,
+    Action,
+    Lock(TxnId),
+    Update,
+    Code,
+}
+
+/// The error answer to a request refused because the node is shutting down
+fn refusal(request_id: u64, refused: Refused) -> MeerkatMessage {
+    let error = "The node is shutting down".to_string();
+    match refused {
+        Refused::Lookup => MeerkatMessage::LookupError { request_id, error },
+        Refused::Action => MeerkatMessage::ActionResponse {
+            request_id,
+            success: false,
+            error: Some(error),
+            history: Vec::new(),
+            writes: Vec::new(),
+        },
+        Refused::Lock(txn_id) => MeerkatMessage::LockResponse {
+            request_id,
+            txn_id,
+            success: false,
+            error: Some(error),
+        },
+        Refused::Update => MeerkatMessage::UpdateServiceResponse {
+            request_id,
+            error: Some(error),
+        },
+        Refused::Code => MeerkatMessage::ServiceCodeError { request_id, error },
+    }
+}
+
 pub struct Manager {
     pub services: HashMap<Symbol, Service>,
     /// Maps service name to remote address (for distributed services)
@@ -2266,52 +2301,75 @@ impl Manager {
     /// Refuse every parked request: a node shutting down cannot wait for the
     /// lock it needs
     pub(crate) async fn refuse_parked(&mut self) {
-        let error = "The node is shutting down".to_string();
         let queues = std::mem::take(&mut self.wait_queue);
         for parked in queues.into_values().flatten() {
-            let (reply_to, response) = match parked {
+            let (request_id, reply_to, refused) = match parked {
                 ParkedRequest::Action {
                     request_id,
                     reply_to,
                     ..
-                } => (
-                    reply_to,
-                    MeerkatMessage::ActionResponse {
-                        request_id,
-                        success: false,
-                        error: Some(error.clone()),
-                        history: Vec::new(),
-                        writes: Vec::new(),
-                    },
-                ),
+                } => (request_id, reply_to, Refused::Action),
                 ParkedRequest::Lookup {
                     request_id,
                     reply_to,
                     ..
-                } => (
-                    reply_to,
-                    MeerkatMessage::LookupError {
-                        request_id,
-                        error: error.clone(),
-                    },
-                ),
+                } => (request_id, reply_to, Refused::Lookup),
                 ParkedRequest::Lock {
                     request_id,
                     reply_to,
                     txn_id,
                     ..
-                } => (
-                    reply_to,
-                    MeerkatMessage::LockResponse {
-                        request_id,
-                        txn_id,
-                        success: false,
-                        error: Some(error.clone()),
-                    },
-                ),
+                } => (request_id, reply_to, Refused::Lock(txn_id)),
             };
-            self.send_oneway(Address::new(reply_to), response).await;
+            self.send_oneway(Address::new(reply_to), refusal(request_id, refused))
+                .await;
         }
+    }
+
+    /// While shutting down, refuse a request that would start new work: one
+    /// for a transaction this node is not already part of, a code update or a
+    /// source request. A new subscription is dropped. Replies, deliveries,
+    /// decisions, and requests of pending or running transactions are owed
+    /// and pass. Returns whether the message was refused or dropped.
+    async fn refused_while_shutting_down(&mut self, msg: &MeerkatMessage) -> bool {
+        let owed = |tid: &TxnId| self.pending_txns.contains_key(tid) || self.running.contains(tid);
+        let (request_id, reply_to, refused) = match msg {
+            MeerkatMessage::LookupRequest {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } if !txn_id.as_ref().is_some_and(owed) => (request_id, reply_to, Refused::Lookup),
+            MeerkatMessage::ActionRequest {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } if !txn_id.as_ref().is_some_and(owed) => (request_id, reply_to, Refused::Action),
+            MeerkatMessage::LockRequest {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } if !owed(txn_id) => (request_id, reply_to, Refused::Lock(txn_id.clone())),
+            MeerkatMessage::UpdateServiceRequest {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Update),
+            MeerkatMessage::ServiceCodeRequest {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Code),
+            MeerkatMessage::RequestUpdates { .. } => return true,
+            _ => return false,
+        };
+        if !reply_to.is_empty() {
+            let refusal = refusal(*request_id, refused);
+            self.send_oneway(Address::new(reply_to), refusal).await;
+        }
+        true
     }
 
     /// Reassure requests waiting on locks, or on a code update being applied
@@ -2855,6 +2913,13 @@ impl Manager {
     pub(crate) async fn dispatch_runtime_event(&mut self, event: Event, serve: bool) {
         match event {
             Event::Network(event) => {
+                if let NetworkEvent::MessageReceived { msg, .. } = &event {
+                    if self.shutdown_deadline.is_some()
+                        && self.refused_while_shutting_down(msg).await
+                    {
+                        return;
+                    }
+                }
                 if matches!(
                     &event,
                     NetworkEvent::MessageReceived {

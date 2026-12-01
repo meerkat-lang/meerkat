@@ -1121,6 +1121,56 @@ async fn shutdown_refuses_requests_still_parked() {
     ));
 }
 
+// Shutdown drains what peers are owed but starts nothing new. A parked
+// request keeps the drain open; a fresh lookup arriving then is refused
+// instead of served.
+#[tokio::test]
+async fn shutdown_refuses_new_work_while_draining() {
+    let (net, _) = listening(false).await;
+    let (mut originator, originator_addr) = listening(false).await;
+    let mut manager = manager().await;
+    manager.network = Some(net);
+    let s = manager.interner.insert("s");
+    let x = manager.interner.insert("x");
+    manager.park_request(
+        s,
+        x,
+        ParkedRequest::Lookup {
+            request_id: 77,
+            reply_to: String::new(),
+            service: s,
+            member: x,
+            tid: TxnId::new(999),
+        },
+    );
+    let runtime = Runtime::new(manager);
+    let handle = runtime.handle();
+    handle.stop().unwrap();
+    handle
+        .0
+        .send(event(MeerkatMessage::LookupRequest {
+            request_id: 78,
+            service: "s".into(),
+            member: "x".into(),
+            reply_to: originator_addr.0,
+            txn_id: None,
+        }))
+        .unwrap();
+    tokio::time::pause();
+    let mut run = Box::pin(runtime.run());
+    assert!(futures::poll!(run.as_mut()).is_pending());
+    tokio::time::advance(REPLY_TIMEOUT).await;
+    tokio::time::resume();
+    run.await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+        .await
+        .expect("the new request went unanswered");
+    assert!(
+        matches!(&reply, MeerkatMessage::LookupError { request_id: 78, error } if error.contains("shutting down")),
+        "{reply:?}"
+    );
+}
+
 #[tokio::test]
 async fn duplicate_service_preserves_original_and_unused_url_does_not_shadow_it() {
     let mut runtime = Runtime::new(Manager::default()).with_import_urls(HashMap::from([(

@@ -1,6 +1,6 @@
 use super::{messages::*, protocol::*, types::*};
-use futures::AsyncWriteExt;
 use futures::StreamExt;
+use futures::{AsyncReadExt, AsyncWriteExt};
 use kameo::Actor;
 use libp2p::core::multiaddr::Protocol;
 use libp2p::core::transport::ListenerId;
@@ -674,6 +674,16 @@ impl NetworkActor {
                     });
                 }
                 let _ = stream.close().await;
+                // The receiver closes its side once it has read the message.
+                // Until then a closing swarm must keep the connection open,
+                // or the message can be lost with it.
+                use crate::runtime::manager::{sleep_until, TimerInstant};
+                let deadline = TimerInstant::now() + crate::runtime::limits::REPLY_TIMEOUT;
+                let mut byte = [0u8; 1];
+                tokio::select! {
+                    _ = stream.read(&mut byte) => {}
+                    () = sleep_until(deadline) => {}
+                }
             }
             Err(e) => {
                 let _ = event_tx.send(NetworkEvent::SendFailed {

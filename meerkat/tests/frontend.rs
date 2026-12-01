@@ -67,3 +67,64 @@ fn watch_includes_startup_updates_and_local_recomputations_at_eof() {
     assert!(stdout.contains("[watch] s.extra: 11 => 14"), "{stdout}");
     assert!(stdout.contains("[watch] s.d: 2 => 5"), "{stdout}");
 }
+
+// SIGTERM takes a server through the runtime's shutdown instead of killing
+// it: the process reports the shutdown and exits successfully.
+#[cfg(unix)]
+#[test]
+fn sigterm_shuts_a_server_down_gracefully() {
+    use std::io::{BufRead, BufReader, Read};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_meerkat"))
+        .args([
+            "-s",
+            "-f",
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/s1.mkt"),
+            "--local",
+            "-p",
+            "0",
+            "--ws-port",
+            "0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("Server running") {
+        line.clear();
+        assert!(
+            stdout.read_line(&mut line).unwrap() > 0,
+            "server exited early"
+        );
+    }
+    // The handler is registered right after that line; leave it a moment
+    std::thread::sleep(Duration::from_millis(200));
+    let pid = child.id().to_string();
+    assert!(Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .unwrap()
+        .success());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            panic!("server did not shut down after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut stderr = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(status.success(), "{status:?}: {stderr}");
+    assert!(stderr.contains("Shutting down"), "{stderr}");
+}

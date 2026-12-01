@@ -38,8 +38,8 @@ REPL duplicate-declaration guard. Credit: João Costa Seco (#211, commits carrie
 by #283) and Matthew Milunic (#283). The shared runtime supplies dispatch and
 watch rechecks, including recomputed local defs (#125); no frontend poll loop
 is retained. Direct remote watches are rejected with guidance to watch a local
-def, whose existing subscription supplies changes. General subscriptions remain
-separate work.
+def, whose existing subscription supplies changes. Watching remote values
+through value propagation is #317.
 
 ## What the current code requires
 
@@ -240,8 +240,16 @@ only stopped dispatch at a command boundary and rejected unstarted commands.
 After E it shuts down: it rejects commands, closes session outputs, and drains
 participant transactions awaiting their originators' decisions, parked and
 deferred requests, and held updates, for up to `REPLY_TIMEOUT`. This absolute
-deadline also bounds nested RPC waits and is not extended by keepalives. The
-runtime refuses requests still parked. Dropping the network actor then lets
+deadline also bounds nested RPC waits and is not extended by keepalives.
+Meanwhile it serves only what peers are owed: replies, deliveries, decisions,
+and requests of transactions already pending or running. A request that would
+start new work (a new transaction, a code update or a source request) is
+refused, and a new subscription is dropped. At the deadline the runtime
+refuses requests still parked. A participant transaction still awaiting its
+originator's decision is dropped unresolved: the node forwards no abort, so
+locks it took on other nodes stay held and the originator's decision goes
+unanswered. Aborting and forwarding instead could leave a transaction partly
+committed if the originator commits; the policy belongs with #191. Dropping the network actor then lets
 the swarm finish queued sends and gracefully close connections, within a further
 `REPLY_TIMEOUT`; at that deadline it drops stalled streams. Stream futures belong
 to the swarm loop, so they cannot outlive it. `run` waits for network closure.
@@ -272,9 +280,9 @@ terminal output worker, with stderr fallback before and after the editor and
 when input is piped. Accepted output drains on normal client shutdown.
 
 On Unix, rustyline disables terminal SIGINT while editing: Ctrl-C clears the
-partial input even on an interactive server. Outside the editor, Ctrl-C still
-terminates the process without graceful draining. A process signal handler
-needs Tokio's `signal` feature and is a follow-up. EOF, explicit runtime Stop,
+partial input even on an interactive server. Outside the editor, Ctrl-C, or
+SIGTERM, requests Stop, so a server or watching client drains as above; a
+second signal exits at once. EOF, explicit runtime Stop,
 and a client that finishes its file use the shutdown contract above; forced
 process exit does not promise cleanup.
 

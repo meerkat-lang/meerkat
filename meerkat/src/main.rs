@@ -5,7 +5,7 @@ use meerkat_lib::net::types::NodeType;
 use meerkat_lib::net::NetworkActor;
 use meerkat_lib::net::{Address, NetworkCommand, NetworkReply};
 use meerkat_lib::runtime::ast::{AstPrinter, Expr, Stmt};
-use meerkat_lib::runtime::driver::{Command, Output, Runtime};
+use meerkat_lib::runtime::driver::{Command, Output, Runtime, RuntimeHandle};
 use meerkat_lib::runtime::interner::Symbol;
 use meerkat_lib::runtime::interpreter::EvalError;
 #[cfg(test)]
@@ -541,6 +541,7 @@ async fn serve(
     interactive: bool,
     stop_at_end: bool,
 ) -> Result<(), Box<dyn Error>> {
+    stop_on_signal(runtime.handle())?;
     if interactive {
         let frontend = repl::run(runtime.handle(), outputs, stop_at_end);
         let ((), result) = tokio::join!(runtime.run(), frontend);
@@ -553,6 +554,38 @@ async fn serve(
         };
         tokio::join!(runtime.run(), print);
     }
+    Ok(())
+}
+
+/// Ctrl-C outside the line editor, or SIGTERM, shuts the runtime down as
+/// `Runtime::run` describes, finishing what peers are owed. A second signal
+/// exits at once. The handlers are registered before this returns; while
+/// rustyline is editing, Ctrl-C only clears the line.
+fn stop_on_signal(handle: RuntimeHandle) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    tokio::task::spawn_local(async move {
+        for first in [true, false] {
+            #[cfg(unix)]
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+            if first {
+                eprintln!("Shutting down; press Ctrl+C again to exit now");
+                let _ = handle.stop();
+            }
+        }
+        std::process::exit(130);
+    });
     Ok(())
 }
 

@@ -1062,23 +1062,18 @@ async fn shutdown_drains_participants_then_closes_the_network() {
             ..
         }
     ));
-    let mut probe = NetworkActor::new(NodeType::Server).await.unwrap();
-    let ping = MeerkatMessage::Ping {
-        content: "late".into(),
-    };
-    send(&mut probe, &address.0, ping).await;
-    let refused = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match probe.recv_event().await {
-                Some(NetworkEvent::SendFailed { .. }) => return true,
-                Some(_) => continue,
-                None => return false,
-            }
-        }
-    })
-    .await
-    .expect("a send to the shut-down node neither failed nor stalled");
-    assert!(refused, "the shut-down node still listens");
+    let port = address
+        .0
+        .split("/tcp/")
+        .nth(1)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let socket = format!("127.0.0.1:{port}").parse().unwrap();
+    let error = std::net::TcpStream::connect_timeout(&socket, Duration::from_secs(1))
+        .expect_err("the shut-down node still listens");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
 // A request still parked when shutdown gives up waiting is refused rather
@@ -1102,13 +1097,268 @@ async fn shutdown_refuses_requests_still_parked() {
             tid: TxnId::new(999),
         },
     );
-    manager.refuse_parked().await;
-    assert!(!manager.owes_peers());
-    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
-        .await
-        .expect("the parked request went unanswered");
+    let runtime = Runtime::new(manager);
+    runtime.handle().stop().unwrap();
+    tokio::time::pause();
+    let mut run = Box::pin(runtime.run());
+    assert!(futures::poll!(run.as_mut()).is_pending());
+    tokio::time::advance(REPLY_TIMEOUT).await;
+    tokio::time::resume();
+    run.await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let reply = receive(&mut originator).await;
+            if !matches!(reply, MeerkatMessage::WaitParked { .. }) {
+                break reply;
+            }
+        }
+    })
+    .await
+    .expect("the parked request went unanswered");
     assert!(matches!(
         reply,
         MeerkatMessage::LookupError { request_id: 77, .. }
     ));
+}
+
+#[tokio::test]
+async fn duplicate_service_preserves_original_and_unused_url_does_not_shadow_it() {
+    let mut runtime = Runtime::new(Manager::default()).with_import_urls(HashMap::from([(
+        "s".into(),
+        "/ip4/127.0.0.1/tcp/1/s".into(),
+    )]));
+    let mut outputs = runtime.attach(0);
+    runtime
+        .execute(
+            0,
+            Command::Input("service s { var x = 7; } service s { var x = 99; } s.x;".into()),
+        )
+        .await
+        .unwrap();
+    let s = runtime.manager.interner.insert("s");
+    let x = runtime.manager.interner.insert("x");
+    assert!(!runtime.manager.remote_services.contains_key(&s));
+    assert_eq!(
+        runtime.manager.services[&s].vars[&x].value,
+        Value::Int { val: 7 }
+    );
+    assert!(matches!(outputs.try_recv().unwrap(), Output::Line(_)));
+    assert!(
+        matches!(outputs.try_recv().unwrap(), Output::Error(e) if e.contains("already exists"))
+    );
+    assert_eq!(outputs.try_recv().unwrap(), Output::Line("7".into()));
+}
+
+#[tokio::test]
+async fn watch_recovery_reports_the_same_value_and_later_errors() {
+    let mut runtime = Runtime::new(manager().await);
+    let mut outputs = runtime.attach(0);
+    let s = runtime.manager.interner.insert("s");
+    let x = runtime.manager.interner.insert("x");
+    runtime
+        .execute(
+            0,
+            Command::Watch(Expr::ServiceAccess {
+                service: s,
+                member: x,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outputs.try_recv().unwrap(), Output::Line(_)));
+    for _ in 0..2 {
+        let value = runtime
+            .manager
+            .services
+            .get_mut(&s)
+            .unwrap()
+            .vars
+            .remove(&x)
+            .unwrap();
+        runtime.check_watches().await;
+        assert!(matches!(outputs.try_recv().unwrap(), Output::Error(_)));
+        runtime.check_watches().await;
+        assert!(
+            outputs.try_recv().is_err(),
+            "unchanged errors are suppressed"
+        );
+        runtime
+            .manager
+            .services
+            .get_mut(&s)
+            .unwrap()
+            .vars
+            .insert(x, value);
+        runtime.check_watches().await;
+        assert!(
+            matches!(outputs.try_recv().unwrap(), Output::Line(_)),
+            "same value recovered"
+        );
+        runtime.check_watches().await;
+        assert!(outputs.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn direct_remote_watch_is_rejected_before_lookup() {
+    let mut runtime = Runtime::new(Manager::default()).with_import_urls(HashMap::from([(
+        "remote".into(),
+        "/ip4/127.0.0.1/tcp/1/remote".into(),
+    )]));
+    let mut outputs = runtime.attach(0);
+    runtime
+        .execute(0, Command::Input("import remote watch remote.x;".into()))
+        .await
+        .unwrap();
+    assert!(matches!(outputs.try_recv().unwrap(), Output::Line(s) if s.contains("registered")));
+    assert!(
+        matches!(outputs.try_recv().unwrap(), Output::Error(s) if s.contains("Direct remote watches"))
+    );
+    assert!(runtime.sessions[&0].watches.is_empty());
+    // A lexical record with the same name is not a remote service read.
+    let remote = runtime.manager.interner.insert("remote");
+    let x = runtime.manager.interner.insert("x");
+    runtime.sessions.get_mut(&0).unwrap().env.push((
+        remote,
+        Value::Record {
+            fields: vec![(x, Value::Int { val: 7 })],
+        },
+    ));
+    assert!(runtime
+        .watch(
+            0,
+            Expr::MemberAccess {
+                service_name: remote,
+                member_name: x,
+            }
+        )
+        .await
+        .unwrap()
+        .contains("current value: 7"));
+}
+
+// #125: watching a local def reports its recomputation, not just incoming Updates.
+#[tokio::test]
+async fn watch_reports_local_def_recomputed_by_peer_action() {
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    runtime.execute(0, Command::Input(
+        "service s { var x = 0; pub def twice = x * 2; pub def bump = action { x = x + 1; }; } watch s.twice;".into()
+    )).await.unwrap();
+    while outputs.try_recv().is_ok() {}
+    runtime
+        .handle
+        .0
+        .send(event(MeerkatMessage::ActionRequest {
+            request_id: 1,
+            service: "s".into(),
+            stmts: vec![crate::net::codec::encode_action_stmt(
+                &ActionStmt::Assign {
+                    name: runtime.manager.interner.insert("x"),
+                    expr: literal(1),
+                },
+                &runtime.manager.interner,
+            )
+            .unwrap()],
+            env: vec![],
+            reply_to: String::new(),
+            txn_id: None,
+        }))
+        .unwrap();
+    runtime.step().await;
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Line("[watch] s.twice: 0 => 2".into())
+    );
+}
+
+#[tokio::test]
+async fn watch_pass_rechecks_deliveries_consumed_by_a_later_watch() {
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let initial = async {
+        let (service, def, _) = subscription(&mut peer).await;
+        handle.0.send(event(delivery(service, def))).unwrap();
+    };
+    let (result, ()) = tokio::join!(runtime.execute(0, Command::Declaration(update)), initial);
+    result.unwrap();
+    let s = runtime.manager.interner.insert("s");
+    let d = runtime.manager.interner.insert("d");
+    let remote = runtime.manager.interner.insert("remote");
+    let current = runtime.manager.interner.insert("current");
+    let f = runtime.manager.interner.insert("f");
+    let mut outputs = runtime.attach(0);
+    runtime
+        .watch(
+            0,
+            Expr::ServiceAccess {
+                service: s,
+                member: d,
+            },
+        )
+        .await
+        .unwrap();
+    // Calling a captured function can await a lookup even though the watch
+    // expression itself names no remote service.
+    runtime.sessions.get_mut(&0).unwrap().env.push((
+        f,
+        Value::Closure {
+            params: vec![],
+            body: Box::new(Expr::ServiceAccess {
+                service: remote,
+                member: current,
+            }),
+            env: vec![],
+            service_name: Symbol::empty(),
+            return_ty: None,
+        },
+    ));
+    let call = Expr::Call {
+        func: Box::new(Expr::Variable { name: f }),
+        args: vec![],
+    };
+    let reply = |request_id| {
+        event(MeerkatMessage::LookupResponse {
+            request_id,
+            value: NetValue::Int { val: 20 },
+            clock: None,
+            sources: None,
+        })
+    };
+    let register = async {
+        let MeerkatMessage::LookupRequest { request_id, .. } = receive(&mut peer).await else {
+            panic!("lookup");
+        };
+        handle.0.send(reply(request_id)).unwrap();
+    };
+    let (result, ()) = tokio::join!(runtime.watch(0, call), register);
+    result.unwrap();
+    let listener = runtime.manager.services[&s].id.0.clone();
+    let updates = async {
+        for pass in 0..2 {
+            let MeerkatMessage::LookupRequest { request_id, .. } = receive(&mut peer).await else {
+                panic!("lookup");
+            };
+            if pass == 0 {
+                let mut update = delivery(listener.clone(), "d".into());
+                if let MeerkatMessage::Update { value, clock, .. } = &mut update {
+                    *value = NetValue::Int { val: 21 };
+                    clock[0].counter = 2;
+                }
+                // Ordered injection, not an assumption about independent streams.
+                handle.0.send(event(update)).unwrap();
+            }
+            handle.0.send(reply(request_id)).unwrap();
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(runtime.check_watches(), updates);
+    })
+    .await
+    .expect("a reply alone must not trigger another pass");
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Line("[watch] s.d: 20 => 21".into())
+    );
+    assert!(outputs.try_recv().is_err());
 }

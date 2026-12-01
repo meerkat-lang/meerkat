@@ -54,6 +54,9 @@ cargo run -- -f meerkat/tests/test_client.mkt -i <Service URL>           # (in t
 
 ```
 
+To watch a remote value, define a local `def` that reads it and watch that def.
+Direct remote watch expressions are not supported.
+
 ## Contributing
 
 We use [`pre-commit`](https://pre-commit.com/) to ensure code quality.

@@ -4,7 +4,7 @@ use clap::Parser;
 use meerkat_lib::net::types::NodeType;
 use meerkat_lib::net::NetworkActor;
 use meerkat_lib::net::{Address, NetworkCommand, NetworkReply};
-use meerkat_lib::runtime::ast::{AstPrinter, Decl, Expr, Stmt};
+use meerkat_lib::runtime::ast::{AstPrinter, Expr, Stmt};
 use meerkat_lib::runtime::driver::{Command, Output, Runtime};
 use meerkat_lib::runtime::interner::Symbol;
 use meerkat_lib::runtime::interpreter::EvalError;
@@ -180,6 +180,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     };
     env_logger::Builder::from_default_env()
         .filter_level(log_level)
+        .target(env_logger::Target::Pipe(Box::new(repl::LogWriter)))
         .init();
 
     let mut remote_url_map = remote_url_map(&args.import_urls);
@@ -282,12 +283,9 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             if !remote_url_map.is_empty() {
                 connect(&mut manager).await?;
             }
-            // The REPL declares its services as it goes, so no `-i` slug
-            // collides with one yet
-            manager.register_remote_services(&remote_url_map, &HashSet::new());
-            let mut runtime = Runtime::new(manager);
+            let mut runtime = Runtime::new(manager).with_import_urls(remote_url_map);
             let outputs = runtime.attach(CONSOLE);
-            serve(runtime, outputs, true, true).await;
+            serve(runtime, outputs, true, true).await?;
             Ok(())
         }
     }
@@ -375,21 +373,21 @@ struct ClientConfig {
 /// every import and left services that read one failing with `ServiceNotFound`.
 /// `imports` is the part of it this node runs, `Node::local_imports`.
 async fn start_program(
-    runtime: &mut Runtime,
+    mut runtime: Runtime,
     full_ast: Vec<Stmt>,
     imports: Vec<Stmt>,
     prog: &[Stmt],
     remote_url_map: HashMap<String, String>,
     tests: bool,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<Runtime, Box<dyn Error>> {
     let bootstrap = Command::Imports {
         ast: full_ast,
         imports,
         program: prog.to_vec(),
         remotes: remote_url_map,
     };
-    runtime
-        .execute(CONSOLE, bootstrap)
+    runtime = runtime
+        .bootstrap(CONSOLE, bootstrap)
         .await
         .map_err(|e| format!("Import service error: {}", e))?;
 
@@ -398,8 +396,8 @@ async fn start_program(
         match stmt {
             Stmt::Service { .. } | Stmt::Update { .. } | Stmt::Atomic { .. } => {
                 let declaration = Command::Declaration(stmt.clone());
-                runtime
-                    .execute(CONSOLE, declaration)
+                runtime = runtime
+                    .bootstrap(CONSOLE, declaration)
                     .await
                     .map_err(|e| match e {
                         EvalError::RuntimeError(message) => message,
@@ -417,15 +415,17 @@ async fn start_program(
                     service: *service_name,
                     statements: stmts.clone(),
                 };
-                let result = runtime.execute(session, test).await;
-                let name = runtime.manager().interner.get(*service_name);
-                result.map_err(|e| format!("Test failed in '{}': {}", name, e))?;
+                let name = runtime.manager().interner.get(*service_name).to_string();
+                runtime = runtime
+                    .bootstrap(session, test)
+                    .await
+                    .map_err(|e| format!("Test failed in '{}': {}", name, e))?;
                 println!("@test({}) passed", name);
             }
             _ => {}
         }
     }
-    Ok(())
+    Ok(runtime)
 }
 
 /// The services this node advertises a `Service URL` for.
@@ -513,8 +513,8 @@ async fn run_server(
     // initialization's remote lookups
     let mut runtime = Runtime::new(manager);
     let outputs = runtime.attach(CONSOLE);
-    start_program(
-        &mut runtime,
+    let runtime = start_program(
+        runtime,
         node.unified_ast,
         node.local_imports,
         &prog,
@@ -527,7 +527,7 @@ async fn run_server(
 
     println!("Server running, press Ctrl+C to stop...");
 
-    serve(runtime, outputs, config.interactive, false).await;
+    serve(runtime, outputs, config.interactive, false).await?;
     Ok(())
 }
 
@@ -540,10 +540,11 @@ async fn serve(
     mut outputs: mpsc::UnboundedReceiver<Output>,
     interactive: bool,
     stop_at_end: bool,
-) {
+) -> Result<(), Box<dyn Error>> {
     if interactive {
-        repl::spawn(runtime.handle(), outputs, stop_at_end);
-        runtime.run().await;
+        let frontend = repl::run(runtime.handle(), outputs, stop_at_end);
+        let ((), result) = tokio::join!(runtime.run(), frontend);
+        result?;
     } else {
         let print = async {
             while let Some(output) = outputs.recv().await {
@@ -552,6 +553,7 @@ async fn serve(
         };
         tokio::join!(runtime.run(), print);
     }
+    Ok(())
 }
 
 async fn run_client(
@@ -569,8 +571,8 @@ async fn run_client(
     let mut runtime = Runtime::new(manager);
     let outputs = runtime.attach(CONSOLE);
     // Watch mode only observes; it does not run @test actions
-    start_program(
-        &mut runtime,
+    let mut runtime = start_program(
+        runtime,
         node.unified_ast,
         node.local_imports,
         &prog,
@@ -581,8 +583,8 @@ async fn run_client(
 
     if config.watch {
         println!("Watching for changes, press Ctrl+C to stop...");
-        for expr in watched(&prog) {
-            runtime.execute(CONSOLE, Command::Watch(expr)).await?;
+        for expr in watched(&prog, runtime.manager()) {
+            runtime = runtime.bootstrap(CONSOLE, Command::Watch(expr)).await?;
         }
     } else if !config.interactive {
         // Done: shut down, finishing what peers are owed and what was sent
@@ -590,22 +592,24 @@ async fn run_client(
         runtime.run().await;
         return Ok(());
     }
-    serve(runtime, outputs, config.interactive, true).await;
+    serve(runtime, outputs, config.interactive, true).await?;
     Ok(())
 }
 
 /// What `--watch` shows: each def of the program's services, and each of its
 /// `watch` statements
-fn watched(prog: &[Stmt]) -> Vec<Expr> {
+fn watched(prog: &[Stmt], manager: &Manager) -> Vec<Expr> {
     let mut watched = Vec::new();
     for stmt in prog {
         match stmt {
-            Stmt::Service { name, decls } => {
-                for decl in decls {
-                    if let Decl::DefDecl { name: member, .. } = decl {
+            Stmt::Service { name, .. } => {
+                if let Some(service) = manager.services.get(name) {
+                    let mut members: Vec<_> = service.defs.keys().copied().collect();
+                    members.sort_by_key(|member| manager.interner.get(*member));
+                    for member in members {
                         watched.push(Expr::ServiceAccess {
                             service: *name,
-                            member: *member,
+                            member,
                         });
                     }
                 }
@@ -1071,11 +1075,9 @@ mod tests {
     ) -> Runtime {
         let mut manager = Manager::new(interner);
         manager.local = true;
-        let mut runtime = Runtime::new(manager);
-        start_program(&mut runtime, full, imports, prog, remotes, false)
+        start_program(Runtime::new(manager), full, imports, prog, remotes, false)
             .await
-            .expect("server startup succeeds");
-        runtime
+            .expect("server startup succeeds")
     }
 
     /// Build the three ASTs `start_program` takes: the dependency-ordered
@@ -1165,6 +1167,13 @@ mod tests {
             runtime.manager().services[&app].vars[&z].value,
             meerkat_lib::ast::Value::Int { val: 3 },
             "the startup update must be applied"
+        );
+        assert!(
+            watched(&prog, runtime.manager()).contains(&Expr::ServiceAccess {
+                service: app,
+                member: z,
+            }),
+            "--watch must include defs introduced by startup updates"
         );
     }
 

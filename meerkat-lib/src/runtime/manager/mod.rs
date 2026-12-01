@@ -111,6 +111,7 @@ struct ReplyWait {
     mailbox: mpsc::UnboundedReceiver<MeerkatMessage>,
     deadline: TimerInstant,
     timeout_msg: String,
+    shutdown_deadline: Option<TimerInstant>,
 }
 
 impl ReplyWait {
@@ -120,6 +121,17 @@ impl ReplyWait {
     /// taken has already moved it
     async fn reply(&mut self) -> Result<MeerkatMessage, EvalError> {
         loop {
+            if self
+                .shutdown_deadline
+                .is_some_and(|at| TimerInstant::now() >= at)
+            {
+                return Err(EvalError::LocalDispatchFailed(
+                    "The node is shutting down".into(),
+                ));
+            }
+            let deadline = self
+                .shutdown_deadline
+                .map_or(self.deadline, |at| at.min(self.deadline));
             tokio::select! {
                 biased;
                 msg = self.mailbox.recv() => match msg {
@@ -133,7 +145,7 @@ impl ReplyWait {
                         ))
                     }
                 },
-                () = sleep_until(self.deadline) => {
+                () = sleep_until(deadline) => {
                     return Err(EvalError::LocalDispatchFailed(self.timeout_msg.clone()))
                 }
             }
@@ -427,6 +439,9 @@ pub struct Manager {
     pub(crate) inbox: Option<Inbox>,
     keepalive_due: TimerInstant,
     pub(crate) network_closed: bool,
+    /// Reactive traffic consumed inside a watch RPC requires another pass.
+    pub(crate) watch_revision: u64,
+    pub(crate) shutdown_deadline: Option<TimerInstant>,
     running: RunningTransactions,
     /// Deliveries of function code the graphs of the running services could
     /// not take (a def's reads incomplete, or a cycle), kept outside the
@@ -549,6 +564,8 @@ impl Manager {
             inbox: None,
             keepalive_due: TimerInstant::now() + KEEPALIVE_INTERVAL,
             network_closed: false,
+            watch_revision: 0,
+            shutdown_deadline: None,
             running: RunningTransactions::default(),
             deferred_deliveries: Vec::new(),
             completing_updates: Vec::new(),
@@ -2837,7 +2854,19 @@ impl Manager {
 
     pub(crate) async fn dispatch_runtime_event(&mut self, event: Event, serve: bool) {
         match event {
-            Event::Network(event) => self.dispatch_event(event, serve).await,
+            Event::Network(event) => {
+                if matches!(
+                    &event,
+                    NetworkEvent::MessageReceived {
+                        msg: MeerkatMessage::Update { .. }
+                            | MeerkatMessage::UpdateServiceRequest { .. },
+                        ..
+                    }
+                ) {
+                    self.watch_revision = self.watch_revision.wrapping_add(1);
+                }
+                self.dispatch_event(event, serve).await;
+            }
             Event::Maintenance => {
                 if TimerInstant::now() >= self.keepalive_due {
                     self.keepalive_waiters().await;
@@ -3189,6 +3218,7 @@ impl Manager {
             mailbox,
             deadline: TimerInstant::now() + REPLY_TIMEOUT,
             timeout_msg,
+            shutdown_deadline: self.shutdown_deadline,
         })
     }
 
@@ -3808,9 +3838,17 @@ impl Manager {
     /// (`Manager::take_freed_awaiting_wake`), oldest first
     pub async fn wake_freed(&mut self) {
         let freed = self.take_freed_awaiting_wake();
-        for parked in self.take_ready_waiters(&freed) {
-            // Boxed: this and `run_and_reply_or_park` are mutually recursive
-            Box::pin(self.run_and_reply_or_park(parked)).await;
+        for key in freed {
+            if self
+                .shutdown_deadline
+                .is_some_and(|at| TimerInstant::now() >= at)
+            {
+                break; // Remaining requests stay parked for shutdown's refusal.
+            }
+            for parked in self.take_ready_waiters(&HashSet::from([key])) {
+                // Boxed: this and `run_and_reply_or_park` are mutually recursive
+                Box::pin(self.run_and_reply_or_park(parked)).await;
+            }
         }
     }
 

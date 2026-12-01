@@ -65,8 +65,12 @@ enum SwarmCommand {
     },
 }
 
-/// Held by each send being written; the swarm closes once none is left
-type InFlight = mpsc::UnboundedSender<std::convert::Infallible>;
+// Streams belong to the swarm loop: shutdown drops even a stalled stream,
+// and no detached reader or writer can keep the listener/event channel alive.
+#[cfg(not(target_arch = "wasm32"))]
+type Streams = futures::stream::FuturesUnordered<futures::future::BoxFuture<'static, ()>>;
+#[cfg(target_arch = "wasm32")]
+type Streams = futures::stream::FuturesUnordered<futures::future::LocalBoxFuture<'static, ()>>;
 
 #[derive(Actor)]
 pub struct NetworkActor {
@@ -430,21 +434,29 @@ impl NetworkActor {
         let mut pending_sends: HashMap<PeerId, Vec<(MessageId, MeerkatMessage)>> = HashMap::new();
         let mut pending_listen: Option<(ListenerId, Sender<Result<Address, String>>)> = None;
         let mut pending_relay: Option<PendingRelayState> = None;
-        // Once the actor is dropped, the loop accepts nothing new, finishes the
-        // sends still queued, dialing or writing, and ends, closing the swarm.
-        // Each send being written holds a clone of `in_flight`
-        let (in_flight, mut sends) = mpsc::unbounded_channel::<std::convert::Infallible>();
-        let mut in_flight = Some(in_flight);
-        let mut closing = false;
+        let mut streams = Streams::new();
+        let mut closing = None;
+        use crate::runtime::manager::{sleep_until, TimerInstant};
 
         loop {
-            if closing && pending_sends.is_empty() {
-                in_flight = None;
+            if closing.is_some_and(|at| TimerInstant::now() >= at) {
+                return;
+            }
+            if closing.is_some() && pending_sends.is_empty() && streams.is_empty() {
+                let peers: Vec<_> = swarm.connected_peers().copied().collect();
+                if peers.is_empty() {
+                    return;
+                }
+                // Stream close queues transport output. Gracefully close the
+                // connections and keep polling until their buffers are flushed.
+                for peer in peers {
+                    let _ = swarm.disconnect_peer_id(peer);
+                }
             }
             tokio::select! {
-                cmd = command_rx.recv(), if !closing => {
+                cmd = command_rx.recv(), if closing.is_none() => {
                     let Some(cmd) = cmd else {
-                        closing = true;
+                        closing = Some(TimerInstant::now() + crate::runtime::limits::REPLY_TIMEOUT);
                         continue;
                     };
                     match cmd {
@@ -454,7 +466,7 @@ impl NetworkActor {
                                 &mut control,
                                 &mut pending_sends,
                                 &event_tx,
-                                in_flight.as_ref(),
+                                &mut streams,
                                 id,
                                 addr,
                                 msg,
@@ -520,14 +532,11 @@ impl NetworkActor {
                     }
                 }
 
-                Some((peer, mut stream)) = incoming.next(), if !closing => {
+                Some((peer, mut stream)) = incoming.next(), if closing.is_none() => {
                     let event_tx = event_tx.clone();
-                    // #39: spawn via the platform-split helper. tokio::spawn
-                    // panics ("no reactor running") on wasm, which has no tokio
-                    // runtime; spawn_event_loop uses spawn_local there.
-                    spawn_event_loop(async move {
+                    streams.push(Box::pin(async move {
                         Self::handle_incoming(peer, &mut stream, event_tx).await;
-                    });
+                    }));
                 }
 
                 event = swarm.next() => {
@@ -538,35 +547,38 @@ impl NetworkActor {
                             &mut control,
                             &mut pending_sends,
                             &event_tx,
-                            in_flight.as_ref(),
+                            &mut streams,
                             &mut pending_listen,
                             &mut pending_relay,
                         ).await;
                     }
                 }
 
-                None = sends.recv(), if in_flight.is_none() => return,
+                Some(()) = streams.next(), if !streams.is_empty() => {},
+                () = async {
+                    match closing {
+                        Some(at) => sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => return,
             }
         }
     }
 
-    /// Write `msg` on a new stream to `peer`, a connected peer, in a task of
-    /// its own that holds `in_flight` until it finishes
+    /// Write concurrently with swarm dispatch, with the stream owned by the loop.
     fn spawn_send(
         control: &stream::Control,
         peer: PeerId,
         msg_id: MessageId,
         msg: MeerkatMessage,
         event_tx: &mpsc::UnboundedSender<NetworkEvent>,
-        in_flight: Option<&InFlight>,
+        streams: &mut Streams,
     ) {
         let mut control = control.clone();
         let event_tx = event_tx.clone();
-        let in_flight = in_flight.cloned();
-        spawn_event_loop(async move {
+        streams.push(Box::pin(async move {
             Self::send_to_peer(&mut control, peer, msg_id, msg, &event_tx).await;
-            drop(in_flight);
-        });
+        }));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -575,7 +587,7 @@ impl NetworkActor {
         control: &mut stream::Control,
         pending_sends: &mut HashMap<PeerId, Vec<(MessageId, MeerkatMessage)>>,
         event_tx: &mpsc::UnboundedSender<NetworkEvent>,
-        in_flight: Option<&InFlight>,
+        streams: &mut Streams,
         msg_id: MessageId,
         addr: Address,
         msg: MeerkatMessage,
@@ -618,9 +630,8 @@ impl NetworkActor {
         };
 
         if swarm.is_connected(&peer_id) {
-            // Spawn stream negotiation in a background task to prevent blocking the
-            // NetworkActor event loop during high-contention requests.
-            Self::spawn_send(control, peer_id, msg_id, msg, event_tx, in_flight);
+            // Poll negotiation alongside swarm dispatch; never await it inline.
+            Self::spawn_send(control, peer_id, msg_id, msg, event_tx, streams);
         } else {
             // Track if we are already dialing this `peer_id` inside `pending_sends` to prevent duplicate dials
             let is_dialing = pending_sends.contains_key(&peer_id);
@@ -699,7 +710,7 @@ impl NetworkActor {
         control: &mut stream::Control,
         pending_sends: &mut HashMap<PeerId, Vec<(MessageId, MeerkatMessage)>>,
         event_tx: &mpsc::UnboundedSender<NetworkEvent>,
-        in_flight: Option<&InFlight>,
+        streams: &mut Streams,
         pending_listen: &mut Option<(ListenerId, Sender<Result<Address, String>>)>,
         pending_relay: &mut Option<PendingRelayState>,
     ) {
@@ -794,7 +805,7 @@ impl NetworkActor {
                 // blocking the event loop on stream negotiation.
                 if let Some(messages) = pending_sends.remove(&peer_id) {
                     for (msg_id, msg) in messages {
-                        Self::spawn_send(control, peer_id, msg_id, msg, event_tx, in_flight);
+                        Self::spawn_send(control, peer_id, msg_id, msg, event_tx, streams);
                     }
                 }
             }
@@ -949,5 +960,69 @@ impl super::network_layer::NetworkLayer for NetworkActor {
         self.requeued
             .pop_front()
             .or_else(|| self.event_rx.try_recv().ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::limits::REPLY_TIMEOUT;
+
+    /// A peer that opens a stream and never finishes a message must not keep
+    /// the swarm or its event channel alive after the shutdown limit.
+    #[tokio::test]
+    async fn shutdown_drops_stalled_incoming_streams() {
+        let mut node = NetworkActor::new(NodeType::Server).await.unwrap();
+        let NetworkReply::ListenSuccess { addr } = node
+            .handle_command(NetworkCommand::Listen {
+                addr: Address::new("/ip4/127.0.0.1/tcp/0"),
+            })
+            .await
+        else {
+            panic!("listen");
+        };
+        let peer = node.local_peer_id;
+        let (mut swarm, _) = build_swarm(None).await.unwrap();
+        let mut control = swarm.behaviour().stream.new_control();
+        swarm
+            .dial(
+                addr.0
+                    .parse::<Multiaddr>()
+                    .unwrap()
+                    .with(Protocol::P2p(peer)),
+            )
+            .unwrap();
+        while !matches!(
+            swarm.next().await,
+            Some(libp2p::swarm::SwarmEvent::ConnectionEstablished { .. })
+        ) {}
+        let pump = tokio::spawn(async move { while swarm.next().await.is_some() {} });
+        let mut stalled = control.open_stream(peer, MEERKAT_PROTOCOL).await.unwrap();
+        stalled.write_all(&[0]).await.unwrap();
+        // A full message ensures the receiver is running before we shut it down.
+        let mut complete = control.open_stream(peer, MEERKAT_PROTOCOL).await.unwrap();
+        send_message(
+            &mut complete,
+            &MeerkatMessage::Ping {
+                content: "ready".into(),
+            },
+        )
+        .await
+        .unwrap();
+        complete.close().await.unwrap();
+        while !matches!(
+            node.recv_event().await,
+            Some(NetworkEvent::MessageReceived { .. })
+        ) {}
+        let (_, mut events) = node.take_events();
+        drop(node);
+        tokio::time::timeout(REPLY_TIMEOUT + std::time::Duration::from_secs(2), async {
+            while events.recv().await.is_some() {}
+        })
+        .await
+        .expect("stalled reader outlived shutdown");
+        drop(stalled);
+        pump.abort();
+        let _ = pump.await;
     }
 }

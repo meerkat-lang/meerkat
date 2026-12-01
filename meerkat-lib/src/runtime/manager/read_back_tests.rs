@@ -2431,6 +2431,7 @@ async fn runtime_remembers_network_closure_without_stopping_local_commands() {
         let (tx, mailbox) = mpsc::unbounded_channel();
         tx.send(terminal(9991)).unwrap();
         let mut wait = ReplyWait {
+            shutdown_deadline: None,
             mailbox,
             deadline: TimerInstant::now() + Duration::from_secs(60),
             timeout_msg: "unexpected timeout".into(),
@@ -2520,4 +2521,34 @@ async fn rpc_returns_its_reply_before_draining_later_commands() {
         runtime.manager.inbox.as_mut().unwrap().rx.try_recv(),
         Ok(Event::Command(_))
     ));
+}
+
+/// Shutdown's absolute deadline applies even while keepalives keep the RPC's
+/// ordinary inactivity deadline moving. It also prevents dispatch of callbacks
+/// left queued when the limit expires.
+#[tokio::test]
+async fn shutdown_deadline_bounds_rpc_keepalives_and_preserves_cleanup() {
+    let (mut manager, _) = node("a").await;
+    let (_silent, address) = listening().await;
+    let queue = inbox(&mut manager);
+    tokio::time::pause();
+    let start = TimerInstant::now();
+    manager.shutdown_deadline = Some(start + REPLY_TIMEOUT);
+    let id = Manager::next_request_id();
+    let send = async {
+        for _ in 0..4 {
+            tokio::time::sleep(KEEPALIVE_INTERVAL).await;
+            queue
+                .send(reply_event(MeerkatMessage::WaitParked { request_id: id }))
+                .unwrap();
+        }
+    };
+    let wait = async {
+        let result = await_silent(&mut manager, &address, id).await;
+        assert!(result.is_err());
+        assert!(TimerInstant::now() >= start + REPLY_TIMEOUT);
+        assert!(TimerInstant::now() < start + REPLY_TIMEOUT + Duration::from_millis(10));
+        assert!(manager.pending_replies.is_empty());
+    };
+    tokio::join!(send, wait);
 }

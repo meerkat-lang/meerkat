@@ -5,7 +5,7 @@
 //! `LocalSet`, reading blocking input on a thread of their own; browsers use
 //! their executor.
 
-use super::ast::{ActionStmt, Expr, Stmt, Value};
+use super::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use super::interpreter::{eval, EvalContext, EvalError};
 use super::limits::REPLY_TIMEOUT;
 use super::manager::{sleep_until, TimerInstant};
@@ -104,8 +104,8 @@ impl RuntimeHandle {
         Ok(result)
     }
 
-    /// Shut the runtime down at the next command boundary, as `Runtime::run`
-    /// describes.
+    /// Enqueue shutdown. Commands ahead of this event finish; commands behind
+    /// it are rejected. Success means queued, not that shutdown has begun.
     pub fn stop(&self) -> Result<(), EvalError> {
         self.0.send(Event::Stop).map_err(|_| stopped())
     }
@@ -139,6 +139,7 @@ pub struct Runtime {
     pub(super) manager: Manager,
     sessions: HashMap<u64, Session>,
     handle: RuntimeHandle,
+    import_urls: HashMap<String, String>,
 }
 
 impl Runtime {
@@ -174,7 +175,14 @@ impl Runtime {
             manager,
             sessions: HashMap::new(),
             handle: RuntimeHandle(tx),
+            import_urls: HashMap::new(),
         }
+    }
+
+    /// Configure URLs for future imports without activating unused services.
+    pub fn with_import_urls(mut self, urls: HashMap<String, String>) -> Self {
+        self.import_urls = urls;
+        self
     }
 
     pub fn handle(&self) -> RuntimeHandle {
@@ -202,8 +210,8 @@ impl Runtime {
     /// deferred by an RPC, and held code updates. A request still parked then
     /// is refused. Last, the network finishes the sends already queued,
     /// dialing or writing, and closes, ending the tasks it and the runtime
-    /// spawned. A send that has not finished within another `REPLY_TIMEOUT`
-    /// is left to the executor.
+    /// spawned. Streams still pending after another `REPLY_TIMEOUT` are
+    /// dropped with the swarm before this returns.
     ///
     /// Drive this future to completion. To time out or abandon a command result,
     /// drop its `CommandReply`, not this driver: cancelling the driver interrupts
@@ -251,10 +259,26 @@ impl Runtime {
         true
     }
 
+    /// Execute a bootstrap command before `run`. Owning the runtime prevents
+    /// reuse of partially initialized state if this future is cancelled.
+    ///
+    /// ```compile_fail
+    /// use meerkat_lib::runtime::{driver::{Runtime, Command}, Manager};
+    /// async fn cancelled_bootstrap(command: Command) {
+    ///     let runtime = Runtime::new(Manager::default());
+    ///     drop(runtime.bootstrap(0, command));
+    ///     runtime.run().await; // moved into bootstrap, even if never polled
+    /// }
+    /// ```
+    pub async fn bootstrap(mut self, session: u64, command: Command) -> Result<Self, EvalError> {
+        self.execute(session, command).await?;
+        Ok(self)
+    }
+
     /// The one command entry point, used by `run` and, before it, by
     /// bootstrap. #213 launches this as a local task, with transaction state
     /// reached through a handle instead of held across awaits.
-    pub async fn execute(&mut self, session: u64, command: Command) -> CommandResult {
+    async fn execute(&mut self, session: u64, command: Command) -> CommandResult {
         let mut prompt = None;
         let result = match command {
             Command::Statements {
@@ -306,6 +330,7 @@ impl Runtime {
                 program,
                 remotes,
             } => {
+                self.import_urls = remotes.clone();
                 self.manager.install_unified_ast(ast);
                 self.manager
                     .register_and_instantiate_imports(&imports, &program, &remotes)
@@ -317,7 +342,7 @@ impl Runtime {
                 Ok(Vec::new())
             }
             Command::Watch(expr) => {
-                let line = self.watch(session, expr).await;
+                let line = self.watch(session, expr).await?;
                 self.show(session, Output::Line(line));
                 Ok(Vec::new())
             }
@@ -358,13 +383,27 @@ impl Runtime {
         }
     }
 
+    // João Costa Seco's duplicate-declaration guard (#211, carried by #283).
+    // Keep it at the frontend boundary: Manager also supports transactional
+    // replacement, whose locking and rollback semantics are tested separately.
+    async fn declare_service(&mut self, name: Symbol, decls: Vec<Decl>) -> Result<(), EvalError> {
+        if self.manager.services.contains_key(&name)
+            || self.manager.remote_services.contains_key(&name)
+        {
+            return Err(EvalError::RuntimeError(format!(
+                "service '{}' already exists",
+                self.manager.interner.get(name)
+            )));
+        }
+        self.manager.create_service(name, decls).await
+    }
+
     /// Run one statement of REPL input, returning the line it shows
     async fn statement(&mut self, session: u64, stmt: Stmt) -> Result<Option<String>, String> {
         match stmt {
             Stmt::Service { name, decls } => {
                 let label = self.manager.interner.get(name).to_string();
-                self.manager
-                    .create_service(name, decls)
+                self.declare_service(name, decls)
                     .await
                     .map_err(|e| format!("Service '{}': {}", label, e))?;
                 Ok(Some(format!("Service '{}' loaded.", label)))
@@ -381,6 +420,15 @@ impl Runtime {
                 Ok(Some(format!("@test({}) passed.", name)))
             }
             Stmt::Import { path, service_name } => {
+                let name = self.manager.interner.get(service_name);
+                if self.manager.services.contains_key(&service_name) {
+                    return Err(format!("service '{}' already exists", name));
+                }
+                if let Some(url) = self.import_urls.get(name) {
+                    self.manager
+                        .remote_services
+                        .insert(service_name, crate::net::Address::new(url));
+                }
                 if let Some(url) = self.manager.remote_services.get(&service_name) {
                     return Ok(Some(format!(
                         "Remote service '{}' registered at {}.",
@@ -394,8 +442,7 @@ impl Runtime {
                 for stmt in stmts {
                     if let Stmt::Service { name, decls } = stmt {
                         let label = self.manager.interner.get(name).to_string();
-                        self.manager
-                            .create_service(name, decls)
+                        self.declare_service(name, decls)
                             .await
                             .map_err(|e| format!("Imported service '{}': {}", label, e))?;
                         loaded.push(label);
@@ -412,7 +459,11 @@ impl Runtime {
                     .map_err(|e| e.to_string())?;
                 Ok(value.map(|value| value.to_string()))
             }
-            Stmt::Watch { expr } => Ok(Some(self.watch(session, expr).await)),
+            Stmt::Watch { expr } => self
+                .watch(session, expr)
+                .await
+                .map(Some)
+                .map_err(|e| e.to_string()),
             Stmt::Atomic { .. } | Stmt::Update { .. } => {
                 Ok(Some("(not yet supported in REPL: Update)".to_string()))
             }
@@ -421,9 +472,23 @@ impl Runtime {
     }
 
     /// Start watching `expr` for `session`, returning the line that says so
-    async fn watch(&mut self, session: u64, expr: Expr) -> String {
-        let label = format_expr(&expr, &self.manager.interner);
+    async fn watch(&mut self, session: u64, expr: Expr) -> Result<String, EvalError> {
         let state = self.sessions.entry(session).or_default();
+        let remotes = self
+            .manager
+            .remote_services
+            .keys()
+            .copied()
+            .filter(|name| !state.env.iter().any(|(bound, _)| bound == name))
+            .collect();
+        if super::graphs::free_var::cross_service_deps(&expr, &remotes)
+            .iter()
+            .any(|(service, _)| self.manager.remote_services.contains_key(service))
+        {
+            return Err(EvalError::RuntimeError(
+                "Direct remote watches are unsupported; watch a local def that reads the remote value".into()));
+        }
+        let label = format_expr(&expr, &self.manager.interner);
         let last = eval(
             &expr,
             &state.env,
@@ -445,48 +510,62 @@ impl Runtime {
             last,
             error: None,
         });
-        line
+        Ok(line)
     }
 
     /// Evaluate every watch outside any transaction, leaving its session's
     /// clock alone, and show each new value or error
     async fn check_watches(&mut self) {
-        for state in self.sessions.values_mut() {
-            for watch in &mut state.watches {
-                let result = eval(
-                    &watch.expr,
-                    &state.env,
-                    &mut EvalContext {
-                        manager: &mut self.manager,
-                        service_name: Symbol::empty(),
-                        txn: None,
-                    },
-                )
-                .await;
-                let output = match result {
-                    Ok(value) if watch.last.as_ref() == Some(&value) => continue,
-                    Ok(value) => {
-                        let line = match &watch.last {
-                            None => format!("[watch] {} = {}", watch.label, value),
-                            Some(old) => format!("[watch] {}: {} => {}", watch.label, old, value),
-                        };
-                        watch.last = Some(value);
-                        watch.error = None;
-                        Output::Line(line)
-                    }
-                    Err(error) => {
-                        let error = error.to_string();
-                        if watch.error.as_ref() == Some(&error) {
-                            continue;
+        loop {
+            let revision = self.manager.watch_revision;
+            for state in self.sessions.values_mut() {
+                for watch in &mut state.watches {
+                    let result = eval(
+                        &watch.expr,
+                        &state.env,
+                        &mut EvalContext {
+                            manager: &mut self.manager,
+                            service_name: Symbol::empty(),
+                            txn: None,
+                        },
+                    )
+                    .await;
+                    let output = match result {
+                        Ok(value)
+                            if watch.error.is_none() && watch.last.as_ref() == Some(&value) =>
+                        {
+                            continue
                         }
-                        let line = format!("[watch] {}: error: {}", watch.label, error);
-                        watch.error = Some(error);
-                        Output::Error(line)
+                        Ok(value) => {
+                            let line = match &watch.last {
+                                None => format!("[watch] {} = {}", watch.label, value),
+                                Some(old) => {
+                                    format!("[watch] {}: {} => {}", watch.label, old, value)
+                                }
+                            };
+                            watch.last = Some(value);
+                            watch.error = None;
+                            Output::Line(line)
+                        }
+                        Err(error) => {
+                            let error = error.to_string();
+                            if watch.error.as_ref() == Some(&error) {
+                                continue;
+                            }
+                            let line = format!("[watch] {}: error: {}", watch.label, error);
+                            watch.error = Some(error);
+                            Output::Error(line)
+                        }
+                    };
+                    if let Some(out) = &state.output {
+                        let _ = out.send(output);
                     }
-                };
-                if let Some(out) = &state.output {
-                    let _ = out.send(output);
                 }
+            }
+            // A later watch may pump a delivery that changed an earlier one.
+            // Replies alone do not cause another pass.
+            if revision == self.manager.watch_revision {
+                return;
             }
         }
     }
@@ -501,9 +580,10 @@ impl Runtime {
     async fn shutdown(&mut self) {
         self.sessions.clear();
         let deadline = TimerInstant::now() + REPLY_TIMEOUT;
-        loop {
+        self.manager.shutdown_deadline = Some(deadline);
+        while TimerInstant::now() < deadline {
             self.manager.wake_freed().await;
-            if !self.manager.owes_peers() {
+            if TimerInstant::now() >= deadline || !self.manager.owes_peers() {
                 break;
             }
             let event = match self.manager.deferred_events.pop_front() {
@@ -528,13 +608,8 @@ impl Runtime {
         let network = self.manager.network.take();
         if network.is_some() && !self.manager.network_closed {
             drop(network);
-            let deadline = TimerInstant::now() + REPLY_TIMEOUT;
             loop {
-                let event = tokio::select! {
-                    biased;
-                    () = sleep_until(deadline) => break,
-                    event = inbox.rx.recv() => event,
-                };
+                let event = inbox.rx.recv().await;
                 match event {
                     Some(Event::Command(operation)) => reject(operation),
                     Some(Event::NetworkClosed) | None => break,

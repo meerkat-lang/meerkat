@@ -923,7 +923,10 @@ async fn repl_input_commits_each_statement_in_order() {
     let mut lines = Vec::new();
     let mut errors = Vec::new();
     loop {
-        match outputs.try_recv().expect("a prompt ends the input's outputs") {
+        match outputs
+            .try_recv()
+            .expect("a prompt ends the input's outputs")
+        {
             Output::Line(line) => lines.push(line),
             Output::Error(error) => errors.push(error),
             Output::Prompt { incomplete } => {

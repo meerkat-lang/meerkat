@@ -24,11 +24,7 @@ pub const CONSOLE: u64 = 0;
 /// hold up the runtime, or its shutdown. At the end, a client asks the
 /// runtime to stop (`stop_at_end`); a server detaches its input and keeps
 /// serving.
-pub fn spawn(
-    handle: RuntimeHandle,
-    outputs: mpsc::UnboundedReceiver<Output>,
-    stop_at_end: bool,
-) {
+pub fn spawn(handle: RuntimeHandle, outputs: mpsc::UnboundedReceiver<Output>, stop_at_end: bool) {
     std::thread::spawn(move || {
         if let Err(e) = read(&handle, outputs) {
             eprintln!("Input error: {}", e);

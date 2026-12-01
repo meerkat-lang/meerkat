@@ -2552,3 +2552,79 @@ async fn shutdown_deadline_bounds_rpc_keepalives_and_preserves_cleanup() {
     };
     tokio::join!(send, wait);
 }
+
+/// A reply already received wins even after the shutdown deadline: a node
+/// shutting down must not turn an acknowledged commit into a failure. Without
+/// one, the expired deadline ends the wait at once, keepalive or not.
+#[tokio::test]
+async fn received_reply_wins_over_an_expired_shutdown_deadline() {
+    let (tx, mailbox) = mpsc::unbounded_channel();
+    tx.send(MeerkatMessage::CommitResponse {
+        request_id: 1,
+        success: true,
+        error: None,
+    })
+    .unwrap();
+    let mut wait = ReplyWait {
+        mailbox,
+        deadline: TimerInstant::now() + REPLY_TIMEOUT,
+        timeout_msg: "timed out".into(),
+        shutdown_deadline: Some(TimerInstant::now() - Duration::from_millis(1)),
+    };
+    assert!(matches!(
+        wait.reply().await,
+        Ok(MeerkatMessage::CommitResponse { success: true, .. })
+    ));
+    tx.send(MeerkatMessage::WaitParked { request_id: 1 })
+        .unwrap();
+    assert!(matches!(
+        wait.reply().await,
+        Err(EvalError::LocalDispatchFailed(message)) if message == "The node is shutting down"
+    ));
+}
+
+/// A held code update whose own deadline lies beyond the shutdown deadline is
+/// still answered before the network closes, as at its own deadline: here,
+/// with the error that it committed without its first values.
+#[tokio::test]
+async fn shutdown_answers_held_updates_before_closing() {
+    use crate::runtime::driver::Runtime;
+    let (mut manager, _) = node("s").await;
+    let (mut peer, address) = listening().await;
+    let missing = (
+        manager.interner.insert("missing"),
+        manager.interner.insert("x"),
+    );
+    manager.completing_updates.push(Completing {
+        request: UpdateRequest {
+            request_id: 31,
+            peer: "peer".into(),
+            reply_to: address.0.clone(),
+        },
+        defs: vec![missing],
+        deadline: TimerInstant::now() + 10 * REPLY_TIMEOUT,
+    });
+    let runtime = Runtime::new(manager);
+    runtime.handle().stop().unwrap();
+    tokio::time::pause();
+    let mut run = Box::pin(runtime.run());
+    assert!(futures::poll!(run.as_mut()).is_pending());
+    tokio::time::advance(REPLY_TIMEOUT).await;
+    tokio::time::resume();
+    run.await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match receive(&mut peer).await {
+                MeerkatMessage::WaitParked { .. } => {}
+                reply => break reply,
+            }
+        }
+    })
+    .await
+    .expect("the held update went unanswered");
+    assert!(
+        matches!(&reply, MeerkatMessage::UpdateServiceResponse { request_id: 31, error: Some(error) }
+            if error.contains("has not received consistent inputs yet")),
+        "{reply:?}"
+    );
+}

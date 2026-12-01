@@ -74,6 +74,7 @@ fn watch_includes_startup_updates_and_local_recomputations_at_eof() {
 #[test]
 fn sigterm_shuts_a_server_down_gracefully() {
     use std::io::{BufRead, BufReader, Read};
+    use std::sync::mpsc;
     let mut child = Command::new(env!("CARGO_BIN_EXE_meerkat"))
         .args([
             "-s",
@@ -90,17 +91,29 @@ fn sigterm_shuts_a_server_down_gracefully() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    while !line.contains("Server running") {
-        line.clear();
-        assert!(
-            stdout.read_line(&mut line).unwrap() > 0,
-            "server exited early"
-        );
+    // The server announces readiness only after its signal handlers are
+    // registered, so SIGTERM may follow at once. Bound the wait for it.
+    let (lines, read) = mpsc::channel();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        for line in stdout.lines().map_while(Result::ok) {
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match read.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) if line.contains("Server running") => break,
+            Ok(_) => {}
+            Err(_) => {
+                child.kill().unwrap();
+                let output = child.wait_with_output().unwrap();
+                panic!("server did not become ready: {output:?}");
+            }
+        }
     }
-    // The handler is registered right after that line; leave it a moment
-    std::thread::sleep(Duration::from_millis(200));
     let pid = child.id().to_string();
     assert!(Command::new("kill")
         .args(["-TERM", &pid])

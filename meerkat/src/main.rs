@@ -285,7 +285,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             }
             let mut runtime = Runtime::new(manager).with_import_urls(remote_url_map);
             let outputs = runtime.attach(CONSOLE);
-            serve(runtime, outputs, true, true).await?;
+            serve(runtime, outputs, true, true, None).await?;
             Ok(())
         }
     }
@@ -525,9 +525,8 @@ async fn run_server(
 
     print_service_urls(runtime.manager(), &full_addr);
 
-    println!("Server running, press Ctrl+C to stop...");
-
-    serve(runtime, outputs, config.interactive, false).await?;
+    let ready = "Server running, press Ctrl+C to stop...";
+    serve(runtime, outputs, config.interactive, false, Some(ready)).await?;
     Ok(())
 }
 
@@ -540,8 +539,13 @@ async fn serve(
     mut outputs: mpsc::UnboundedReceiver<Output>,
     interactive: bool,
     stop_at_end: bool,
+    ready: Option<&str>,
 ) -> Result<(), Box<dyn Error>> {
+    // Announce readiness only once a signal would reach the shutdown path
     stop_on_signal(runtime.handle())?;
+    if let Some(ready) = ready {
+        println!("{ready}");
+    }
     if interactive {
         let frontend = repl::run(runtime.handle(), outputs, stop_at_end);
         let ((), result) = tokio::join!(runtime.run(), frontend);
@@ -614,8 +618,9 @@ async fn run_client(
     )
     .await?;
 
+    let mut ready = None;
     if config.watch {
-        println!("Watching for changes, press Ctrl+C to stop...");
+        ready = Some("Watching for changes, press Ctrl+C to stop...");
         for expr in watched(&prog, runtime.manager()) {
             runtime = runtime.bootstrap(CONSOLE, Command::Watch(expr)).await?;
         }
@@ -625,7 +630,7 @@ async fn run_client(
         runtime.run().await;
         return Ok(());
     }
-    serve(runtime, outputs, config.interactive, true).await?;
+    serve(runtime, outputs, config.interactive, true, ready).await?;
     Ok(())
 }
 

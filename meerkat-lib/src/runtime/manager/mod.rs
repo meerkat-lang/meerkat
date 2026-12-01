@@ -117,18 +117,11 @@ struct ReplyWait {
 impl ReplyWait {
     /// The terminal reply, or the error for none by the deadline. A
     /// `WaitParked` keepalive means the owner parked the request and it is
-    /// still queued, so it moves the deadline. Safe to cancel: a keepalive
-    /// taken has already moved it
+    /// still queued, so it moves the deadline, but never past a shutdown
+    /// deadline. A reply already in the mailbox wins over either deadline.
+    /// Safe to cancel: a keepalive taken has already moved it
     async fn reply(&mut self) -> Result<MeerkatMessage, EvalError> {
         loop {
-            if self
-                .shutdown_deadline
-                .is_some_and(|at| TimerInstant::now() >= at)
-            {
-                return Err(EvalError::LocalDispatchFailed(
-                    "The node is shutting down".into(),
-                ));
-            }
             let deadline = self
                 .shutdown_deadline
                 .map_or(self.deadline, |at| at.min(self.deadline));
@@ -146,7 +139,12 @@ impl ReplyWait {
                     }
                 },
                 () = sleep_until(deadline) => {
-                    return Err(EvalError::LocalDispatchFailed(self.timeout_msg.clone()))
+                    let shutting_down = self.shutdown_deadline == Some(deadline);
+                    return Err(EvalError::LocalDispatchFailed(if shutting_down {
+                        "The node is shutting down".into()
+                    } else {
+                        self.timeout_msg.clone()
+                    }));
                 }
             }
         }
@@ -2296,6 +2294,17 @@ impl Manager {
                 .deferred_events
                 .iter()
                 .any(|event| matches!(event, Event::Network(_)))
+    }
+
+    /// Answer every held code update now, as at its own deadline: success if
+    /// its first values have arrived, else the error that it committed without
+    /// them. A node shutting down cannot wait for them any longer.
+    pub(crate) async fn finish_held_updates(&mut self) {
+        let now = TimerInstant::now();
+        for held in &mut self.completing_updates {
+            held.deadline = held.deadline.min(now);
+        }
+        self.complete_code_updates().await;
     }
 
     /// Refuse every parked request: a node shutting down cannot wait for the

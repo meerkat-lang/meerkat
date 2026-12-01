@@ -245,6 +245,8 @@ Meanwhile it serves only what peers are owed: replies, deliveries, decisions,
 and requests of transactions already pending or running. A request that would
 start new work (a new transaction, a code update or a source request) is
 refused, and a new subscription is dropped. At the deadline the runtime
+answers held code updates as at their own deadlines (success if the first
+values have arrived, else the committed-without-first-values error) and
 refuses requests still parked. A participant transaction still awaiting its
 originator's decision is dropped unresolved: the node forwards no abort, so
 locks it took on other nodes stay held and the originator's decision goes

@@ -157,8 +157,8 @@ only its session identity and result destination; there is no table of
 parked attempts. The running attempt is checked out into the existing
 `RunningTransaction`, registered by id; keep the running registry and
 nested reservation hand-back. Slice B provides the shared command entry point;
-slice E moves frontend and server bootstrap callers onto it. Until then,
-`init_server_services` still runs before the runtime takes over reception.
+slice E moved frontend and server bootstrap callers onto it: `Runtime::execute`
+runs bootstrap commands, with the runtime already receiving, before `run`.
 Embedders drive the owning `Runtime::run` future and submit through its handle.
 Timing out a `CommandReply` does not cancel execution; cancelling the driver
 itself interrupts transactions and their cleanup.
@@ -230,15 +230,13 @@ held phase. Maintenance is also serviced during nested RPC waits.
 ### 6. Frontends and shutdown
 
 Slice E implements the shutdown contract below. Slice B's `RuntimeHandle::stop`
-only stops dispatch at a command boundary and rejects unstarted commands; it is
-for callers whose peers have finished their protocol work, not server shutdown.
-It must neither abort a participant awaiting its originator's decision nor
-cancel queued outbound replies. The swarm retains its existing detached
-lifetime until E adds protocol draining and network teardown; B stops only its
-inbox forwarder. Returning from B's `run` does not guarantee send
-completion; the caller's executor must keep running. E must cover parked
-participants, deferred requests,
-and sends still queued, dialing or writing before releasing network resources.
+only stopped dispatch at a command boundary and rejected unstarted commands.
+After E it shuts down: it rejects commands, closes session outputs, and drains
+participant transactions awaiting their originators' decisions, parked and
+deferred requests, and held updates, for up to `REPLY_TIMEOUT`; it refuses
+requests still parked. Dropping the network actor then lets the swarm finish
+the sends still queued, dialing or writing, and close, so no task the runtime
+or its network spawned survives `run`, within a further `REPLY_TIMEOUT`.
 
 Keep rustyline/history/prompt handling on a dedicated input thread. Send raw
 input to the runtime so interning, parsing and execution have one owner. Return
@@ -264,6 +262,9 @@ Queued commands that have not started can be removed with one terminal
 result each. Finish in-flight cleanup/commit paths before normal
 shutdown; do not claim recovery from a forced process exit. Record a separate
 decision if existing CLI signal conventions require different behavior.
+After E, Ctrl-C still ends a server process as before: a signal handler needs
+Tokio's `signal` feature, a new locked dependency, and is left to a follow-up.
+EOF, and a client that finishes its file, use the shutdown above.
 
 Slice B's current-thread transport tests establish that libp2p works with the
 native executor inside a `LocalSet`; they do not exercise suspended local action

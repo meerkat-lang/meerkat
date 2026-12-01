@@ -425,8 +425,6 @@ async fn stopping_runtime_releases_ingress_tasks() {
     handle.stop().unwrap();
     drop(handle);
     runtime.run().await;
-    // Cancellation wakes the forwarder. The swarm remains detached
-    // until slice E adds protocol draining and network teardown.
     // No sleeps or assumptions about the order in which the executor polls them.
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -440,8 +438,9 @@ async fn stopping_runtime_releases_ingress_tasks() {
     .expect("runtime left an ingress task alive");
 }
 
-// Standalone senders have a detached swarm lifetime. In particular the #244
-// test's temporary sender must deliver its Commit after its handle is dropped.
+// A dropped sender's swarm finishes its queued sends before it closes. In
+// particular the #244 test's temporary sender must deliver its Commit after
+// its handle is dropped.
 #[tokio::test]
 async fn standalone_sender_delivers_after_its_handle_is_dropped() {
     let (mut receiver, address) = listening(false).await;
@@ -894,4 +893,219 @@ async fn refilled_inbox_cannot_postpone_first_value_deadline() {
         let val = n as i32;
         assert_eq!(reply.await.unwrap().unwrap(), vec![Value::Int { val }]);
     }
+}
+
+// The runtime parses REPL input with its own interner and runs it statement by
+// statement, each committing separately; a failure does not stop the rest.
+// Results come back in order, then the prompt.
+#[tokio::test]
+async fn repl_input_commits_each_statement_in_order() {
+    let input = r"
+        service s {
+            var n = 0;
+            var unrelated = 0;
+            var x = 0;
+            pub def bump = action { x = x + 1; };
+        }
+        @test(s) { n = 3; unrelated = 4; }
+        watch s.unrelated;
+        let t = s.n; do s.bump;
+        for i in 0..2 {
+            do s.bump;
+            assert(i == 0);
+        }
+        t + s.x;
+    ";
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    let result = runtime.execute(0, Command::Input(input.into())).await;
+    assert_eq!(result.unwrap(), Vec::new());
+    let mut lines = Vec::new();
+    let mut errors = Vec::new();
+    loop {
+        match outputs.try_recv().expect("a prompt ends the input's outputs") {
+            Output::Line(line) => lines.push(line),
+            Output::Error(error) => errors.push(error),
+            Output::Prompt { incomplete } => {
+                assert!(!incomplete);
+                break;
+            }
+        }
+    }
+    assert_eq!(errors, ["Error: Assertion failed: i == 0"]);
+    assert_eq!(lines.last().map(String::as_str), Some("4"));
+
+    // The first bump inherited the let's read. The separate @test block
+    // and watch did not add unrelated to its clock.
+    let manager = &mut runtime.manager;
+    let s = manager.interner.insert("s");
+    let n = manager.interner.insert("n");
+    let x = manager.interner.insert("x");
+    assert_eq!(
+        manager.services[&s].vars[&x].vector_clock,
+        VClock::from([((s, n), 1), ((s, x), 1)])
+    );
+}
+
+// An incomplete statement runs nothing; its frontend resubmits it whole with
+// the next line, and only then does it run.
+#[tokio::test]
+async fn incomplete_input_runs_once_completed() {
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    let partial = "service t {\n";
+    runtime
+        .execute(0, Command::Input(partial.into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Prompt { incomplete: true }
+    );
+    let t = runtime.manager.interner.insert("t");
+    assert!(!runtime.manager.services.contains_key(&t));
+    let whole = format!("{partial}var x = 1; }}\n");
+    runtime.execute(0, Command::Input(whole)).await.unwrap();
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Line("Service 't' loaded.".into())
+    );
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Prompt { incomplete: false }
+    );
+}
+
+// A watch shows each change as it happens, with no further input from its
+// session; shutdown closes the session's output.
+#[tokio::test]
+async fn watches_update_without_input_until_shutdown() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut manager = manager().await;
+            let s = manager.interner.insert("s");
+            let x = manager.interner.insert("x");
+            let mut runtime = Runtime::new(manager);
+            let mut outputs = runtime.attach(0);
+            let handle = runtime.handle();
+            let driver = tokio::task::spawn_local(runtime.run());
+            let watch = Command::Input("watch s.x;\n".into());
+            handle.submit(0, watch).unwrap().await.unwrap().unwrap();
+            assert_eq!(
+                outputs.recv().await,
+                Some(Output::Line("Watching: s.x (current value: 0)".into()))
+            );
+            assert_eq!(
+                outputs.recv().await,
+                Some(Output::Prompt { incomplete: false })
+            );
+            let assign = Command::Action {
+                service: s,
+                statements: vec![ActionStmt::Assign {
+                    name: x,
+                    expr: literal(7),
+                }],
+                env: vec![],
+            };
+            handle.submit(1, assign).unwrap().await.unwrap().unwrap();
+            assert_eq!(
+                outputs.recv().await,
+                Some(Output::Line("[watch] s.x: 0 => 7".into()))
+            );
+            handle.stop().unwrap();
+            driver.await.unwrap();
+            assert_eq!(outputs.recv().await, None);
+        })
+        .await;
+}
+
+// Shutdown starts no command, but first answers the decision a participant
+// transaction is waiting for. Then the network finishes that reply and closes:
+// its listener is gone once `run` returns.
+#[tokio::test]
+async fn shutdown_drains_participants_then_closes_the_network() {
+    let (net, address) = listening(false).await;
+    let (mut originator, originator_addr) = listening(false).await;
+    let mut manager = manager().await;
+    manager.network = Some(net);
+    let tid = TxnId::new(999);
+    manager
+        .pending_txns
+        .insert(tid.clone(), Transaction::new(tid.clone()));
+    let runtime = Runtime::new(manager);
+    let handle = runtime.handle();
+    handle.stop().unwrap();
+    let rejected = handle.submit(1, expression(1)).unwrap();
+    handle
+        .0
+        .send(event(MeerkatMessage::Commit {
+            request_id: 903,
+            txn_id: tid,
+            clock: vec![],
+            reply_to: originator_addr.0,
+        }))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), runtime.run())
+        .await
+        .expect("shutdown did not finish");
+    assert!(rejected.await.unwrap().is_err());
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+        .await
+        .expect("the participant's decision went unanswered");
+    assert!(matches!(
+        reply,
+        MeerkatMessage::CommitResponse {
+            request_id: 903,
+            ..
+        }
+    ));
+    let mut probe = NetworkActor::new(NodeType::Server).await.unwrap();
+    let ping = MeerkatMessage::Ping {
+        content: "late".into(),
+    };
+    send(&mut probe, &address.0, ping).await;
+    let refused = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match probe.recv_event().await {
+                Some(NetworkEvent::SendFailed { .. }) => return true,
+                Some(_) => continue,
+                None => return false,
+            }
+        }
+    })
+    .await
+    .expect("a send to the shut-down node neither failed nor stalled");
+    assert!(refused, "the shut-down node still listens");
+}
+
+// A request still parked when shutdown gives up waiting is refused rather
+// than left to time out at its originator.
+#[tokio::test]
+async fn shutdown_refuses_requests_still_parked() {
+    let (net, _) = listening(false).await;
+    let (mut originator, originator_addr) = listening(false).await;
+    let mut manager = manager().await;
+    manager.network = Some(net);
+    let s = manager.interner.insert("s");
+    let x = manager.interner.insert("x");
+    manager.park_request(
+        s,
+        x,
+        ParkedRequest::Lookup {
+            request_id: 77,
+            reply_to: originator_addr.0,
+            service: s,
+            member: x,
+            tid: TxnId::new(999),
+        },
+    );
+    manager.refuse_parked().await;
+    assert!(!manager.owes_peers());
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+        .await
+        .expect("the parked request went unanswered");
+    assert!(matches!(
+        reply,
+        MeerkatMessage::LookupError { request_id: 77, .. }
+    ));
 }

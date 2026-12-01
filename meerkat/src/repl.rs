@@ -1,346 +1,147 @@
-use meerkat_lib::runtime::ast::{Expr, Stmt, Value};
-use meerkat_lib::runtime::interner::Symbol;
-use meerkat_lib::runtime::interpreter::{eval, EvalContext};
-use meerkat_lib::runtime::parser::ReplParseResult;
-use meerkat_lib::runtime::parser::{parse_file, parse_repl};
-use meerkat_lib::runtime::txn::VClock;
-use meerkat_lib::runtime::Manager;
+//! The REPL frontend. A thread of its own owns the line editor and its
+//! history, and sends raw input to the runtime, which parses and runs it. The
+//! runtime keeps serving the network while a line is partly typed. What it
+//! shows, watch changes included, is printed as it arrives: above the prompt
+//! on a terminal.
+
+use meerkat_lib::runtime::driver::{Command, Output, RuntimeHandle};
 
 use directories::ProjectDirs;
 use rustyline::error::ReadlineError;
-use rustyline::DefaultEditor;
+use rustyline::{DefaultEditor, ExternalPrinter};
 use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
+use tokio::sync::mpsc;
 
 const PROMPT: &str = "meerkat> ";
 const PROMPT_CONT: &str = "       > ";
 
-/// A registered watch represented by `Watch`
-///
-/// Keeps track of the original source text, the expression, and its
-/// last known value
-struct Watch {
-    label: String,
-    expr: Expr,
-    last: Option<Value>,
+/// The session the REPL and `--watch` share
+pub const CONSOLE: u64 = 0;
+
+/// Read input until it ends, on a thread of its own: a blocking read must not
+/// hold up the runtime, or its shutdown. At the end, a client asks the
+/// runtime to stop (`stop_at_end`); a server detaches its input and keeps
+/// serving.
+pub fn spawn(
+    handle: RuntimeHandle,
+    outputs: mpsc::UnboundedReceiver<Output>,
+    stop_at_end: bool,
+) {
+    std::thread::spawn(move || {
+        if let Err(e) = read(&handle, outputs) {
+            eprintln!("Input error: {}", e);
+        }
+        if stop_at_end {
+            let _ = handle.stop();
+        }
+    });
 }
 
-/// Re-evaluate all watches and print any that have changed
-async fn check_watches(watches: &mut [Watch], manager: &mut Manager, repl_env: &[(Symbol, Value)]) {
-    for w in watches.iter_mut() {
-        let result = eval(
-            &w.expr,
-            repl_env,
-            &mut EvalContext {
-                manager,
-                service_name: Symbol::empty(),
-                txn: None,
-            },
-        )
-        .await;
-        match result {
-            Ok(new_val) => {
-                let changed = w.last.as_ref() != Some(&new_val);
-                if changed {
-                    match &w.last {
-                        None => println!("[watch] {} = {}", w.label, new_val),
-                        Some(old) => println!("[watch] {}: {} => {}", w.label, old, new_val),
-                    }
-                    w.last = Some(new_val);
-                }
-            }
-            Err(e) => eprintln!("[watch] {}: error: {}", w.label, e),
-        }
-    }
-}
-
-/// Run the `REPL` loop for interactive execution
-pub async fn run_repl(
-    mut manager: Manager,
-    remote_url_map: std::collections::HashMap<String, String>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let mut reader = DefaultEditor::new()?;
-    use std::path::PathBuf;
-
-    let proj = ProjectDirs::from("", "", "meerkat");
-    let history_path = match proj {
-        Some(proj) => {
-            let _ = std::fs::create_dir_all(proj.data_dir());
-            proj.data_dir().join(".meerkat_history.txt")
-        }
-        None => PathBuf::from(".meerkat_history.txt"),
-    };
-
-    let _ = reader.load_history(&history_path);
+fn read(
+    handle: &RuntimeHandle,
+    outputs: mpsc::UnboundedReceiver<Output>,
+) -> Result<(), ReadlineError> {
+    let mut editor = DefaultEditor::new()?;
+    let history = history_path();
+    let _ = editor.load_history(&history);
 
     let is_tty = io::stdin().is_terminal();
-
     if is_tty {
         println!("Meerkat REPL  (Ctrl-D to exit)");
         println!("Enter service definitions, @test blocks, statements, or expressions.");
         println!();
     }
 
-    if !remote_url_map.is_empty() {
-        let mut n = meerkat_lib::net::NetworkActor::new(meerkat_lib::net::types::NodeType::Server)
-            .await
-            .map_err(|e| format!("Network error: {}", e))?;
-        let listen_ip = if manager.local {
-            "127.0.0.1"
-        } else {
-            "0.0.0.0"
-        };
-        let listen_addr = meerkat_lib::net::Address::new(format!("/ip4/{}/tcp/0", listen_ip));
-        let reply = n
-            .handle_command(meerkat_lib::net::NetworkCommand::Listen { addr: listen_addr })
-            .await;
-        let addr = crate::listen_success_addr(reply)?;
-        let node_ip = manager.get_node_ip();
-        let peer_id = n.local_peer_id();
-        let addr_str = addr
-            .0
-            .replace("0.0.0.0", &node_ip)
-            .replace("127.0.0.1", &node_ip);
-        manager.network = Some(n);
-        manager.set_local_address(format!("{}/p2p/{}", addr_str, peer_id));
-    }
-
-    let mut repl_env: Vec<(Symbol, Value)> = Vec::new();
-    let mut session_clock = VClock::new();
-    let mut watches: Vec<Watch> = Vec::new();
+    // The runtime answers each input with a prompt, after what it shows
+    let (prompts, prompt) = std_mpsc::channel();
+    let terminal = if is_tty {
+        editor.create_external_printer().ok()
+    } else {
+        None
+    };
+    std::thread::spawn(move || show(outputs, terminal, prompts));
 
     let mut buffer = String::new();
-    let mut continuation = false;
-
-    loop {
-        let readline = if continuation {
-            reader.readline(PROMPT_CONT)
-        } else {
-            reader.readline(PROMPT)
-        };
-
-        let line = match readline {
-            Ok(l) => l,
+    let mut incomplete = false;
+    let result = loop {
+        let line = match editor.readline(if incomplete { PROMPT_CONT } else { PROMPT }) {
+            Ok(line) => line,
             Err(ReadlineError::Interrupted) => {
                 buffer.clear();
+                incomplete = false;
                 if is_tty {
                     println!("Interrupt");
                 }
-                continuation = false;
                 continue;
             }
-            Err(ReadlineError::Eof) => break,
-            Err(e) => return Err(e.into()),
+            Err(ReadlineError::Eof) => break Ok(()),
+            Err(e) => break Err(e),
         };
-
         buffer.push_str(&line);
         buffer.push('\n');
-
-        // Empty line: just check watches and re-prompt
-        if buffer.trim().is_empty() {
+        let input = Command::Input(buffer.clone());
+        if handle.submit(CONSOLE, input).is_err() {
+            break Ok(());
+        }
+        let Ok(more) = prompt.recv() else {
+            break Ok(());
+        };
+        incomplete = more;
+        if !incomplete {
+            if !buffer.trim().is_empty() {
+                if let Err(e) = editor.add_history_entry(buffer.trim_end()) {
+                    eprintln!("Warning: failed to save history: {}", e);
+                }
+            }
             buffer.clear();
-            continuation = false;
-            check_watches(&mut watches, &mut manager, &repl_env).await;
-            continue;
         }
-
-        match parse_repl(&buffer, &mut manager.interner) {
-            ReplParseResult::Incomplete => {
-                continuation = true;
-            }
-            ReplParseResult::Error(msg) => {
-                if let Err(e) = reader.add_history_entry(buffer.trim_end()) {
-                    eprintln!("Warning: failed to save history: {}", e);
-                }
-                eprintln!("Parse error: {}", msg);
-                buffer.clear();
-                continuation = false;
-            }
-            ReplParseResult::Complete(stmts) => {
-                if let Err(e) = reader.add_history_entry(buffer.trim_end()) {
-                    eprintln!("Warning: failed to save history: {}", e);
-                }
-                for stmt in stmts {
-                    match exec_stmt(
-                        stmt,
-                        &mut manager,
-                        &mut repl_env,
-                        &mut session_clock,
-                        &mut watches,
-                        &remote_url_map,
-                    )
-                    .await
-                    {
-                        Ok(Some(output)) => println!("{}", output),
-                        Ok(None) => {}
-                        Err(e) => eprintln!("Error: {}", e),
-                    }
-                }
-                // Check watches after every complete input
-                check_watches(&mut watches, &mut manager, &repl_env).await;
-                buffer.clear();
-                continuation = false;
-            }
-        }
-    }
-    if let Err(e) = reader.save_history(&history_path) {
+    };
+    if let Err(e) = editor.save_history(&history) {
         eprintln!("Warning: failed to save history: {}", e);
     }
-    Ok(())
+    result
 }
 
-/// Execute a single statement inside the `REPL` loop
-async fn exec_stmt(
-    stmt: Stmt,
-    manager: &mut Manager,
-    repl_env: &mut Vec<(Symbol, Value)>,
-    session_clock: &mut VClock,
-    watches: &mut Vec<Watch>,
-    remote_url_map: &std::collections::HashMap<String, String>,
-) -> Result<Option<String>, Box<dyn std::error::Error>> {
-    match stmt {
-        Stmt::Service { name, decls } => {
-            manager
-                .create_service(name, decls)
-                .await
-                .map_err(|e| format!("Service '{}': {}", manager.interner.get(name), e))?;
-            Ok(Some(format!(
-                "Service '{}' loaded.",
-                manager.interner.get(name)
-            )))
+fn history_path() -> PathBuf {
+    match ProjectDirs::from("", "", "meerkat") {
+        Some(proj) => {
+            let _ = std::fs::create_dir_all(proj.data_dir());
+            proj.data_dir().join(".meerkat_history.txt")
         }
-        Stmt::Test {
-            service_name,
-            stmts,
-        } => {
-            manager
-                .execute_test_block(service_name, &stmts)
-                .await
-                .map_err(|e| format!("@test({}): {}", manager.interner.get(service_name), e))?;
-            Ok(Some(format!(
-                "@test({}) passed.",
-                manager.interner.get(service_name)
-            )))
-        }
-        Stmt::Import { path, service_name } => {
-            let svc_name_str = manager.interner.get(service_name);
-            if let Some(url) = remote_url_map.get(svc_name_str) {
-                manager
-                    .remote_services
-                    .insert(service_name, meerkat_lib::net::Address::new(url.as_str()));
-                return Ok(Some(format!(
-                    "Remote service '{}' registered at {}.",
-                    svc_name_str, url
-                )));
-            }
-            let import_stmts = parse_file(&path, &mut manager.interner)
-                .map_err(|e| format!("Import '{}': {}", path, e))?;
-            let mut loaded = Vec::new();
-            for s in import_stmts {
-                if let Stmt::Service { name, decls } = s {
-                    manager.create_service(name, decls).await.map_err(|e| {
-                        format!("Imported service '{}': {}", manager.interner.get(name), e)
-                    })?;
-                    loaded.push(manager.interner.get(name).to_string());
-                }
-            }
-            Ok(Some(format!("Imported service(s): {}.", loaded.join(", "))))
-        }
-        Stmt::ActionStmt(action_stmt) => {
-            let value = manager
-                .execute_statement(Symbol::empty(), &action_stmt, repl_env, session_clock)
-                .await?;
-            Ok(value.map(|value| value.to_string()))
-        }
-        Stmt::Watch { expr } => {
-            let label = meerkat_lib::runtime::update::format_expr(&expr, &manager.interner);
-            // Evaluate initial value
-            let initial = eval(
-                &expr,
-                repl_env,
-                &mut EvalContext {
-                    manager,
-                    service_name: Symbol::empty(),
-                    txn: None,
-                },
-            )
-            .await
-            .ok();
-            let msg = match &initial {
-                Some(v) => format!("Watching: {} (current value: {})", label, v),
-                None => format!("Watching: {} (not yet available)", label),
-            };
-            watches.push(Watch {
-                label,
-                expr,
-                last: initial,
-            });
-            Ok(Some(msg))
-        }
-        Stmt::Atomic { .. } | Stmt::Update { .. } => {
-            Ok(Some("(not yet supported in REPL: Update)".to_string()))
-        }
-        Stmt::Connect { .. } => Ok(Some("(not yet supported in REPL: Connect)".to_string())),
+        None => PathBuf::from(".meerkat_history.txt"),
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn repl_commits_each_statement_in_a_complete_input() {
-        let input = r"
-            service s {
-                var n = 0;
-                var unrelated = 0;
-                var x = 0;
-                pub def bump = action { x = x + 1; };
+/// Print what the runtime shows, through the line editor on a terminal, and
+/// pass each prompt on to the input thread
+fn show(
+    mut outputs: mpsc::UnboundedReceiver<Output>,
+    mut terminal: Option<impl ExternalPrinter>,
+    prompts: std_mpsc::Sender<bool>,
+) {
+    while let Some(output) = outputs.blocking_recv() {
+        match (output, terminal.as_mut()) {
+            (Output::Prompt { incomplete }, _) => {
+                // A detached input takes no more prompts
+                let _ = prompts.send(incomplete);
             }
-            @test(s) { n = 3; unrelated = 4; }
-            watch s.unrelated;
-            let t = s.n; do s.bump;
-            for i in 0..2 {
-                do s.bump;
-                assert(i == 0);
+            // Ending the line keeps text printed between reads on its own
+            (Output::Line(text) | Output::Error(text), Some(terminal)) => {
+                let _ = terminal.print(text + "\n");
             }
-            t + s.x;
-        ";
-        let mut manager = Manager::default();
-        let ReplParseResult::Complete(stmts) = parse_repl(input, &mut manager.interner) else {
-            panic!("expected a complete REPL input");
-        };
-        let mut env = Vec::new();
-        let mut clock = VClock::new();
-        let mut watches = Vec::new();
-        let remotes = Default::default();
-        let mut output = None;
-        let mut errors = Vec::new();
-        for stmt in stmts {
-            match exec_stmt(
-                stmt,
-                &mut manager,
-                &mut env,
-                &mut clock,
-                &mut watches,
-                &remotes,
-            )
-            .await
-            {
-                Ok(value) => output = value,
-                Err(error) => errors.push(error.to_string()),
-            }
+            (output, None) => print(output),
         }
-        assert_eq!(errors, ["Assertion failed: i == 0"]);
-        assert_eq!(output.as_deref(), Some("4"));
+    }
+}
 
-        // The first bump inherited the let's read. The separate @test block
-        // and watch did not add unrelated to its clock.
-        let s = manager.interner.insert("s");
-        let n = manager.interner.insert("n");
-        let x = manager.interner.insert("x");
-        assert_eq!(
-            manager.services[&s].vars[&x].vector_clock,
-            VClock::from([((s, n), 1), ((s, x), 1)])
-        );
+/// Print an output where no line editor is reading: results to standard
+/// output, failures to standard error
+pub fn print(output: Output) {
+    match output {
+        Output::Line(text) => println!("{}", text),
+        Output::Error(text) => eprintln!("{}", text),
+        Output::Prompt { .. } => {}
     }
 }

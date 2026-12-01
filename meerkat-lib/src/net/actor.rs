@@ -65,6 +65,9 @@ enum SwarmCommand {
     },
 }
 
+/// Held by each send being written; the swarm closes once none is left
+type InFlight = mpsc::UnboundedSender<std::convert::Infallible>;
+
 #[derive(Actor)]
 pub struct NetworkActor {
     next_message_id: AtomicU64,
@@ -294,8 +297,9 @@ impl NetworkActor {
 
     /// Transfer reception to the library runtime, including events returned by
     /// bootstrap. The actor's receive methods are closed after this handoff.
-    /// The swarm retains its detached lifetime: dropping the receiver must not
-    /// discard queued sends. Protocol draining and network teardown are slice E.
+    /// Dropping the receiver must not discard queued sends: the swarm lives
+    /// until the actor is dropped and its sends have finished, and the
+    /// receiver then reports the network closed.
     pub(crate) fn take_events(
         &mut self,
     ) -> (
@@ -426,10 +430,23 @@ impl NetworkActor {
         let mut pending_sends: HashMap<PeerId, Vec<(MessageId, MeerkatMessage)>> = HashMap::new();
         let mut pending_listen: Option<(ListenerId, Sender<Result<Address, String>>)> = None;
         let mut pending_relay: Option<PendingRelayState> = None;
+        // Once the actor is dropped, the loop accepts nothing new, finishes the
+        // sends still queued, dialing or writing, and ends, closing the swarm.
+        // Each send being written holds a clone of `in_flight`
+        let (in_flight, mut sends) = mpsc::unbounded_channel::<std::convert::Infallible>();
+        let mut in_flight = Some(in_flight);
+        let mut closing = false;
 
         loop {
+            if closing && pending_sends.is_empty() {
+                in_flight = None;
+            }
             tokio::select! {
-                Some(cmd) = command_rx.recv() => {
+                cmd = command_rx.recv(), if !closing => {
+                    let Some(cmd) = cmd else {
+                        closing = true;
+                        continue;
+                    };
                     match cmd {
                         SwarmCommand::Send { id, addr, msg } => {
                             Self::do_send(
@@ -437,6 +454,7 @@ impl NetworkActor {
                                 &mut control,
                                 &mut pending_sends,
                                 &event_tx,
+                                in_flight.as_ref(),
                                 id,
                                 addr,
                                 msg,
@@ -502,7 +520,7 @@ impl NetworkActor {
                     }
                 }
 
-                Some((peer, mut stream)) = incoming.next() => {
+                Some((peer, mut stream)) = incoming.next(), if !closing => {
                     let event_tx = event_tx.clone();
                     // #39: spawn via the platform-split helper. tokio::spawn
                     // panics ("no reactor running") on wasm, which has no tokio
@@ -520,20 +538,44 @@ impl NetworkActor {
                             &mut control,
                             &mut pending_sends,
                             &event_tx,
+                            in_flight.as_ref(),
                             &mut pending_listen,
                             &mut pending_relay,
                         ).await;
                     }
                 }
+
+                None = sends.recv(), if in_flight.is_none() => return,
             }
         }
     }
 
+    /// Write `msg` on a new stream to `peer`, a connected peer, in a task of
+    /// its own that holds `in_flight` until it finishes
+    fn spawn_send(
+        control: &stream::Control,
+        peer: PeerId,
+        msg_id: MessageId,
+        msg: MeerkatMessage,
+        event_tx: &mpsc::UnboundedSender<NetworkEvent>,
+        in_flight: Option<&InFlight>,
+    ) {
+        let mut control = control.clone();
+        let event_tx = event_tx.clone();
+        let in_flight = in_flight.cloned();
+        spawn_event_loop(async move {
+            Self::send_to_peer(&mut control, peer, msg_id, msg, &event_tx).await;
+            drop(in_flight);
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn do_send(
         swarm: &mut libp2p::Swarm<MeerkatBehaviour>,
         control: &mut stream::Control,
         pending_sends: &mut HashMap<PeerId, Vec<(MessageId, MeerkatMessage)>>,
         event_tx: &mpsc::UnboundedSender<NetworkEvent>,
+        in_flight: Option<&InFlight>,
         msg_id: MessageId,
         addr: Address,
         msg: MeerkatMessage,
@@ -576,13 +618,9 @@ impl NetworkActor {
         };
 
         if swarm.is_connected(&peer_id) {
-            let mut control_clone = control.clone();
-            let event_tx_clone = event_tx.clone();
             // Spawn stream negotiation in a background task to prevent blocking the
             // NetworkActor event loop during high-contention requests.
-            spawn_event_loop(async move {
-                Self::send_to_peer(&mut control_clone, peer_id, msg_id, msg, &event_tx_clone).await;
-            });
+            Self::spawn_send(control, peer_id, msg_id, msg, event_tx, in_flight);
         } else {
             // Track if we are already dialing this `peer_id` inside `pending_sends` to prevent duplicate dials
             let is_dialing = pending_sends.contains_key(&peer_id);
@@ -654,12 +692,14 @@ impl NetworkActor {
         let _ = stream.close().await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_swarm_event(
         event: libp2p::swarm::SwarmEvent<MeerkatBehaviourEvent>,
         swarm: &mut libp2p::Swarm<MeerkatBehaviour>,
         control: &mut stream::Control,
         pending_sends: &mut HashMap<PeerId, Vec<(MessageId, MeerkatMessage)>>,
         event_tx: &mpsc::UnboundedSender<NetworkEvent>,
+        in_flight: Option<&InFlight>,
         pending_listen: &mut Option<(ListenerId, Sender<Result<Address, String>>)>,
         pending_relay: &mut Option<PendingRelayState>,
     ) {
@@ -754,18 +794,7 @@ impl NetworkActor {
                 // blocking the event loop on stream negotiation.
                 if let Some(messages) = pending_sends.remove(&peer_id) {
                     for (msg_id, msg) in messages {
-                        let mut control_clone = control.clone();
-                        let event_tx_clone = event_tx.clone();
-                        spawn_event_loop(async move {
-                            Self::send_to_peer(
-                                &mut control_clone,
-                                peer_id,
-                                msg_id,
-                                msg,
-                                &event_tx_clone,
-                            )
-                            .await;
-                        });
+                        Self::spawn_send(control, peer_id, msg_id, msg, event_tx, in_flight);
                     }
                 }
             }

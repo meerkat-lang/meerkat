@@ -1,11 +1,17 @@
-//! One owner for commands and network dispatch. Commands still run to completion
-//! here; #213 will spawn them as local tasks and remove the nested RPC pump.
-//! Native embedders drive this on their existing Tokio runtime. Frontends use a
-//! current-thread Tokio runtime with a `LocalSet`; browsers use their executor.
+//! One owner for commands, frontend sessions and network dispatch. Commands
+//! still run to completion here; #213 will spawn them as local tasks and
+//! remove the nested RPC pump. Native embedders drive this on their existing
+//! Tokio runtime. Frontends use a current-thread Tokio runtime with a
+//! `LocalSet`, reading blocking input on a thread of their own; browsers use
+//! their executor.
 
-use super::ast::{ActionStmt, Stmt, Value};
-use super::interpreter::EvalError;
+use super::ast::{ActionStmt, Expr, Stmt, Value};
+use super::interpreter::{eval, EvalContext, EvalError};
+use super::limits::REPLY_TIMEOUT;
+use super::manager::{sleep_until, TimerInstant};
+use super::parser::{parse_file, parse_repl, ReplParseResult};
 use super::txn::VClock;
+use super::update::format_expr;
 use super::{Manager, Symbol};
 use crate::net::NetworkEvent;
 use futures::future::{AbortHandle, Abortable};
@@ -13,8 +19,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use tokio::sync::{mpsc, oneshot};
 
-/// Parsed commands for embedding, using this runtime's interner. Slice E adds
-/// raw frontend input and watch presentation; no command borrows the Manager.
+/// Commands for embedding and frontends, using this runtime's interner. No
+/// command borrows the Manager.
 pub enum Command {
     /// Each statement commits separately, retaining this session's bindings and clock.
     Statements {
@@ -29,11 +35,41 @@ pub enum Command {
     },
     /// A service declaration or code update, including its first-value wait.
     Declaration(Stmt),
+    /// A program's bootstrap before its own declarations: install `ast`, the
+    /// program with everything it imports, register its `-i` `remotes`, and
+    /// instantiate the `imports` this node runs. The services `program`
+    /// declares are left to its `Declaration`s.
+    Imports {
+        ast: Vec<Stmt>,
+        imports: Vec<Stmt>,
+        program: Vec<Stmt>,
+        remotes: HashMap<String, String>,
+    },
+    /// Raw REPL input, parsed with the runtime's interner. Each statement
+    /// commits separately, as in `Statements`, but a failure does not stop
+    /// the ones after it. Results go to the session's `Output`, then a
+    /// `Prompt`; the reply carries no values.
+    Input(String),
+    /// Show `session` each change in the value of this expression, starting
+    /// with its current value.
+    Watch(Expr),
 }
 
 /// A command's expression results, published only after their statements commit.
 pub type CommandResult = Result<Vec<Value>, EvalError>;
 pub type CommandReply = oneshot::Receiver<CommandResult>;
+
+/// What a session's frontend shows, in order. See `Runtime::attach`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Output {
+    /// A result
+    Line(String),
+    /// A failure
+    Error(String),
+    /// The input before it has been handled. When it is `incomplete`, nothing
+    /// ran: resubmit it with the next line appended.
+    Prompt { incomplete: bool },
+}
 
 pub(crate) struct Operation {
     session: u64,
@@ -68,12 +104,8 @@ impl RuntimeHandle {
         Ok(result)
     }
 
-    /// Stop command dispatch at the next boundary and reject unstarted commands.
-    /// This is not protocol shutdown: use only once peers have finished their
-    /// work. Pending participants are not resolved, and the detached swarm stays
-    /// alive to send queued replies on the caller's executor. Returning from
-    /// `run` does not mean those sends have finished. Slice E adds draining and
-    /// network teardown.
+    /// Shut the runtime down at the next command boundary, as `Runtime::run`
+    /// describes.
     pub fn stop(&self) -> Result<(), EvalError> {
         self.0.send(Event::Stop).map_err(|_| stopped())
     }
@@ -83,10 +115,24 @@ fn stopped() -> EvalError {
     EvalError::LocalDispatchFailed("Runtime stopped".into())
 }
 
+fn reject(operation: Operation) {
+    let _ = operation.reply.send(Err(stopped()));
+}
+
+/// An expression a session watches, with the last value or error it was shown
+struct Watch {
+    label: String,
+    expr: Expr,
+    last: Option<Value>,
+    error: Option<String>,
+}
+
 #[derive(Default)]
 struct Session {
     env: Vec<(Symbol, Value)>,
     clock: VClock,
+    watches: Vec<Watch>,
+    output: Option<mpsc::UnboundedSender<Output>>,
 }
 
 pub struct Runtime {
@@ -135,9 +181,29 @@ impl Runtime {
         self.handle.clone()
     }
 
-    /// Serve until a stop command. Unstarted commands receive an error;
-    /// running commands always finish first. See `RuntimeHandle::stop` for the
-    /// protocol and network lifetime limits of this dispatch-only stop.
+    pub fn manager(&self) -> &Manager {
+        &self.manager
+    }
+
+    /// Open `session`'s output: what its `Input` and `Watch` commands show,
+    /// and each change to its watches as it happens, without further input.
+    /// Shutdown closes it.
+    pub fn attach(&mut self, session: u64) -> mpsc::UnboundedReceiver<Output> {
+        let (output, outputs) = mpsc::unbounded_channel();
+        self.sessions.entry(session).or_default().output = Some(output);
+        outputs
+    }
+
+    /// Serve until a stop command, then shut down. Running commands always
+    /// finish first. The shutdown starts no command: each one still queued,
+    /// or arriving, is rejected, and session outputs close. Work owed to
+    /// peers drains for up to `REPLY_TIMEOUT`: participant transactions
+    /// awaiting their originators' decisions, requests parked behind them or
+    /// deferred by an RPC, and held code updates. A request still parked then
+    /// is refused. Last, the network finishes the sends already queued,
+    /// dialing or writing, and closes, ending the tasks it and the runtime
+    /// spawned. A send that has not finished within another `REPLY_TIMEOUT`
+    /// is left to the executor.
     ///
     /// Drive this future to completion. To time out or abandon a command result,
     /// drop its `CommandReply`, not this driver: cancelling the driver interrupts
@@ -163,45 +229,45 @@ impl Runtime {
         };
         match event {
             Event::Command(operation) => {
-                self.start_operation(operation).await;
-                // Its commits can give held updates their first values
-                self.manager.complete_code_updates().await;
+                let result = self.execute(operation.session, operation.command).await;
+                let _ = operation.reply.send(result);
             }
             Event::Stop => {
-                let mut inbox = self.manager.inbox.take().expect("attached runtime");
-                inbox.rx.close();
-                while let Some(event) = self
-                    .manager
-                    .deferred_events
-                    .pop_front()
-                    .or_else(|| inbox.rx.try_recv().ok())
-                {
-                    if let Event::Command(operation) = event {
-                        let _ = operation.reply.send(Err(stopped()));
-                    }
-                }
+                self.shutdown().await;
                 return false;
+            }
+            Event::Network(event) => {
+                let message = matches!(event, NetworkEvent::MessageReceived { .. });
+                self.manager
+                    .dispatch_runtime_event(Event::Network(event), true)
+                    .await;
+                // Deliveries and remote commits can change what is watched
+                if message {
+                    self.check_watches().await;
+                }
             }
             other => self.manager.dispatch_runtime_event(other, true).await,
         }
         true
     }
 
-    /// The one command entry point. #213 launches this as a local task, with
-    /// transaction state reached through a handle instead of held across awaits.
-    async fn start_operation(&mut self, operation: Operation) {
-        let result = match operation.command {
+    /// The one command entry point, used by `run` and, before it, by
+    /// bootstrap. #213 launches this as a local task, with transaction state
+    /// reached through a handle instead of held across awaits.
+    pub async fn execute(&mut self, session: u64, command: Command) -> CommandResult {
+        let mut prompt = None;
+        let result = match command {
             Command::Statements {
                 service,
                 statements,
             } => {
-                let session = self.sessions.entry(operation.session).or_default();
+                let state = self.sessions.entry(session).or_default();
                 let mut values = Vec::new();
                 let mut result = Ok(());
                 for stmt in statements {
                     match self
                         .manager
-                        .execute_statement(service, &stmt, &mut session.env, &mut session.clock)
+                        .execute_statement(service, &stmt, &mut state.env, &mut state.clock)
                         .await
                     {
                         Ok(Some(value)) => values.push(value),
@@ -234,8 +300,260 @@ impl Runtime {
             Command::Declaration(_) => Err(EvalError::RuntimeError(
                 "Expected a service declaration or code update".into(),
             )),
+            Command::Imports {
+                ast,
+                imports,
+                program,
+                remotes,
+            } => {
+                self.manager.install_unified_ast(ast);
+                self.manager
+                    .register_and_instantiate_imports(&imports, &program, &remotes)
+                    .await
+                    .map(|()| Vec::new())
+            }
+            Command::Input(text) => {
+                prompt = Some(self.input(session, &text).await);
+                Ok(Vec::new())
+            }
+            Command::Watch(expr) => {
+                let line = self.watch(session, expr).await;
+                self.show(session, Output::Line(line));
+                Ok(Vec::new())
+            }
         };
-        let _ = operation.reply.send(result);
+        // Its commits can give held updates their first values, and change
+        // what is watched
+        self.manager.complete_code_updates().await;
+        self.check_watches().await;
+        if let Some(incomplete) = prompt {
+            self.show(session, Output::Prompt { incomplete });
+        }
+        result
+    }
+
+    /// Parse and run one REPL input. Returns whether it is an incomplete
+    /// statement, in which case nothing ran.
+    async fn input(&mut self, session: u64, text: &str) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        match parse_repl(text, &mut self.manager.interner) {
+            ReplParseResult::Incomplete => true,
+            ReplParseResult::Error(message) => {
+                self.show(session, Output::Error(format!("Parse error: {}", message)));
+                false
+            }
+            ReplParseResult::Complete(stmts) => {
+                for stmt in stmts {
+                    let output = match self.statement(session, stmt).await {
+                        Ok(Some(line)) => Output::Line(line),
+                        Ok(None) => continue,
+                        Err(error) => Output::Error(format!("Error: {}", error)),
+                    };
+                    self.show(session, output);
+                }
+                false
+            }
+        }
+    }
+
+    /// Run one statement of REPL input, returning the line it shows
+    async fn statement(&mut self, session: u64, stmt: Stmt) -> Result<Option<String>, String> {
+        match stmt {
+            Stmt::Service { name, decls } => {
+                let label = self.manager.interner.get(name).to_string();
+                self.manager
+                    .create_service(name, decls)
+                    .await
+                    .map_err(|e| format!("Service '{}': {}", label, e))?;
+                Ok(Some(format!("Service '{}' loaded.", label)))
+            }
+            Stmt::Test {
+                service_name,
+                stmts,
+            } => {
+                let name = self.manager.interner.get(service_name).to_string();
+                self.manager
+                    .execute_test_block(service_name, &stmts)
+                    .await
+                    .map_err(|e| format!("@test({}): {}", name, e))?;
+                Ok(Some(format!("@test({}) passed.", name)))
+            }
+            Stmt::Import { path, service_name } => {
+                if let Some(url) = self.manager.remote_services.get(&service_name) {
+                    return Ok(Some(format!(
+                        "Remote service '{}' registered at {}.",
+                        self.manager.interner.get(service_name),
+                        url.0
+                    )));
+                }
+                let stmts = parse_file(&path, &mut self.manager.interner)
+                    .map_err(|e| format!("Import '{}': {}", path, e))?;
+                let mut loaded = Vec::new();
+                for stmt in stmts {
+                    if let Stmt::Service { name, decls } = stmt {
+                        let label = self.manager.interner.get(name).to_string();
+                        self.manager
+                            .create_service(name, decls)
+                            .await
+                            .map_err(|e| format!("Imported service '{}': {}", label, e))?;
+                        loaded.push(label);
+                    }
+                }
+                Ok(Some(format!("Imported service(s): {}.", loaded.join(", "))))
+            }
+            Stmt::ActionStmt(stmt) => {
+                let state = self.sessions.entry(session).or_default();
+                let value = self
+                    .manager
+                    .execute_statement(Symbol::empty(), &stmt, &mut state.env, &mut state.clock)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(value.map(|value| value.to_string()))
+            }
+            Stmt::Watch { expr } => Ok(Some(self.watch(session, expr).await)),
+            Stmt::Atomic { .. } | Stmt::Update { .. } => {
+                Ok(Some("(not yet supported in REPL: Update)".to_string()))
+            }
+            Stmt::Connect { .. } => Ok(Some("(not yet supported in REPL: Connect)".to_string())),
+        }
+    }
+
+    /// Start watching `expr` for `session`, returning the line that says so
+    async fn watch(&mut self, session: u64, expr: Expr) -> String {
+        let label = format_expr(&expr, &self.manager.interner);
+        let state = self.sessions.entry(session).or_default();
+        let last = eval(
+            &expr,
+            &state.env,
+            &mut EvalContext {
+                manager: &mut self.manager,
+                service_name: Symbol::empty(),
+                txn: None,
+            },
+        )
+        .await
+        .ok();
+        let line = match &last {
+            Some(value) => format!("Watching: {} (current value: {})", label, value),
+            None => format!("Watching: {} (not yet available)", label),
+        };
+        state.watches.push(Watch {
+            label,
+            expr,
+            last,
+            error: None,
+        });
+        line
+    }
+
+    /// Evaluate every watch outside any transaction, leaving its session's
+    /// clock alone, and show each new value or error
+    async fn check_watches(&mut self) {
+        for state in self.sessions.values_mut() {
+            for watch in &mut state.watches {
+                let result = eval(
+                    &watch.expr,
+                    &state.env,
+                    &mut EvalContext {
+                        manager: &mut self.manager,
+                        service_name: Symbol::empty(),
+                        txn: None,
+                    },
+                )
+                .await;
+                let output = match result {
+                    Ok(value) if watch.last.as_ref() == Some(&value) => continue,
+                    Ok(value) => {
+                        let line = match &watch.last {
+                            None => format!("[watch] {} = {}", watch.label, value),
+                            Some(old) => format!("[watch] {}: {} => {}", watch.label, old, value),
+                        };
+                        watch.last = Some(value);
+                        watch.error = None;
+                        Output::Line(line)
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        if watch.error.as_ref() == Some(&error) {
+                            continue;
+                        }
+                        let line = format!("[watch] {}: error: {}", watch.label, error);
+                        watch.error = Some(error);
+                        Output::Error(line)
+                    }
+                };
+                if let Some(out) = &state.output {
+                    let _ = out.send(output);
+                }
+            }
+        }
+    }
+
+    fn show(&self, session: u64, output: Output) {
+        if let Some(out) = self.sessions.get(&session).and_then(|s| s.output.as_ref()) {
+            let _ = out.send(output);
+        }
+    }
+
+    /// The shutdown `run` describes
+    async fn shutdown(&mut self) {
+        self.sessions.clear();
+        let deadline = TimerInstant::now() + REPLY_TIMEOUT;
+        loop {
+            self.manager.wake_freed().await;
+            if !self.manager.owes_peers() {
+                break;
+            }
+            let event = match self.manager.deferred_events.pop_front() {
+                Some(event) => event,
+                None => tokio::select! {
+                    biased;
+                    () = sleep_until(deadline) => break,
+                    event = self.manager.receive_event() => event,
+                },
+            };
+            match event {
+                Event::Command(operation) => reject(operation),
+                Event::Stop => {}
+                other => self.manager.dispatch_runtime_event(other, true).await,
+            }
+        }
+        self.manager.refuse_parked().await;
+
+        // Dropping the actor lets the swarm finish its sends and close; its
+        // forwarder then reports the network closed
+        let mut inbox = self.manager.inbox.take().expect("attached runtime");
+        let network = self.manager.network.take();
+        if network.is_some() && !self.manager.network_closed {
+            drop(network);
+            let deadline = TimerInstant::now() + REPLY_TIMEOUT;
+            loop {
+                let event = tokio::select! {
+                    biased;
+                    () = sleep_until(deadline) => break,
+                    event = inbox.rx.recv() => event,
+                };
+                match event {
+                    Some(Event::Command(operation)) => reject(operation),
+                    Some(Event::NetworkClosed) | None => break,
+                    // Nothing can be answered any more
+                    Some(_) => {}
+                }
+            }
+        }
+        inbox.rx.close();
+        while let Some(event) = self
+            .manager
+            .deferred_events
+            .pop_front()
+            .or_else(|| inbox.rx.try_recv().ok())
+        {
+            if let Event::Command(operation) = event {
+                reject(operation);
+            }
+        }
     }
 }
 

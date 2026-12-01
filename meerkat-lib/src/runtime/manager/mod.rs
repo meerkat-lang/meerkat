@@ -426,7 +426,7 @@ pub struct Manager {
     pub(crate) deferred_events: VecDeque<Event>,
     pub(crate) inbox: Option<Inbox>,
     keepalive_due: TimerInstant,
-    network_closed: bool,
+    pub(crate) network_closed: bool,
     running: RunningTransactions,
     /// Deliveries of function code the graphs of the running services could
     /// not take (a def's reads incomplete, or a cycle), kept outside the
@@ -2234,6 +2234,69 @@ impl Manager {
         }
     }
 
+    /// Whether peers are still owed work: the outcome of a participant
+    /// transaction, a parked or deferred request, or a held code update's reply
+    pub(crate) fn owes_peers(&self) -> bool {
+        !self.pending_txns.is_empty()
+            || self.wait_queue.values().any(|parked| !parked.is_empty())
+            || self.admitted_updates().next().is_some()
+            || self
+                .deferred_events
+                .iter()
+                .any(|event| matches!(event, Event::Network(_)))
+    }
+
+    /// Refuse every parked request: a node shutting down cannot wait for the
+    /// lock it needs
+    pub(crate) async fn refuse_parked(&mut self) {
+        let error = "The node is shutting down".to_string();
+        let queues = std::mem::take(&mut self.wait_queue);
+        for parked in queues.into_values().flatten() {
+            let (reply_to, response) = match parked {
+                ParkedRequest::Action {
+                    request_id,
+                    reply_to,
+                    ..
+                } => (
+                    reply_to,
+                    MeerkatMessage::ActionResponse {
+                        request_id,
+                        success: false,
+                        error: Some(error.clone()),
+                        history: Vec::new(),
+                        writes: Vec::new(),
+                    },
+                ),
+                ParkedRequest::Lookup {
+                    request_id,
+                    reply_to,
+                    ..
+                } => (
+                    reply_to,
+                    MeerkatMessage::LookupError {
+                        request_id,
+                        error: error.clone(),
+                    },
+                ),
+                ParkedRequest::Lock {
+                    request_id,
+                    reply_to,
+                    txn_id,
+                    ..
+                } => (
+                    reply_to,
+                    MeerkatMessage::LockResponse {
+                        request_id,
+                        txn_id,
+                        success: false,
+                        error: Some(error.clone()),
+                    },
+                ),
+            };
+            self.send_oneway(Address::new(reply_to), response).await;
+        }
+    }
+
     /// Reassure requests waiting on locks, or on a code update being applied
     /// or awaiting first values.
     pub async fn keepalive_waiters(&mut self) {
@@ -2618,13 +2681,6 @@ impl Manager {
                 return;
             }
         }
-    }
-
-    /// Next event at a request boundary, including requests deferred by an RPC.
-    /// Never use this while a request is still executing.
-    pub fn try_recv_event(&mut self) -> Option<NetworkEvent> {
-        self.take_deferred_network()
-            .or_else(|| self.network.as_mut().and_then(|n| n.try_recv_event()))
     }
 
     fn take_deferred_network(&mut self) -> Option<NetworkEvent> {

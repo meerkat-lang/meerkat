@@ -37,8 +37,10 @@ forward #283's interactive/watch behavior and channel-based logging, and #211's
 REPL duplicate-declaration guard. Credit: João Costa Seco (#211, commits carried
 by #283) and Matthew Milunic (#283). The shared runtime supplies dispatch and
 watch rechecks, including recomputed local defs (#125); no frontend poll loop
-is retained. Direct remote watches are rejected with guidance to watch a local
-def, whose existing subscription supplies changes. Watching remote values
+is retained. A watch that reads a remote service, directly or through a
+function, is refused when it tries the read, before any RPC, with guidance to
+watch a local def, whose existing subscription supplies changes. Watches
+therefore never wait on the network. Watching remote values
 through value propagation is #317.
 
 ## What the current code requires

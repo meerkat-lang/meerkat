@@ -8,7 +8,7 @@
 use super::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use super::interpreter::{eval, EvalContext, EvalError};
 use super::limits::REPLY_TIMEOUT;
-use super::manager::{sleep_until, TimerInstant};
+use super::manager::{sleep_until, TimerInstant, REMOTE_WATCH_UNSUPPORTED};
 use super::parser::{parse_file, parse_repl, ReplParseResult};
 use super::txn::VClock;
 use super::update::format_expr;
@@ -377,12 +377,15 @@ impl Runtime {
             }
             ReplParseResult::Complete(stmts) => {
                 for stmt in stmts {
-                    let output = match self.statement(session, stmt).await {
-                        Ok(Some(line)) => Output::Line(line),
-                        Ok(None) => continue,
-                        Err(error) => Output::Error(format!("Error: {}", error)),
-                    };
-                    self.show(session, output);
+                    match self.statement(session, stmt).await {
+                        Ok(Some(line)) => self.show(session, Output::Line(line)),
+                        Ok(None) => {}
+                        Err(error) => {
+                            self.show(session, Output::Error(format!("Error: {}", error)))
+                        }
+                    }
+                    // Each statement commits separately: show each change it made
+                    self.check_watches().await;
                 }
                 false
             }
@@ -477,35 +480,17 @@ impl Runtime {
         }
     }
 
-    /// Start watching `expr` for `session`, returning the line that says so
+    /// Start watching `expr` for `session`, returning the line that says so.
+    /// A watch that reads a remote service, directly or through a function
+    /// it calls, is refused: it would see no change until #317
     async fn watch(&mut self, session: u64, expr: Expr) -> Result<String, EvalError> {
         let state = self.sessions.entry(session).or_default();
-        let remotes = self
-            .manager
-            .remote_services
-            .keys()
-            .copied()
-            .filter(|name| !state.env.iter().any(|(bound, _)| bound == name))
-            .collect();
-        if super::graphs::free_var::cross_service_deps(&expr, &remotes)
-            .iter()
-            .any(|(service, _)| self.manager.remote_services.contains_key(service))
-        {
-            return Err(EvalError::RuntimeError(
-                "Direct remote watches are unsupported; watch a local def that reads the remote value".into()));
+        let (last, read_remote) = evaluate_watch(&mut self.manager, &state.env, &expr).await;
+        if read_remote {
+            return Err(EvalError::RuntimeError(REMOTE_WATCH_UNSUPPORTED.into()));
         }
         let label = format_expr(&expr, &self.manager.interner);
-        let last = eval(
-            &expr,
-            &state.env,
-            &mut EvalContext {
-                manager: &mut self.manager,
-                service_name: Symbol::empty(),
-                txn: None,
-            },
-        )
-        .await
-        .ok();
+        let last = last.ok();
         let line = match &last {
             Some(value) => format!("Watching: {} (current value: {})", label, value),
             None => format!("Watching: {} (not yet available)", label),
@@ -519,59 +504,40 @@ impl Runtime {
         Ok(line)
     }
 
-    /// Evaluate every watch outside any transaction, leaving its session's
-    /// clock alone, and show each new value or error
+    /// Show each watch's new value or error. Watches read no remote service,
+    /// so checking them waits on no RPC and handles no other event meanwhile
     async fn check_watches(&mut self) {
-        loop {
-            let revision = self.manager.watch_revision;
-            for state in self.sessions.values_mut() {
-                for watch in &mut state.watches {
-                    let result = eval(
-                        &watch.expr,
-                        &state.env,
-                        &mut EvalContext {
-                            manager: &mut self.manager,
-                            service_name: Symbol::empty(),
-                            txn: None,
-                        },
-                    )
-                    .await;
-                    let output = match result {
-                        Ok(value)
-                            if watch.error.is_none() && watch.last.as_ref() == Some(&value) =>
-                        {
-                            continue
-                        }
-                        Ok(value) => {
-                            let line = match &watch.last {
-                                None => format!("[watch] {} = {}", watch.label, value),
-                                Some(old) => {
-                                    format!("[watch] {}: {} => {}", watch.label, old, value)
-                                }
-                            };
-                            watch.last = Some(value);
-                            watch.error = None;
-                            Output::Line(line)
-                        }
-                        Err(error) => {
-                            let error = error.to_string();
-                            if watch.error.as_ref() == Some(&error) {
-                                continue;
-                            }
-                            let line = format!("[watch] {}: error: {}", watch.label, error);
-                            watch.error = Some(error);
-                            Output::Error(line)
-                        }
-                    };
-                    if let Some(out) = &state.output {
-                        let _ = out.send(output);
+        for state in self.sessions.values_mut() {
+            for watch in &mut state.watches {
+                let (result, _) = evaluate_watch(&mut self.manager, &state.env, &watch.expr).await;
+                let output = match result {
+                    Ok(value) if watch.error.is_none() && watch.last.as_ref() == Some(&value) => {
+                        continue
                     }
+                    Ok(value) => {
+                        let line = match &watch.last {
+                            None => format!("[watch] {} = {}", watch.label, value),
+                            Some(old) => {
+                                format!("[watch] {}: {} => {}", watch.label, old, value)
+                            }
+                        };
+                        watch.last = Some(value);
+                        watch.error = None;
+                        Output::Line(line)
+                    }
+                    Err(error) => {
+                        let error = error.to_string();
+                        if watch.error.as_ref() == Some(&error) {
+                            continue;
+                        }
+                        let line = format!("[watch] {}: error: {}", watch.label, error);
+                        watch.error = Some(error);
+                        Output::Error(line)
+                    }
+                };
+                if let Some(out) = &state.output {
+                    let _ = out.send(output);
                 }
-            }
-            // A later watch may pump a delivery that changed an earlier one.
-            // Replies alone do not cause another pass.
-            if revision == self.manager.watch_revision {
-                return;
             }
         }
     }
@@ -637,6 +603,29 @@ impl Runtime {
             }
         }
     }
+}
+
+/// Evaluate a watch outside any transaction, leaving its session's clock
+/// alone. A remote read fails at once (#317); the flag says whether one was
+/// tried.
+async fn evaluate_watch(
+    manager: &mut Manager,
+    env: &[(Symbol, Value)],
+    expr: &Expr,
+) -> (Result<Value, EvalError>, bool) {
+    manager.watching = Some(false);
+    let result = eval(
+        expr,
+        env,
+        &mut EvalContext {
+            manager: &mut *manager,
+            service_name: Symbol::empty(),
+            txn: None,
+        },
+    )
+    .await;
+    let read_remote = manager.watching.take() == Some(true);
+    (result, read_remote)
 }
 
 /// Only ingress tasks are cancelled on drop, never transaction execution.

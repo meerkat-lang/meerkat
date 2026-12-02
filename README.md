@@ -55,7 +55,7 @@ cargo run -- -f meerkat/tests/test_client.mkt -i <Service URL>           # (in t
 ```
 
 To watch a remote value, define a local `def` that reads it and watch that def.
-Direct remote watch expressions are not supported yet (#317).
+A watch expression that reads a remote service, directly or through a function it calls, is refused for now (#317).
 
 ## Contributing
 

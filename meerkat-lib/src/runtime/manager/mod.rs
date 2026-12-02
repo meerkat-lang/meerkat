@@ -422,6 +422,10 @@ struct Completing {
     deadline: TimerInstant,
 }
 
+/// Why a watch that reads a remote service is refused
+pub(crate) const REMOTE_WATCH_UNSUPPORTED: &str =
+    "Watching a remote value is not supported yet (#317); watch a local def that reads it";
+
 /// A request a node shutting down will not serve
 enum Refused {
     Lookup,
@@ -472,8 +476,10 @@ pub struct Manager {
     pub(crate) inbox: Option<Inbox>,
     keepalive_due: TimerInstant,
     pub(crate) network_closed: bool,
-    /// Reactive traffic consumed inside a watch RPC requires another pass.
-    pub(crate) watch_revision: u64,
+    /// While a watch evaluates: whether it tried to read a remote service.
+    /// Watches cannot follow remote values yet (#317), so such a read fails
+    /// at once, before any RPC, and a watch never waits on the network
+    pub(crate) watching: Option<bool>,
     pub(crate) shutdown_deadline: Option<TimerInstant>,
     running: RunningTransactions,
     /// Deliveries of function code the graphs of the running services could
@@ -597,7 +603,7 @@ impl Manager {
             inbox: None,
             keepalive_due: TimerInstant::now() + KEEPALIVE_INTERVAL,
             network_closed: false,
-            watch_revision: 0,
+            watching: None,
             shutdown_deadline: None,
             running: RunningTransactions::default(),
             deferred_deliveries: Vec::new(),
@@ -1542,6 +1548,10 @@ impl Manager {
         mut txn: Option<&mut Transaction>,
     ) -> Result<ReadEntry, EvalError> {
         let entry = if self.remote_services.contains_key(&service) {
+            if let Some(read_remote) = self.watching.as_mut() {
+                *read_remote = true;
+                return Err(EvalError::RuntimeError(REMOTE_WATCH_UNSUPPORTED.into()));
+            }
             self.remote_lookup(service, member, txn.as_deref_mut())
                 .await?
         } else {
@@ -2312,27 +2322,32 @@ impl Manager {
     pub(crate) async fn refuse_parked(&mut self) {
         let queues = std::mem::take(&mut self.wait_queue);
         for parked in queues.into_values().flatten() {
-            let (request_id, reply_to, refused) = match parked {
-                ParkedRequest::Action {
-                    request_id,
-                    reply_to,
-                    ..
-                } => (request_id, reply_to, Refused::Action),
-                ParkedRequest::Lookup {
-                    request_id,
-                    reply_to,
-                    ..
-                } => (request_id, reply_to, Refused::Lookup),
-                ParkedRequest::Lock {
-                    request_id,
-                    reply_to,
-                    txn_id,
-                    ..
-                } => (request_id, reply_to, Refused::Lock(txn_id)),
-            };
-            self.send_oneway(Address::new(reply_to), refusal(request_id, refused))
-                .await;
+            self.refuse(parked).await;
         }
+    }
+
+    /// Refuse one parked request because the node is shutting down
+    async fn refuse(&mut self, parked: ParkedRequest) {
+        let (request_id, reply_to, refused) = match parked {
+            ParkedRequest::Action {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Action),
+            ParkedRequest::Lookup {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Lookup),
+            ParkedRequest::Lock {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } => (request_id, reply_to, Refused::Lock(txn_id)),
+        };
+        self.send_oneway(Address::new(reply_to), refusal(request_id, refused))
+            .await;
     }
 
     /// While shutting down, refuse a request that would start new work: one
@@ -2928,16 +2943,6 @@ impl Manager {
                     {
                         return;
                     }
-                }
-                if matches!(
-                    &event,
-                    NetworkEvent::MessageReceived {
-                        msg: MeerkatMessage::Update { .. }
-                            | MeerkatMessage::UpdateServiceRequest { .. },
-                        ..
-                    }
-                ) {
-                    self.watch_revision = self.watch_revision.wrapping_add(1);
                 }
                 self.dispatch_event(event, serve).await;
             }
@@ -3912,17 +3917,20 @@ impl Manager {
     /// (`Manager::take_freed_awaiting_wake`), oldest first
     pub async fn wake_freed(&mut self) {
         let freed = self.take_freed_awaiting_wake();
-        for key in freed {
+        // Take every ready waiter before running any. Waking key by key from
+        // this snapshot would wake a second waiter for a key that a nested
+        // wake has already served, against its new holder
+        for parked in self.take_ready_waiters(&freed) {
             if self
                 .shutdown_deadline
                 .is_some_and(|at| TimerInstant::now() >= at)
             {
-                break; // Remaining requests stay parked for shutdown's refusal.
+                // Out of the queue already, so refused here, not by shutdown
+                self.refuse(parked).await;
+                continue;
             }
-            for parked in self.take_ready_waiters(&HashSet::from([key])) {
-                // Boxed: this and `run_and_reply_or_park` are mutually recursive
-                Box::pin(self.run_and_reply_or_park(parked)).await;
-            }
+            // Boxed: this and `run_and_reply_or_park` are mutually recursive
+            Box::pin(self.run_and_reply_or_park(parked)).await;
         }
     }
 

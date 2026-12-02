@@ -1185,6 +1185,14 @@ async fn shutdown_refuses_new_work_while_draining() {
             tid: TxnId::new(999),
         },
     );
+    let write = crate::net::codec::encode_action_stmt(
+        &ActionStmt::Assign {
+            name: x,
+            expr: literal(5),
+        },
+        &manager.interner,
+    )
+    .unwrap();
     let runtime = Runtime::new(manager);
     let handle = runtime.handle();
     handle.stop().unwrap();
@@ -1194,6 +1202,18 @@ async fn shutdown_refuses_new_work_while_draining() {
             request_id: 78,
             service: "s".into(),
             member: "x".into(),
+            reply_to: originator_addr.0.clone(),
+            txn_id: None,
+        }))
+        .unwrap();
+    // The case the review raised: a standalone action would commit a write
+    handle
+        .0
+        .send(event(MeerkatMessage::ActionRequest {
+            request_id: 79,
+            service: "s".into(),
+            stmts: vec![write],
+            env: vec![],
             reply_to: originator_addr.0,
             txn_id: None,
         }))
@@ -1210,6 +1230,93 @@ async fn shutdown_refuses_new_work_while_draining() {
     assert!(
         matches!(&reply, MeerkatMessage::LookupError { request_id: 78, error } if error.contains("shutting down")),
         "{reply:?}"
+    );
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+        .await
+        .expect("the new action went unanswered");
+    assert!(
+        matches!(&reply, MeerkatMessage::ActionResponse { request_id: 79, success: false, error: Some(error), .. } if error.contains("shutting down")),
+        "{reply:?}"
+    );
+}
+
+// A file-backed session activates only the -i services its program reaches.
+// An unused URL stays configured for a later `import` and cannot claim a
+// service name the session goes on to declare.
+#[tokio::test]
+async fn file_session_leaves_unused_urls_inactive() {
+    let mut manager = Manager::default();
+    let ast = parse_string("service a { var y = 1; }", &mut manager.interner).unwrap();
+    let mut runtime = Runtime::new(manager)
+        .bootstrap(
+            0,
+            Command::Imports {
+                ast: ast.clone(),
+                imports: Vec::new(),
+                program: ast,
+                remotes: HashMap::from([("s".into(), "/ip4/127.0.0.1/tcp/1/s".into())]),
+            },
+        )
+        .await
+        .unwrap();
+    let s = runtime.manager.interner.insert("s");
+    assert!(!runtime.manager.remote_services.contains_key(&s));
+    let mut outputs = runtime.attach(0);
+    runtime
+        .execute(0, Command::Input("service s { var x = 1; } s.x;".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Line("Service 's' loaded.".into())
+    );
+    assert_eq!(outputs.try_recv().unwrap(), Output::Line("1".into()));
+}
+
+// Embedded `Statements` commit one by one, so watches see each change, as
+// they do for REPL input.
+#[tokio::test]
+async fn watch_reports_each_embedded_statement() {
+    let mut runtime = Runtime::new(manager().await);
+    let mut outputs = runtime.attach(0);
+    let s = runtime.manager.interner.insert("s");
+    let x = runtime.manager.interner.insert("x");
+    runtime
+        .execute(
+            0,
+            Command::Watch(Expr::ServiceAccess {
+                service: s,
+                member: x,
+            }),
+        )
+        .await
+        .unwrap();
+    while outputs.try_recv().is_ok() {}
+    let set = |n| ActionStmt::Assign {
+        name: x,
+        expr: literal(n),
+    };
+    runtime
+        .execute(
+            0,
+            Command::Statements {
+                service: s,
+                statements: vec![set(1), set(0)],
+            },
+        )
+        .await
+        .unwrap();
+    let mut shown = Vec::new();
+    while let Ok(output) = outputs.try_recv() {
+        shown.push(output);
+    }
+    assert!(
+        shown.contains(&Output::Line("[watch] s.x: 0 => 1".into())),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&Output::Line("[watch] s.x: 1 => 0".into())),
+        "{shown:?}"
     );
 }
 

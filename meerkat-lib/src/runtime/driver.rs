@@ -15,7 +15,7 @@ use super::update::format_expr;
 use super::{Manager, Symbol};
 use crate::net::NetworkEvent;
 use futures::future::{AbortHandle, Abortable};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use tokio::sync::{mpsc, oneshot};
 
@@ -291,15 +291,17 @@ impl Runtime {
                 service,
                 statements,
             } => {
-                let state = self.sessions.entry(session).or_default();
                 let mut values = Vec::new();
                 let mut result = Ok(());
                 for stmt in statements {
-                    match self
+                    let state = self.sessions.entry(session).or_default();
+                    let outcome = self
                         .manager
                         .execute_statement(service, &stmt, &mut state.env, &mut state.clock)
-                        .await
-                    {
+                        .await;
+                    // Each statement commits separately: show each change it made
+                    self.check_watches().await;
+                    match outcome {
                         Ok(Some(value)) => values.push(value),
                         Ok(None) => {}
                         Err(error) => {
@@ -336,10 +338,29 @@ impl Runtime {
                 program,
                 remotes,
             } => {
-                self.import_urls = remotes.clone();
+                // Activate only the -i services the program reaches, itself
+                // or through its imports: the resolved AST names them all. The
+                // rest stay configured for a later REPL `import`, so an unused
+                // URL cannot claim a service name the session declares
+                let used: HashSet<&str> = ast
+                    .iter()
+                    .filter_map(|stmt| match stmt {
+                        Stmt::Service { name, .. }
+                        | Stmt::Import {
+                            service_name: name, ..
+                        } => Some(self.manager.interner.get(*name)),
+                        _ => None,
+                    })
+                    .collect();
+                let active: HashMap<String, String> = remotes
+                    .iter()
+                    .filter(|(name, _)| used.contains(name.as_str()))
+                    .map(|(name, url)| (name.clone(), url.clone()))
+                    .collect();
+                self.import_urls = remotes;
                 self.manager.install_unified_ast(ast);
                 self.manager
-                    .register_and_instantiate_imports(&imports, &program, &remotes)
+                    .register_and_instantiate_imports(&imports, &program, &active)
                     .await
                     .map(|()| Vec::new())
             }

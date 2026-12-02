@@ -40,7 +40,11 @@ watch rechecks, including recomputed local defs (#125); no frontend poll loop
 is retained. A watch that reads a remote service, directly or through a
 function, is refused when it tries the read, before any RPC, with guidance to
 watch a local def, whose existing subscription supplies changes. Watches
-therefore never wait on the network. Watching remote values
+therefore never wait on the network. Until #213, deliveries that the
+restricted RPC pump handles while a command awaits a reply do not trigger
+watch checks: their changes show once the command finishes, and a change
+undone within that wait is not shown. Once #213 removes the pump, the loop
+handles those deliveries and checks watches after each one. Watching remote values
 through value propagation is #317.
 
 ## What the current code requires

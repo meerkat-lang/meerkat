@@ -111,15 +111,20 @@ struct ReplyWait {
     mailbox: mpsc::UnboundedReceiver<MeerkatMessage>,
     deadline: TimerInstant,
     timeout_msg: String,
+    shutdown_deadline: Option<TimerInstant>,
 }
 
 impl ReplyWait {
     /// The terminal reply, or the error for none by the deadline. A
     /// `WaitParked` keepalive means the owner parked the request and it is
-    /// still queued, so it moves the deadline. Safe to cancel: a keepalive
-    /// taken has already moved it
+    /// still queued, so it moves the deadline, but never past a shutdown
+    /// deadline. A reply already in the mailbox wins over either deadline.
+    /// Safe to cancel: a keepalive taken has already moved it
     async fn reply(&mut self) -> Result<MeerkatMessage, EvalError> {
         loop {
+            let deadline = self
+                .shutdown_deadline
+                .map_or(self.deadline, |at| at.min(self.deadline));
             tokio::select! {
                 biased;
                 msg = self.mailbox.recv() => match msg {
@@ -133,8 +138,13 @@ impl ReplyWait {
                         ))
                     }
                 },
-                () = sleep_until(self.deadline) => {
-                    return Err(EvalError::LocalDispatchFailed(self.timeout_msg.clone()))
+                () = sleep_until(deadline) => {
+                    let shutting_down = self.shutdown_deadline == Some(deadline);
+                    return Err(EvalError::LocalDispatchFailed(if shutting_down {
+                        "The node is shutting down".into()
+                    } else {
+                        self.timeout_msg.clone()
+                    }));
                 }
             }
         }
@@ -412,6 +422,45 @@ struct Completing {
     deadline: TimerInstant,
 }
 
+/// Why a watch that reads a remote service is refused
+pub(crate) const REMOTE_WATCH_UNSUPPORTED: &str =
+    "Watching a remote value is not supported yet (#317); watch a local def that reads it";
+
+/// A request a node shutting down will not serve
+enum Refused {
+    Lookup,
+    Action,
+    Lock(TxnId),
+    Update,
+    Code,
+}
+
+/// The error answer to a request refused because the node is shutting down
+fn refusal(request_id: u64, refused: Refused) -> MeerkatMessage {
+    let error = "The node is shutting down".to_string();
+    match refused {
+        Refused::Lookup => MeerkatMessage::LookupError { request_id, error },
+        Refused::Action => MeerkatMessage::ActionResponse {
+            request_id,
+            success: false,
+            error: Some(error),
+            history: Vec::new(),
+            writes: Vec::new(),
+        },
+        Refused::Lock(txn_id) => MeerkatMessage::LockResponse {
+            request_id,
+            txn_id,
+            success: false,
+            error: Some(error),
+        },
+        Refused::Update => MeerkatMessage::UpdateServiceResponse {
+            request_id,
+            error: Some(error),
+        },
+        Refused::Code => MeerkatMessage::ServiceCodeError { request_id, error },
+    }
+}
+
 pub struct Manager {
     pub services: HashMap<Symbol, Service>,
     /// Maps service name to remote address (for distributed services)
@@ -426,7 +475,12 @@ pub struct Manager {
     pub(crate) deferred_events: VecDeque<Event>,
     pub(crate) inbox: Option<Inbox>,
     keepalive_due: TimerInstant,
-    network_closed: bool,
+    pub(crate) network_closed: bool,
+    /// While a watch evaluates: whether it tried to read a remote service.
+    /// Watches cannot follow remote values yet (#317), so such a read fails
+    /// at once, before any RPC, and a watch never waits on the network
+    pub(crate) watching: Option<bool>,
+    pub(crate) shutdown_deadline: Option<TimerInstant>,
     running: RunningTransactions,
     /// Deliveries of function code the graphs of the running services could
     /// not take (a def's reads incomplete, or a cycle), kept outside the
@@ -549,6 +603,8 @@ impl Manager {
             inbox: None,
             keepalive_due: TimerInstant::now() + KEEPALIVE_INTERVAL,
             network_closed: false,
+            watching: None,
+            shutdown_deadline: None,
             running: RunningTransactions::default(),
             deferred_deliveries: Vec::new(),
             completing_updates: Vec::new(),
@@ -1492,6 +1548,10 @@ impl Manager {
         mut txn: Option<&mut Transaction>,
     ) -> Result<ReadEntry, EvalError> {
         let entry = if self.remote_services.contains_key(&service) {
+            if let Some(read_remote) = self.watching.as_mut() {
+                *read_remote = true;
+                return Err(EvalError::RuntimeError(REMOTE_WATCH_UNSUPPORTED.into()));
+            }
             self.remote_lookup(service, member, txn.as_deref_mut())
                 .await?
         } else {
@@ -2234,6 +2294,108 @@ impl Manager {
         }
     }
 
+    /// Whether peers are still owed work: the outcome of a participant
+    /// transaction, a parked or deferred request, or a held code update's reply
+    pub(crate) fn owes_peers(&self) -> bool {
+        !self.pending_txns.is_empty()
+            || self.wait_queue.values().any(|parked| !parked.is_empty())
+            || self.admitted_updates().next().is_some()
+            || self
+                .deferred_events
+                .iter()
+                .any(|event| matches!(event, Event::Network(_)))
+    }
+
+    /// Answer every held code update now, as at its own deadline: success if
+    /// its first values have arrived, else the error that it committed without
+    /// them. A node shutting down cannot wait for them any longer.
+    pub(crate) async fn finish_held_updates(&mut self) {
+        let now = TimerInstant::now();
+        for held in &mut self.completing_updates {
+            held.deadline = held.deadline.min(now);
+        }
+        self.complete_code_updates().await;
+    }
+
+    /// Refuse every parked request: a node shutting down cannot wait for the
+    /// lock it needs
+    pub(crate) async fn refuse_parked(&mut self) {
+        let queues = std::mem::take(&mut self.wait_queue);
+        for parked in queues.into_values().flatten() {
+            self.refuse(parked).await;
+        }
+    }
+
+    /// Refuse one parked request because the node is shutting down
+    async fn refuse(&mut self, parked: ParkedRequest) {
+        let (request_id, reply_to, refused) = match parked {
+            ParkedRequest::Action {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Action),
+            ParkedRequest::Lookup {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Lookup),
+            ParkedRequest::Lock {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } => (request_id, reply_to, Refused::Lock(txn_id)),
+        };
+        self.send_oneway(Address::new(reply_to), refusal(request_id, refused))
+            .await;
+    }
+
+    /// While shutting down, refuse a request that would start new work: one
+    /// for a transaction this node is not already part of, a code update or a
+    /// source request. A new subscription is dropped. Replies, deliveries,
+    /// decisions, and requests of pending or running transactions are owed
+    /// and pass. Returns whether the message was refused or dropped.
+    async fn refused_while_shutting_down(&mut self, msg: &MeerkatMessage) -> bool {
+        let owed = |tid: &TxnId| self.pending_txns.contains_key(tid) || self.running.contains(tid);
+        let (request_id, reply_to, refused) = match msg {
+            MeerkatMessage::LookupRequest {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } if !txn_id.as_ref().is_some_and(owed) => (request_id, reply_to, Refused::Lookup),
+            MeerkatMessage::ActionRequest {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } if !txn_id.as_ref().is_some_and(owed) => (request_id, reply_to, Refused::Action),
+            MeerkatMessage::LockRequest {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } if !owed(txn_id) => (request_id, reply_to, Refused::Lock(txn_id.clone())),
+            MeerkatMessage::UpdateServiceRequest {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Update),
+            MeerkatMessage::ServiceCodeRequest {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Code),
+            MeerkatMessage::RequestUpdates { .. } => return true,
+            _ => return false,
+        };
+        if !reply_to.is_empty() {
+            let refusal = refusal(*request_id, refused);
+            self.send_oneway(Address::new(reply_to), refusal).await;
+        }
+        true
+    }
+
     /// Reassure requests waiting on locks, or on a code update being applied
     /// or awaiting first values.
     pub async fn keepalive_waiters(&mut self) {
@@ -2620,13 +2782,6 @@ impl Manager {
         }
     }
 
-    /// Next event at a request boundary, including requests deferred by an RPC.
-    /// Never use this while a request is still executing.
-    pub fn try_recv_event(&mut self) -> Option<NetworkEvent> {
-        self.take_deferred_network()
-            .or_else(|| self.network.as_mut().and_then(|n| n.try_recv_event()))
-    }
-
     fn take_deferred_network(&mut self) -> Option<NetworkEvent> {
         let at = self
             .deferred_events
@@ -2781,7 +2936,16 @@ impl Manager {
 
     pub(crate) async fn dispatch_runtime_event(&mut self, event: Event, serve: bool) {
         match event {
-            Event::Network(event) => self.dispatch_event(event, serve).await,
+            Event::Network(event) => {
+                if let NetworkEvent::MessageReceived { msg, .. } = &event {
+                    if self.shutdown_deadline.is_some()
+                        && self.refused_while_shutting_down(msg).await
+                    {
+                        return;
+                    }
+                }
+                self.dispatch_event(event, serve).await;
+            }
             Event::Maintenance => {
                 if TimerInstant::now() >= self.keepalive_due {
                     self.keepalive_waiters().await;
@@ -3133,6 +3297,7 @@ impl Manager {
             mailbox,
             deadline: TimerInstant::now() + REPLY_TIMEOUT,
             timeout_msg,
+            shutdown_deadline: self.shutdown_deadline,
         })
     }
 
@@ -3752,7 +3917,18 @@ impl Manager {
     /// (`Manager::take_freed_awaiting_wake`), oldest first
     pub async fn wake_freed(&mut self) {
         let freed = self.take_freed_awaiting_wake();
+        // Take every ready waiter before running any. Waking key by key from
+        // this snapshot would wake a second waiter for a key that a nested
+        // wake has already served, against its new holder
         for parked in self.take_ready_waiters(&freed) {
+            if self
+                .shutdown_deadline
+                .is_some_and(|at| TimerInstant::now() >= at)
+            {
+                // Out of the queue already, so refused here, not by shutdown
+                self.refuse(parked).await;
+                continue;
+            }
             // Boxed: this and `run_and_reply_or_park` are mutually recursive
             Box::pin(self.run_and_reply_or_park(parked)).await;
         }

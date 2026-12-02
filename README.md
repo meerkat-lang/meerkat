@@ -31,11 +31,15 @@ cargo test
 # Test WASM compatibility
 cargo check --locked -p meerkat-lib --target wasm32-unknown-unknown --all-features
 
-# Run the REPL
+# Run the REPL (Ctrl-D exits)
 cargo run
 
 # Run a simple example network-accessible service; prints a URL to connect to
 cargo run -- -s -f meerkat/tests/s1.mkt
+
+# The same server with a REPL: it keeps serving while a line is partly typed,
+# and after input ends; `watch <expr>;` prints each change as it happens
+cargo run -- -s -f meerkat/tests/s1.mkt --interactive
 
 # Connect to a remote service and run tests
 cargo run -- -f meerkat/tests/test_client.mkt -i "<Service URL>"
@@ -45,10 +49,13 @@ python3 scripts/mkn.py scripts/manifest_dist_commit.json
 
 # Watch def updates in real time
 cargo run -- -s -f meerkat/tests/s1.mkt                                  # (in terminal 1): sets up a server, prints a Service URL
-cargo run -- -f meerkat/tests/test_client.mkt --watch -i <Service URL>   # (in terminal 2): watches updates to local defs
+cargo run -- -f meerkat/tests/test_client.mkt --watch -i <Service URL>   # (in terminal 2): prints each change to the file's defs and `watch` expressions
 cargo run -- -f meerkat/tests/test_client.mkt -i <Service URL>           # (in terminal 3): modifies a var on s1, triggers an update to the test_client in terminal 2
 
 ```
+
+To watch a remote value, define a local `def` that reads it and watch that def.
+A watch expression that reads a remote service, directly or through a function it calls, is refused for now (#317).
 
 ## Contributing
 

@@ -1224,20 +1224,29 @@ async fn shutdown_refuses_new_work_while_draining() {
     tokio::time::advance(REPLY_TIMEOUT).await;
     tokio::time::resume();
     run.await;
-    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
-        .await
-        .expect("the new request went unanswered");
-    assert!(
-        matches!(&reply, MeerkatMessage::LookupError { request_id: 78, error } if error.contains("shutting down")),
-        "{reply:?}"
-    );
-    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
-        .await
-        .expect("the new action went unanswered");
-    assert!(
-        matches!(&reply, MeerkatMessage::ActionResponse { request_id: 79, success: false, error: Some(error), .. } if error.contains("shutting down")),
-        "{reply:?}"
-    );
+    // The refusals travel on separate streams, so either may arrive first
+    let mut lookup = None;
+    let mut action = None;
+    while lookup.is_none() || action.is_none() {
+        let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+            .await
+            .expect("a new request went unanswered");
+        match reply {
+            MeerkatMessage::LookupError {
+                request_id: 78,
+                error,
+            } => lookup = Some(error),
+            MeerkatMessage::ActionResponse {
+                request_id: 79,
+                success: false,
+                error,
+                ..
+            } => action = error,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(lookup.unwrap().contains("shutting down"));
+    assert!(action.unwrap().contains("shutting down"));
 }
 
 // A file-backed session activates only the -i services its program reaches.

@@ -281,7 +281,8 @@ the server running. Input errors produce a failing client exit status; servers
 report them and detach input. Prompt completion bypasses terminal printing, so
 rustyline's bounded printer queue cannot block the next read. Logs use the same
 terminal output worker, with stderr fallback before and after the editor and
-when input is piped. Accepted output drains on normal client shutdown.
+when input is piped. Accepted output drains on normal client shutdown, except
+that rustyline may discard a line queued just as Ctrl-D closes the editor.
 
 On Unix, rustyline disables terminal SIGINT while editing: Ctrl-C clears the
 partial input even on an interactive server. Outside the editor, Ctrl-C, or

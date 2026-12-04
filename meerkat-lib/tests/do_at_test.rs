@@ -150,6 +150,19 @@ async fn an_unknown_service_is_an_error_when_the_statement_runs() {
 }
 
 #[tokio::test]
+async fn an_unknown_service_in_a_nested_located_do_is_an_error() {
+    // The nested statement is on the branch that is not taken. It is still
+    // refused: sent by name, `nosuch` could mean a service at the target
+    let err = run(&program(
+        "@b do (if 1 == 2 then action { @nosuch do b.inc; } else b.inc);",
+        "",
+    ))
+    .await
+    .expect_err("`nosuch` is not a service");
+    assert!(err.starts_with("run:") && err.contains("nosuch"), "{err}");
+}
+
+#[tokio::test]
 async fn a_bare_member_in_the_operand_is_a_static_error() {
     let err = run(&program("@b do (if x == 7 then b.inc else b.dec);", ""))
         .await
@@ -366,8 +379,13 @@ fn a_service_named_by_its_identity_survives_the_wire() {
         stmt
     );
 
-    // An identity ends in a name
-    for bad in ["/ip4/127.0.0.1/tcp/9000/", "/b c"] {
+    // An identity is a network address that ends in a name
+    for bad in [
+        "/ip4/127.0.0.1/tcp/9000/",
+        "/b c",
+        "/not-an-address/b",
+        "/b",
+    ] {
         let service = interner.insert_service(bad);
         assert!(
             encode_action_stmt(&located(service, inc), &interner).is_err(),

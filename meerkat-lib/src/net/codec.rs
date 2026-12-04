@@ -19,6 +19,7 @@ use crate::runtime::limits::{
 };
 use crate::runtime::tt::{Param, ServiceType, TupleType, Type};
 use crate::runtime::txn::{Sources, VClock};
+use libp2p::Multiaddr;
 use std::collections::HashMap;
 use std::io::Read;
 
@@ -52,10 +53,14 @@ fn validate_identifier(s: &str) -> Result<()> {
 /// A service is named by an identifier or, in code that has left its node,
 /// by its full identity: a network address that ends in the service's name
 fn validate_service_ref(s: &str) -> Result<()> {
+    let is_address = |address: &str| {
+        s.len() <= MAX_NET_REQUEST_STRING_LENGTH
+            && address
+                .parse::<Multiaddr>()
+                .is_ok_and(|address| !address.is_empty())
+    };
     match s.rsplit_once('/') {
-        Some((_, name)) if s.starts_with('/') && s.len() <= MAX_NET_REQUEST_STRING_LENGTH => {
-            validate_identifier(name)
-        }
+        Some((address, name)) if is_address(address) => validate_identifier(name),
         _ => validate_identifier(s),
     }
 }

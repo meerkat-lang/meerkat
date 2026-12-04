@@ -92,7 +92,7 @@ async fn rewrite(
         return Ok(());
     }
     if let Expr::Action(stmts) = expr {
-        name_located(stmts, manager);
+        name_located(stmts, manager)?;
     }
     for child in expr.children_mut() {
         rewrite(child, manager, txn).await?;
@@ -100,19 +100,21 @@ async fn rewrite(
     Ok(())
 }
 
-/// A located `do` nested in the operand names its service by identity too
-fn name_located(stmts: &mut [ActionStmt], manager: &mut Manager) {
+/// A located `do` nested in the operand names its service by identity too.
+/// A service this node does not know is an error here, as it is for the
+/// statement itself: sent by name, it could mean another service at the target
+fn name_located(stmts: &mut [ActionStmt], manager: &mut Manager) -> Result<(), EvalError> {
     for stmt in stmts {
         match stmt {
             ActionStmt::DoAt { service, .. } => {
-                if let Ok(id) = service_id(manager, *service) {
-                    *service = manager.interner.insert_service(&id.0);
-                }
+                let id = service_id(manager, *service)?;
+                *service = manager.interner.insert_service(&id.0);
             }
-            ActionStmt::For { body, .. } => name_located(body, manager),
+            ActionStmt::For { body, .. } => name_located(body, manager)?,
             _ => {}
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]

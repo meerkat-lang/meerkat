@@ -1491,6 +1491,7 @@ impl Manager {
         service: Symbol,
         mut txn: Option<&mut Transaction>,
     ) -> Result<ReadEntry, EvalError> {
+        let service = self.resolve_service_ref(service);
         let entry = if self.remote_services.contains_key(&service) {
             self.remote_lookup(service, member, txn.as_deref_mut())
                 .await?
@@ -1502,6 +1503,44 @@ impl Manager {
             frame.reads.insert((service, member), entry.clone());
         }
         Ok(entry)
+    }
+
+    /// This node's service that an identity names, if any. A node can be
+    /// reached at several addresses, so identities are compared by the peer
+    /// id of the node and the name of the service
+    fn local_service(&self, identity: &str) -> Option<Symbol> {
+        let key = |id: &str| {
+            let (node, name) = id.rsplit_once('/')?;
+            Some((node.rsplit_once("/p2p/")?.1.to_string(), name.to_string()))
+        };
+        let wanted = key(identity);
+        self.services
+            .iter()
+            .find(|(_, s)| s.id.0 == identity || (wanted.is_some() && key(&s.id.0) == wanted))
+            .map(|(name, _)| *name)
+    }
+
+    /// Code that was sent here names a service by its full identity, its
+    /// node's address plus its name. Return the name this node reads that
+    /// service by: its own service with that identity, or the identity
+    /// itself, registered as a remote service
+    pub(crate) fn resolve_service_ref(&mut self, service: Symbol) -> Symbol {
+        let text = self.interner.get(service);
+        if !text.starts_with('/') {
+            return service;
+        }
+        if let Some(local) = self.local_service(text) {
+            return local;
+        }
+        let address = Address::new(text);
+        self.remote_services.entry(service).or_insert(address);
+        service
+    }
+
+    /// The name a service has on its own node: the last part of an identity
+    fn service_slug(&self, service: Symbol) -> &str {
+        let text = self.interner.get(service);
+        text.rsplit('/').next().unwrap_or(text)
     }
 
     async fn local_lookup(
@@ -3181,7 +3220,7 @@ impl Manager {
                 self.interner.get(service)
             ))
         })?;
-        Ok(full_url.node_address(self.interner.get(service)))
+        Ok(full_url.node_address(self.service_slug(service)))
     }
 
     /// Get our local address with peer ID for use as reply_to
@@ -3327,7 +3366,7 @@ impl Manager {
 
         let msg = MeerkatMessage::LookupRequest {
             request_id,
-            service: self.interner.get(service).to_string(),
+            service: self.service_slug(service).to_string(),
             member: self.interner.get(member).to_string(),
             reply_to,
             txn_id: shared_tid,

@@ -49,6 +49,17 @@ fn validate_identifier(s: &str) -> Result<()> {
     Ok(())
 }
 
+/// A service is named by an identifier or, in code that has left its node,
+/// by its full identity: a network address that ends in the service's name
+fn validate_service_ref(s: &str) -> Result<()> {
+    match s.rsplit_once('/') {
+        Some((_, name)) if s.starts_with('/') && s.len() <= MAX_NET_REQUEST_STRING_LENGTH => {
+            validate_identifier(name)
+        }
+        _ => validate_identifier(s),
+    }
+}
+
 fn validate_string_literal(s: &str) -> Result<()> {
     if s.len() > MAX_STRING_LITERAL_LENGTH {
         return Err(Error::LimitExceeded(format!(
@@ -1027,7 +1038,7 @@ pub fn encode_expr(expr: &Expr, interner: &Interner) -> Result<NetExpr> {
         } => {
             let service_str = interner.get(*service_name);
             let member_str = interner.get(*member_name);
-            validate_identifier(service_str)?;
+            validate_service_ref(service_str)?;
             validate_identifier(member_str)?;
             Ok(NetExpr::MemberAccess {
                 service_name: service_str.to_string(),
@@ -1047,7 +1058,7 @@ pub fn encode_expr(expr: &Expr, interner: &Interner) -> Result<NetExpr> {
         Expr::ServiceAccess { service, member } => {
             let service_str = interner.get(*service);
             let member_str = interner.get(*member);
-            validate_identifier(service_str)?;
+            validate_service_ref(service_str)?;
             validate_identifier(member_str)?;
             Ok(NetExpr::ServiceAccess {
                 service: service_str.to_string(),
@@ -1221,10 +1232,10 @@ pub fn decode_expr(expr: NetExpr, interner: &mut Interner) -> Result<Expr> {
             service_name,
             member_name,
         } => {
-            validate_identifier(&service_name)?;
+            validate_service_ref(&service_name)?;
             validate_identifier(&member_name)?;
             Ok(Expr::MemberAccess {
-                service_name: interner.insert(&service_name),
+                service_name: interner.insert_service(&service_name),
                 member_name: interner.insert(&member_name),
             })
         }
@@ -1311,10 +1322,10 @@ pub fn decode_expr(expr: NetExpr, interner: &mut Interner) -> Result<Expr> {
             })
         }
         NetExpr::ServiceAccess { service, member } => {
-            validate_identifier(&service)?;
+            validate_service_ref(&service)?;
             validate_identifier(&member)?;
             Ok(Expr::ServiceAccess {
-                service: interner.insert(&service),
+                service: interner.insert_service(&service),
                 member: interner.insert(&member),
             })
         }
@@ -1344,6 +1355,14 @@ pub fn encode_action_stmt(stmt: &ActionStmt, interner: &Interner) -> Result<NetA
         }
         ActionStmt::Expr(expr) => Ok(NetActionStmt::Expr(encode_expr(expr, interner)?)),
         ActionStmt::Do(expr) => Ok(NetActionStmt::Do(encode_expr(expr, interner)?)),
+        ActionStmt::DoAt { service, expr } => {
+            let service_str = interner.get(*service);
+            validate_service_ref(service_str)?;
+            Ok(NetActionStmt::DoAt {
+                service: service_str.to_string(),
+                expr: encode_expr(expr, interner)?,
+            })
+        }
         ActionStmt::Assert(expr, text) => {
             validate_string_literal(text)?;
             Ok(NetActionStmt::Assert(
@@ -1409,6 +1428,13 @@ pub fn decode_action_stmt(stmt: NetActionStmt, interner: &mut Interner) -> Resul
         }
         NetActionStmt::Expr(expr) => Ok(ActionStmt::Expr(decode_expr(expr, interner)?)),
         NetActionStmt::Do(expr) => Ok(ActionStmt::Do(decode_expr(expr, interner)?)),
+        NetActionStmt::DoAt { service, expr } => {
+            validate_service_ref(&service)?;
+            Ok(ActionStmt::DoAt {
+                service: interner.insert_service(&service),
+                expr: decode_expr(expr, interner)?,
+            })
+        }
         NetActionStmt::Assert(expr, text) => {
             validate_string_literal(&text)?;
             Ok(ActionStmt::Assert(decode_expr(expr, interner)?, text))

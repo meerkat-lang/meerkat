@@ -1,0 +1,28 @@
+import B
+import C
+
+service A {
+    var x = 7;
+    // `x` is 7 here and 5 in `B`: the operand carries the value from here
+    pub def branch = action { @B do (if A.x == 7 then B.inc else B.dec); };
+    // A write made earlier in the same transaction is the value sent
+    pub def buffered = action { x = 8; @B do (if A.x == 8 then B.inc else B.dec); };
+    // `B` evaluates `C.inc`, and `C` means the service this node imported,
+    // on node C, not the `C` that node B hosts itself
+    pub def third = action { @B do C.inc; };
+    // A located `do` nested in the operand runs on `B` and means that `C` too
+    pub def nested = action { @B do action { @C do C.inc; }; };
+}
+
+@test(A) {
+    do branch;
+    assert(B.hits == 1);
+    do buffered;
+    assert(B.hits == 2);
+    do third;
+    assert(C.hits == 1);
+    @B do B.inc;
+    assert(B.hits == 3);
+    do nested;
+    assert(C.hits == 2);
+}

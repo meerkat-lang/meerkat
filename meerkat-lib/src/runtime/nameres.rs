@@ -459,7 +459,9 @@ impl Resolver {
                 Ok(())
             }
             ActionStmt::Expr(expr) => self.resolve_expr(expr, env, depth + 1),
-            ActionStmt::Do(expr) => self.resolve_expr(expr, env, depth + 1),
+            ActionStmt::Do(expr) | ActionStmt::DoAt { expr, .. } => {
+                self.resolve_expr(expr, env, depth + 1)
+            }
             ActionStmt::Assert(expr, _text) => self.resolve_expr(expr, env, depth + 1),
             ActionStmt::Assign { name, expr } => {
                 if env.find(*name).is_none() {

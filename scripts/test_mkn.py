@@ -566,6 +566,11 @@ def integration_tests():
         ("cascade_lock_success",      make_mkn_test(f"{IDIR}/lock_group/success.json")),
         ("cascade_abort_wait_die",    make_mkn_test(f"{IDIR}/lock_group/abort.json")),
         ("cascade_lock_wait",         make_mkn_test(f"{IDIR}/lock_group/wait.json")),
+        # --- location of execution (#20) ---
+        # `@service do` across three nodes: the operand runs at the named
+        # service with the caller's values, and names a third service by its
+        # identity although the target hosts another service of that name.
+        ("located_do",                make_mkn_test(f"{IDIR}/location/location.json")),
         # --- transport integration tests ---
         # Every node dials its imports over WebSocket, as browser clients
         # do. A browser client itself is not exercised here.

@@ -67,6 +67,7 @@ extern {
         "strlit" => Token::StrLit(<&'input str>),
         "htmllit" => Token::HtmlLit(<&'input str>),
         "ident" => Token::Ident(<&'input str>),
+        "@ident" => Token::AtIdent(<&'input str>),
         "num" => Token::Number(<i32>),
         "{" => Token::LBrace,
         "}" => Token::RBrace,
@@ -119,6 +120,14 @@ ActionStmt: ActionStmt = {
     },
     "do" <e: Expr> ";" => {
         ActionStmt::Do(e)
+    },
+    <s:"@ident"> "do" <e: Expr> ";" =>? {
+        if e.contains_write() {
+            let error = "an assignment or insert cannot appear inside the operand of `@service do`";
+            Err(ParseError::User { error: error.to_string() })
+        } else {
+            Ok(ActionStmt::DoAt { service: interner.insert(s), expr: e })
+        }
     },
     "assert" "(" <l: @L> <e:Expr> <r: @R> ")" ";" =>? {
         let assert_text = &input[l..r];

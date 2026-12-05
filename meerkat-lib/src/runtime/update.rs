@@ -470,6 +470,11 @@ fn format_action_stmt(stmt: &crate::runtime::ast::ActionStmt, interner: &Interne
         }
         ActionStmt::Expr(expr) => format_expr(expr, interner),
         ActionStmt::Do(expr) => format!("do {}", format_expr(expr, interner)),
+        ActionStmt::DoAt { service, expr } => format!(
+            "@{} do {}",
+            interner.get(*service),
+            format_expr(expr, interner)
+        ),
         ActionStmt::Assert(expr, _) => format!("assert {}", format_expr(expr, interner)),
         ActionStmt::Assign { name, expr } => {
             format!("{} = {}", interner.get(*name), format_expr(expr, interner))

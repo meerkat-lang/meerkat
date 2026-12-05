@@ -1,0 +1,4 @@
+service C {
+    var hits = 0;
+    pub def inc = action { hits = hits + 1; };
+}

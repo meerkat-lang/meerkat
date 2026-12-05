@@ -349,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn test_free_var_func_call_html_select_fold() {
+    fn test_free_var_func_call_html_fold() {
         let mut interner = Interner::new();
         let p = interner.insert("p");
         let x = interner.insert("x");

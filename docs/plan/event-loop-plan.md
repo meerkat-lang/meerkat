@@ -1,11 +1,15 @@
 # Implementation plan: one event loop (#28)
 
-Status: proposed, 2026-11-28; revised after review 2026-11-29. Based on the
+Status: slices A, B, D and E merged; updated 2026-12-05 after PR #316
+(`957c0f1`). Slice F remains the final cleanup and acceptance audit before
+closing #28 and proceeding promptly to #213. Originally based on the
 code at `90108cc` (main after PR #305), the
 [suspendable-execution design](../design/suspendable-execution.md),
 and the current discussions on [#28](https://github.com/meerkat-lang/meerkat/issues/28)
 and [#213](https://github.com/meerkat-lang/meerkat/issues/213).
-The tests and acceptance evidence below are planned work, not completed evidence.
+The acceptance criteria below remain the completion contract. Merged slices
+and their regression coverage are recorded below; this status update does not
+claim that slice F's final audit or a new full regression run has been completed.
 
 ## Outcome and scope
 
@@ -333,16 +337,33 @@ revise the plan: those approaches cross the #213 boundary.
 
 ## Implementation slices
 
+Progress as of 2026-12-05:
+
+- Prerequisites: #307 fixed by merged PR #310; delivery-order tests fixed by #308.
+- A merged in #311; B in #312; D in #314.
+- **E complete:** #316 merged Dec 5 (`957c0f1`). CLI, server, watch and REPL
+  adapters use the shared runtime, including bootstrap, session output and
+  bounded shutdown. Regression coverage includes statement/clock isolation,
+  per-statement and idle watch updates, blocked-printer prompt completion,
+  unused import URLs, shutdown admission and reply delivery, piped EOF and
+  SIGTERM. Contributions carried from #211/#283 retain credit to João Costa
+  Seco and Matthew Milunic. #283 is closed; #211 is superseded and can close.
+- **Next: F.** Audit removed frontend loops and retained browser compatibility,
+  reconcile #28's checklist against tests and final regression evidence, and
+  account for the remaining #213 scaffolding. Do not add originator parking.
+  Browser W remains after #213 and does not gate closing #28.
+
 Each slice must compile on native and wasm and preserve existing behavior
-except for its stated change. Rebase the source map after #283 or sequential
-update work lands. Keep refactoring and behavioral changes reviewable.
+except for its stated change. #316 incorporates the relevant #283 work.
+Rebase the source map as sequential-update work lands. Keep refactoring and
+behavioral changes reviewable.
 
 | Slice | Change and principal files | Evidence required before merge |
 | --- | --- | --- |
-| A: awaited inbox | `manager::send_and_await_reply`, `dispatch_events`, `net/actor.rs` receive API, bootstrap handoff; #307's persistent mailbox first if not already landed. Split `send_and_await_reply` into register-and-send (needs `Manager`), awaiting the mailbox and deadline (needs no `Manager`), and the step-3 pump around them, so #213 deletes the pump and releases the borrow at the await | Callback, keepalive/final-response and registration-cleanup tests above; no polling; existing real TCP and import tests. Old frontend loops can still consume unhandled events. |
-| B: runtime dispatch | Library runtime/inbox module; factor `dispatch_events` into one classifier; deferred queue and maintenance deadlines; the start-operation function (§4). Run the native driver on a current-thread runtime in a `LocalSet`, validating the design's libp2p assumption before #213 adds `spawn_local`. Library entry points use the caller's runtime rather than starting a nested runtime | Same messages handled in idle and RPC modes according to the table; deferred FIFO, no busy polling, held-update deadlines and keepalives during otherwise idle periods and nested waits. Preserve read-back/abort-cycle tests. Exercise TCP, WebSocket and cascading callbacks in the intended native runtime configuration; retain embedding coverage. |
-| D: completion and maintenance | Awaited local `await_first_values` with its caller stack retained; remote held `completing_updates`; `apply_service_update`'s admission and keepalives; timers (§5) | No restart after installation or early local success; update contention and post-commit dispatch behavior unchanged; admission accounting, keepalives and first-value deadlines correct in all phases; a continuously refilled inbox cannot postpone a local first-value deadline; no polling. |
-| E: CLI frontends | `meerkat/src/main.rs`, `repl.rs`; client/watch/bootstrap adapters | Server with interactive input serves subscriptions, lock/action requests and code updates while a line is incomplete; watches update without Enter; commands from one session run in order; EOF/shutdown contract. |
+| A: awaited inbox — merged #311 | `manager::send_and_await_reply`, `dispatch_events`, `net/actor.rs` receive API, bootstrap handoff; #307's persistent mailbox first if not already landed. Split `send_and_await_reply` into register-and-send (needs `Manager`), awaiting the mailbox and deadline (needs no `Manager`), and the step-3 pump around them, so #213 deletes the pump and releases the borrow at the await | Callback, keepalive/final-response and registration-cleanup tests above; no polling; existing real TCP and import tests. Old frontend loops can still consume unhandled events. |
+| B: runtime dispatch — merged #312 | Library runtime/inbox module; factor `dispatch_events` into one classifier; deferred queue and maintenance deadlines; the start-operation function (§4). Run the native driver on a current-thread runtime in a `LocalSet`, validating the design's libp2p assumption before #213 adds `spawn_local`. Library entry points use the caller's runtime rather than starting a nested runtime | Same messages handled in idle and RPC modes according to the table; deferred FIFO, no busy polling, held-update deadlines and keepalives during otherwise idle periods and nested waits. Preserve read-back/abort-cycle tests. Exercise TCP, WebSocket and cascading callbacks in the intended native runtime configuration; retain embedding coverage. |
+| D: completion and maintenance — merged #314 | Awaited local `await_first_values` with its caller stack retained; remote held `completing_updates`; `apply_service_update`'s admission and keepalives; timers (§5) | No restart after installation or early local success; update contention and post-commit dispatch behavior unchanged; admission accounting, keepalives and first-value deadlines correct in all phases; a continuously refilled inbox cannot postpone a local first-value deadline; no polling. |
+| E: CLI frontends — merged #316 | `meerkat/src/main.rs`, `repl.rs`; client/watch/bootstrap adapters | Server with interactive input serves subscriptions, lock/action requests and code updates while a line is incomplete; watches update without Enter; commands from one session run in order; EOF/shutdown contract. |
 | F: cleanup and completion | Remove obsolete production loops, except the browser adapter's loop and the library entry points it uses, which stay until W; adapt tests/docs, reconcile issue checklists | Full regression evidence below; removal audit; explicit accounting of retained #213 scaffolding and unrelated failures. |
 | W: browser frontend | `meerkat-wasm/src/lib.rs` | Browser commands and rendering work without manager polling or borrow retries; the browser smoke evidence below. After #213, not B: the browser already shares the `Manager` through `Rc<RefCell<…>>` on one thread, the shape step 4 adopts, so port it once, to the handle. Not required to close #28. |
 

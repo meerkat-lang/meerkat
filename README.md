@@ -19,7 +19,7 @@ Core libraries for the Meerkat runtime:
 
 The Rust version is pinned in `rust-toolchain.toml`. With [rustup](https://rustup.rs),
 the first `cargo` command in the repository installs that version, along with the
-WASM target.
+WASM target. Also install `wasm-pack` with `cargo install wasm-pack`.
 
 ```bash
 # Build all packages

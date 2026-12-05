@@ -1054,25 +1054,6 @@ pub fn encode_expr(expr: &Expr, interner: &Interner) -> Result<NetExpr> {
                 member: member_str.to_string(),
             })
         }
-        Expr::Select {
-            table_name,
-            column_names,
-            where_clause,
-        } => {
-            let table_str = interner.get(*table_name);
-            validate_identifier(table_str)?;
-            let mut encoded_cols = Vec::new();
-            for c in column_names {
-                let c_str = interner.get(*c);
-                validate_identifier(c_str)?;
-                encoded_cols.push(c_str.to_string());
-            }
-            Ok(NetExpr::Select {
-                table_name: table_str.to_string(),
-                column_names: encoded_cols,
-                where_clause: Box::new(encode_expr(where_clause, interner)?),
-            })
-        }
         Expr::Table { schema, records } => {
             let mut encoded_schema = Vec::new();
             for f in schema {
@@ -1226,25 +1207,6 @@ pub fn decode_expr(expr: NetExpr, interner: &mut Interner) -> Result<Expr> {
             Ok(Expr::MemberAccess {
                 service_name: interner.insert(&service_name),
                 member_name: interner.insert(&member_name),
-            })
-        }
-        NetExpr::Select {
-            table_name,
-            column_names,
-            where_clause,
-        } => {
-            validate_identifier(&table_name)?;
-            for c in &column_names {
-                validate_identifier(c)?;
-            }
-            let decoded_cols = column_names
-                .into_iter()
-                .map(|c| interner.insert(&c))
-                .collect();
-            Ok(Expr::Select {
-                table_name: interner.insert(&table_name),
-                column_names: decoded_cols,
-                where_clause: Box::new(decode_expr(*where_clause, interner)?),
             })
         }
         NetExpr::Table { schema, records } => {
@@ -1819,8 +1781,8 @@ mod tests {
         run_expr_test(&action_expr, &interner);
     }
 
-    /// Verify round-trip encoding and decoding for Select,
-    /// Table, and Fold expressions
+    /// Verify round-trip encoding and decoding for Table and Fold
+    /// expressions
     #[test]
     fn test_expr_codec_exhaustive_3() {
         let run_expr_test = |expr: &Expr, interner_orig: &Interner| {
@@ -1830,21 +1792,7 @@ mod tests {
             assert_eq!(format!("{}", expr), format!("{}", decoded));
         };
 
-        // 1. Select
-        let mut interner = Interner::new();
-        let table_name = interner.insert("tbl");
-        let col1 = interner.insert("col1");
-        let col2 = interner.insert("col2");
-        let select_expr = Expr::Select {
-            table_name,
-            column_names: vec![col1, col2],
-            where_clause: Box::new(Expr::Literal {
-                val: Value::Bool { val: true },
-            }),
-        };
-        run_expr_test(&select_expr, &interner);
-
-        // 2. Table
+        // 1. Table
         let mut interner = Interner::new();
         let col1 = interner.insert("col1");
         let col2 = interner.insert("col2");
@@ -1870,7 +1818,7 @@ mod tests {
         };
         run_expr_test(&table_expr, &interner);
 
-        // 3. Fold
+        // 2. Fold
         let mut interner = Interner::new();
         let table_name = interner.insert("tbl");
         let col1 = interner.insert("col1");
@@ -1886,7 +1834,7 @@ mod tests {
         };
         run_expr_test(&fold_expr, &interner);
 
-        // 4. Map
+        // 3. Map
         let mut interner = Interner::new();
         let var = interner.insert("m");
         let table_name = interner.insert("tbl");

@@ -394,18 +394,6 @@ impl<'a> Effects<'a> {
                 }
                 result
             }
-            Expr::Select {
-                table_name,
-                where_clause,
-                ..
-            } => {
-                let result = self.visit(where_clause, service, locals, reads);
-                if !locals.iter().any(|(local, _)| local == table_name) {
-                    reads.direct.insert((service, *table_name));
-                }
-                result?;
-                Functions::new()
-            }
             // Every other form reads what its parts read and may be any
             // function one of them may be
             _ => {

@@ -364,7 +364,7 @@ pub(crate) async fn eval_with_inputs(
                 fields: vec![(*name, v)],
             })
         }
-        Expr::Select { .. } | Expr::Table { .. } => Err(EvalError::NotImplemented),
+        Expr::Table { .. } => Err(EvalError::NotImplemented),
         Expr::Fold {
             table_name,
             column_name,

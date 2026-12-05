@@ -4,8 +4,6 @@
 //! syntax trees, failing defensively if an unbound symbol is accessed.
 //! When called with a unified AST (local + all imported service source),
 //! cross-service member accesses and @test blocks are fully resolved.
-//!
-//! `Select` expressions are still skipped (no `select` in demo-3).
 
 use crate::runtime::ast::{ActionStmt, Decl, Expr, Field, Stmt, Value};
 use crate::runtime::interner::Symbol;
@@ -607,17 +605,6 @@ impl Resolver {
                 unreachable!("member access is rewritten before this match")
             }
             Expr::FieldAccess { .. } | Expr::ServiceAccess { .. } => Ok(()),
-            Expr::Select {
-                table_name: _,
-                column_names: _,
-                where_clause: _,
-            } => {
-                println!(
-                    "warning: nameres: ignoring 'select' checks \
-                     as not yet implemented"
-                );
-                Ok(())
-            }
             Expr::Table { schema: _, records } => {
                 for r in records {
                     self.resolve_expr(r, env, depth + 1)?;

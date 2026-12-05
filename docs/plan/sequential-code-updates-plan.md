@@ -99,8 +99,8 @@ through the CLI; the rest are from reading the code.
 | `node.rs` `static_checks` | Checks top-level actions, tests and watches against the final declarations | F |
 | `imports.rs` peer folding | Folds a peer's startup updates into its declarations and checks the result as a program to initialize | G |
 | `manager/mod.rs` `DepState::offer`, `accept_delivery` | A delivery with the same clock but another value or Sources is taken as a code update, and nothing records which code version produced a value, so a delayed old-code value can look like a new one on a remote consumer (unconfirmed; #295). Local propagation after a code-only change is correct (ran) | H2/H3 (and #295) |
-| `update.rs` `try_apply`; `nameres.rs` `resolve_table`; `graphs.rs` `tables` | A table declaration in an update returns `NotImplemented` (lock collection and evaluation). Name resolution treats a table as its own sort (`ExpectedSort::Table`), so `insert`, `map`, `fold` and `select` accept only a declared table, and `insert {n: 1} into d` for a def fails with "expected table" (ran). A table declaration has no initializer | T1, T2 |
-| `update.rs` `format_update_source` | Remote updates can't serialize tables, `fold`, `select`, `map`, actions or lambdas (#286) | J (and T2 for remote tables) |
+| `update.rs` `try_apply`; `nameres.rs` `resolve_table`; `graphs.rs` `tables` | A table declaration in an update returns `NotImplemented` (lock collection and evaluation). Name resolution treats a table as its own sort (`ExpectedSort::Table`), so `insert`, `map` and `fold` accept only a declared table, and `insert {n: 1} into d` for a def fails with "expected table" (ran). A table declaration has no initializer | T1, T2 |
+| `update.rs` `format_update_source` | Remote updates can't serialize tables, `fold`, `map`, actions or lambdas (#286) | J (and T2 for remote tables) |
 | PR #266 at `8cba620` | Reorders the merged declarations; stages var values in `Transaction::staged` in merged order | Salvage tests and fixtures in E2; not its order or staging map |
 
 The #267 issue body describes #266's behavior as "today". Correct it when #266
@@ -519,7 +519,7 @@ worth checking with the author of #216.
   `format_update_source`.
 - `insert e into t` appends to a writable var of a table type, staying an
   append in the transaction's buffer (#294's `BufferedWrite::Append`).
-- `map`, `fold` and `select` read any member of a table type, including a
+- `map` and `fold` read any member of a table type, including a
   def. Remove the separate table sort in name resolution (`resolve_table`,
   `ExpectedSort::Table`) and the separate `tables` set in the graphs.
 - Existing table programs and tests keep working; "expected table" errors
@@ -537,7 +537,7 @@ come before T2's tests of defs over a migrated table.
 Evidence: a new table, empty and initialized; a table re-declared with
 `= t`; a schema migration with `map`; a re-declaration without an
 initializer, which leaves the table empty; and, through H1/H2, retained
-`fold`, `select`, `map` and `insert` users across a schema change and
+`fold`, `map` and `insert` users across a schema change and
 table-to-def and table-to-var changes.
 
 ### K. Statements in atomic blocks (#297)
@@ -556,7 +556,7 @@ which E2 refuses until T2; land that test with or after T2.
 ### J. Remote participation (#180, and #267 across nodes)
 
 Designed with #191 alongside #28, built after #213. #286 (serializing tables,
-`fold`, `select`, `map`, actions and lambdas in remote updates) is a
+`fold`, `map`, actions and lambdas in remote updates) is a
 prerequisite for updates that carry those forms to another node. Today an
 update reaches another node as source text (`format_update_source`), which is
 parsed again there, and the receiving node merges it into its stored AST
@@ -659,7 +659,7 @@ static checks and runtime where both apply.
 - Top-level statements before and after an update.
 - Tables: a new table, empty and initialized; re-declared with `= t`, with a
   `map` migration, and without an initializer; schema changes against
-  retained `fold`, `select`, `map` and `insert` users; table-to-def and
+  retained `fold`, `map` and `insert` users; table-to-def and
   table-to-var changes; and, with #297, rows migrated by `let` and `insert` in
   one atomic block.
 - CLI startup (initializers run once), local imports, peer imports, runtime

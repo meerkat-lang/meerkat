@@ -562,7 +562,7 @@ fn test_html_expression() {
     assert!(res.is_ok())
 }
 
-/// Verify select and table placeholders type check
+/// Verify table placeholders type check
 #[test]
 fn test_placeholder_expressions() {
     let mut classes = Env::new(None);
@@ -570,27 +570,14 @@ fn test_placeholder_expressions() {
     let name_s = interner.insert("s");
     let program = vec![Stmt::Service {
         name: name_s,
-        decls: vec![
-            Decl::VarDecl {
-                name: interner.insert("sel"),
-                ty: Some(Type::List(Box::new(Type::Unit))),
-                val: Expr::Select {
-                    table_name: interner.insert("t"),
-                    column_names: vec![],
-                    where_clause: Box::new(Expr::Literal {
-                        val: Value::Bool { val: true },
-                    }),
-                },
+        decls: vec![Decl::VarDecl {
+            name: interner.insert("tab"),
+            ty: Some(Type::Unit),
+            val: Expr::Table {
+                schema: vec![],
+                records: vec![],
             },
-            Decl::VarDecl {
-                name: interner.insert("tab"),
-                ty: Some(Type::Unit),
-                val: Expr::Table {
-                    schema: vec![],
-                    records: vec![],
-                },
-            },
-        ],
+        }],
     }];
     let res = check(&program, &mut classes);
     assert!(res.is_ok())

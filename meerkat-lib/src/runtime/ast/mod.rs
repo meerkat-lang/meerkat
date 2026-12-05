@@ -223,12 +223,6 @@ pub enum Expr {
         service: Symbol,
         member: Symbol,
     },
-    Select {
-        table_name: Symbol,
-        column_names: Vec<Symbol>,
-        where_clause: Box<Expr>,
-    },
-
     Table {
         // TODO: remove this, we should just have `Record`s and `Tuple`s
         schema: Vec<Field>,
@@ -288,7 +282,6 @@ impl Expr {
             }
             Expr::Html(template) => template.embedded_exprs().collect(),
             Expr::Action(stmts) => stmts.iter().flat_map(ActionStmt::exprs).collect(),
-            Expr::Select { where_clause, .. } => vec![where_clause],
             Expr::Map {
                 where_clause, body, ..
             } => vec![where_clause, body],
@@ -557,7 +550,6 @@ impl Display for Expr {
                 service: service_name,
                 member: member_name,
             } => write!(f, "{:?}.{:?}", service_name, member_name),
-            Expr::Select { where_clause, .. } => write!(f, "{}", where_clause),
             Expr::Table { records, .. } => {
                 write!(f, "[",)?;
                 for (i, record) in records.iter().enumerate() {

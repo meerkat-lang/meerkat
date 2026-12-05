@@ -227,9 +227,9 @@ fn test_integration_update_unbound_errors() {
     );
 }
 
-/// Verify that select expressions validate their table name
+/// `select` was removed in favor of `map`, so the old syntax no longer parses
 #[test]
-fn test_integration_select_expr() {
+fn test_integration_select_is_not_syntax() {
     let mut interner = Interner::new();
     let input = "
         service s1 {
@@ -240,11 +240,7 @@ fn test_integration_select_expr() {
             pub def get = select id, name from t1 where true;
         }
     ";
-    let parse_result = parse_string(input, &mut interner);
-    assert!(parse_result.is_ok());
-    let mut stmts = parse_result.unwrap();
-    let res = resolve(&mut stmts);
-    assert!(res.is_ok());
+    assert!(parse_string(input, &mut interner).is_err());
 }
 
 /// Verify that fold expressions validate their table name

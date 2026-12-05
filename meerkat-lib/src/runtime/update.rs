@@ -593,7 +593,6 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             interner.get(*service_name),
             interner.get(*member_name)
         ),
-        Expr::Select { where_clause, .. } => format_expr(where_clause, interner),
         Expr::Table { records, .. } => {
             let records_str: Vec<String> = records
                 .iter()

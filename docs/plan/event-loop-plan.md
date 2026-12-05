@@ -32,10 +32,20 @@ execution interleaving, successful read-backs into running transactions,
 the native driver in a `LocalSet`; #213 adds suspended local tasks. Do not
 change the evaluator into a state machine for #28.
 
-Task 12 is merged. #306's dynamic propagation is independent. PR #283 is
-still open as of this plan; coordinate the CLI slice with its author and
-rebase on its final behavior if it lands first. #28 does not require its
-particular polling implementation.
+Task 12 is merged. #306's dynamic propagation is independent. Slice E carries
+forward #283's interactive/watch behavior and channel-based logging, and #211's
+REPL duplicate-declaration guard. Credit: João Costa Seco (#211, commits carried
+by #283) and Matthew Milunic (#283). The shared runtime supplies dispatch and
+watch rechecks, including recomputed local defs (#125); no frontend poll loop
+is retained. A watch that reads a remote service, directly or through a
+function, is refused when it tries the read, before any RPC, with guidance to
+watch a local def, whose existing subscription supplies changes. Watches
+therefore never wait on the network. Until #213, deliveries that the
+restricted RPC pump handles while a command awaits a reply do not trigger
+watch checks: their changes show once the command finishes, and a change
+undone within that wait is not shown. Once #213 removes the pump, the loop
+handles those deliveries and checks watches after each one. Watching remote values
+through value propagation is #317.
 
 ## What the current code requires
 
@@ -157,8 +167,10 @@ only its session identity and result destination; there is no table of
 parked attempts. The running attempt is checked out into the existing
 `RunningTransaction`, registered by id; keep the running registry and
 nested reservation hand-back. Slice B provides the shared command entry point;
-slice E moves frontend and server bootstrap callers onto it. Until then,
-`init_server_services` still runs before the runtime takes over reception.
+slice E moved frontend and server bootstrap callers onto it: `Runtime::bootstrap`
+runs commands through the same private entry point, with the runtime already
+receiving, before `run`. Bootstrap consumes and returns the runtime so cancelling
+it cannot leave a reusable, partially initialized manager.
 Embedders drive the owning `Runtime::run` future and submit through its handle.
 Timing out a `CommandReply` does not cancel execution; cancelling the driver
 itself interrupts transactions and their cleanup.
@@ -230,15 +242,27 @@ held phase. Maintenance is also serviced during nested RPC waits.
 ### 6. Frontends and shutdown
 
 Slice E implements the shutdown contract below. Slice B's `RuntimeHandle::stop`
-only stops dispatch at a command boundary and rejects unstarted commands; it is
-for callers whose peers have finished their protocol work, not server shutdown.
-It must neither abort a participant awaiting its originator's decision nor
-cancel queued outbound replies. The swarm retains its existing detached
-lifetime until E adds protocol draining and network teardown; B stops only its
-inbox forwarder. Returning from B's `run` does not guarantee send
-completion; the caller's executor must keep running. E must cover parked
-participants, deferred requests,
-and sends still queued, dialing or writing before releasing network resources.
+only stopped dispatch at a command boundary and rejected unstarted commands.
+After E it shuts down: it rejects commands, closes session outputs, and drains
+participant transactions awaiting their originators' decisions, parked and
+deferred requests, and held updates, for up to `REPLY_TIMEOUT`. This absolute
+deadline also bounds nested RPC waits and is not extended by keepalives.
+Meanwhile it serves only what peers are owed: replies, deliveries, decisions,
+and requests of transactions already pending or running. A request that would
+start new work (a new transaction, a code update or a source request) is
+refused, and a new subscription is dropped. At the deadline the runtime
+answers held code updates as at their own deadlines (success if the first
+values have arrived, else the committed-without-first-values error) and
+refuses requests still parked. A participant transaction still awaiting its
+originator's decision is dropped unresolved: the node forwards no abort, so
+locks it took on other nodes stay held and the originator's decision goes
+unanswered. Aborting and forwarding instead could leave a transaction partly
+committed if the originator commits; the policy belongs with #191. Dropping the network actor then lets
+the swarm finish queued sends and gracefully close connections, within a further
+`REPLY_TIMEOUT`; at that deadline it drops stalled streams. Stream futures belong
+to the swarm loop, so they cannot outlive it. `run` waits for network closure.
+Stop is ordered in the inbox: commands ahead of it finish, and those behind it
+are rejected. Enqueueing Stop does not immediately stop admission.
 
 Keep rustyline/history/prompt handling on a dedicated input thread. Send raw
 input to the runtime so interning, parsing and execution have one owner. Return
@@ -256,14 +280,20 @@ subject to the suspension design's transaction and session ordering rules.
 Until W lands, retain compatibility with the existing browser adapter through
 the shared library's entry points; closing #28 does not remove that adapter.
 
-Define EOF and shutdown explicitly: EOF exits a client REPL; on an interactive
-server it detaches input and leaves the server running. Ctrl-C at an idle
-prompt clears partial input as today; server termination requests stop new
-work and drain current protocol work rather than cancelling its future.
-Queued commands that have not started can be removed with one terminal
-result each. Finish in-flight cleanup/commit paths before normal
-shutdown; do not claim recovery from a forced process exit. Record a separate
-decision if existing CLI signal conventions require different behavior.
+EOF exits a client REPL; on an interactive server it detaches input and leaves
+the server running. Input errors produce a failing client exit status; servers
+report them and detach input. Prompt completion bypasses terminal printing, so
+rustyline's bounded printer queue cannot block the next read. Logs use the same
+terminal output worker, with stderr fallback before and after the editor and
+when input is piped. Accepted output drains on normal client shutdown, except
+that rustyline may discard a line queued just as Ctrl-D closes the editor.
+
+On Unix, rustyline disables terminal SIGINT while editing: Ctrl-C clears the
+partial input even on an interactive server. Outside the editor, Ctrl-C, or
+SIGTERM, requests Stop, so a server or watching client drains as above; a
+second signal exits at once. EOF, explicit runtime Stop,
+and a client that finishes its file use the shutdown contract above; forced
+process exit does not promise cleanup.
 
 Slice B's current-thread transport tests establish that libp2p works with the
 native executor inside a `LocalSet`; they do not exercise suspended local action
@@ -388,8 +418,8 @@ to the change. No need to run these suites for this documentation-only plan.
   Do not gate #213 on a speculative facade or call that conversion mechanical.
   #306's step 1 also touches `eval_with_inputs`; coordinate overlapping edits
   with short rebases rather than making either whole task depend on the other.
-- **Before slice E:** decide #283 (waiting on its author since Nov 23): land
-  it, or close it in favor of E. Coordinate/rebase #219's REPL parsing changes;
+- **Slice E supersedes #283/#211:** preserve their behavior and attribution as
+  described above. Coordinate/rebase #219's REPL parsing changes;
   landing #219 is not required for E's server/input behavior.
 - **Sequential code updates:** slice D does not restructure update execution,
   so it needs no ordering against E2; coordinate shared completion APIs.

@@ -990,7 +990,7 @@ async fn test_network_actor_preserves_peer_id_on_message_received() {
     let file_str = file_path.to_str().unwrap();
 
     let identity = libp2p::identity::Keypair::generate_ed25519();
-    let (opt_net, _, _) = node
+    let (opt_net, _) = node
         .on_node_startup(file_str, remote_map, Some(identity))
         .await
         .expect("on_node_startup succeeds");
@@ -1244,4 +1244,145 @@ async fn test_listen_rejects_an_ipv6_port_another_node_listens_on() {
         first_addr.0,
         reply
     );
+}
+
+/// Events a node receives while bootstrap resolves its imports, other than
+/// the import traffic itself, stay queued on its network for whoever receives
+/// next, normally the `Manager`: in order, and exactly once
+#[tokio::test(flavor = "multi_thread")]
+async fn test_events_received_during_import_resolution_reach_the_next_receiver() {
+    use meerkat_lib::runtime::node::Node;
+    use std::collections::HashMap;
+
+    let dir_remote = unique_test_dir("requeue_remote_dir");
+    std::fs::write(
+        dir_remote.join("RemoteSvc.mkt"),
+        "service RemoteSvc {\n    pub def val = 42;\n}",
+    )
+    .unwrap();
+    let mut server = NetworkActor::new(NodeType::Server).await.unwrap();
+    let NetworkReply::ListenSuccess { addr } = server
+        .handle_command(NetworkCommand::Listen {
+            addr: Address::new("/ip4/127.0.0.1/tcp/0"),
+        })
+        .await
+    else {
+        panic!("listen failed")
+    };
+    let server_addr = format!("{}/p2p/{}", addr.0, server.local_peer_id());
+    tokio::spawn(async move {
+        while let Some(event) = server.event_rx.recv().await {
+            if let NetworkEvent::MessageReceived {
+                msg:
+                    MeerkatMessage::ServiceCodeRequest {
+                        request_id,
+                        path,
+                        reply_to,
+                    },
+                ..
+            } = event
+            {
+                let response = codec::serve_service_code(request_id, path, &reply_to, &dir_remote);
+                let _ = server
+                    .handle_command(NetworkCommand::SendMessage {
+                        addr: Address::new(&reply_to),
+                        msg: response,
+                    })
+                    .await;
+            }
+        }
+    });
+
+    let mut client = NetworkActor::new(NodeType::Server).await.unwrap();
+    let NetworkReply::ListenSuccess { addr } = client
+        .handle_command(NetworkCommand::Listen {
+            addr: Address::new("/ip4/127.0.0.1/tcp/0"),
+        })
+        .await
+    else {
+        panic!("listen failed")
+    };
+    let client_addr = format!("{}/p2p/{}", addr.0, client.local_peer_id());
+    // Two requests from a peer, queued ahead of any import traffic, so import
+    // resolution receives them first
+    let (inject, inbox) = tokio::sync::mpsc::unbounded_channel();
+    let mut received = std::mem::replace(&mut client.event_rx, inbox);
+    let forward = inject.clone();
+    tokio::spawn(async move {
+        while let Some(event) = received.recv().await {
+            if forward.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    let lookup = |request_id| NetworkEvent::MessageReceived {
+        peer: "peer".into(),
+        msg: MeerkatMessage::LookupRequest {
+            request_id,
+            service: "MainSvc".into(),
+            member: "res".into(),
+            reply_to: "peer".into(),
+            txn_id: None,
+        },
+    };
+    inject.send(lookup(1)).unwrap();
+    inject.send(lookup(2)).unwrap();
+
+    let dir_local = unique_test_dir("requeue_local_dir");
+    let main_file = dir_local.join("main.mkt");
+    std::fs::write(
+        &main_file,
+        "import RemoteSvc\nservice MainSvc {\n    pub def res = RemoteSvc.val;\n}",
+    )
+    .unwrap();
+    let remote_url_map = HashMap::from([("RemoteSvc".to_string(), server_addr)]);
+    let mut node = Node::new();
+    node.resolve_imports_with_net(
+        main_file.to_str().unwrap(),
+        remote_url_map,
+        Some(&mut client),
+        Some(&client_addr),
+    )
+    .await
+    .expect("imports resolve");
+
+    let mut requests = Vec::new();
+    while let Ok(Some(event)) =
+        tokio::time::timeout(Duration::from_millis(200), client.recv_event()).await
+    {
+        if let NetworkEvent::MessageReceived {
+            msg: MeerkatMessage::LookupRequest { request_id, .. },
+            ..
+        } = event
+        {
+            requests.push(request_id);
+        }
+    }
+    assert_eq!(requests, vec![1, 2]);
+}
+
+/// Events handed back to a network actor are received again first, in their
+/// own order, ahead of events still queued from an earlier hand-back
+#[tokio::test(flavor = "multi_thread")]
+async fn test_requeued_events_come_back_first_in_order() {
+    let mut net = NetworkActor::new(NodeType::Server).await.unwrap();
+    let event = |n: u64| NetworkEvent::MessageReceived {
+        peer: "peer".into(),
+        msg: MeerkatMessage::WaitParked { request_id: n },
+    };
+    let id = |event: Option<NetworkEvent>| match event {
+        Some(NetworkEvent::MessageReceived {
+            msg: MeerkatMessage::WaitParked { request_id },
+            ..
+        }) => request_id,
+        other => panic!("unexpected {other:?}"),
+    };
+    net.requeue([event(1), event(2)]);
+    assert_eq!(id(net.recv_event().await), 1);
+    net.requeue([event(0), event(1)]);
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        order.push(id(net.recv_event().await));
+    }
+    assert_eq!(order, vec![0, 1, 2]);
 }

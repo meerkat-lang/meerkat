@@ -125,6 +125,14 @@ impl VarLock {
         VarLock::Unlocked
     }
 
+    pub(crate) fn is_held_by(&self, txn_id: &TxnId) -> bool {
+        match self {
+            VarLock::Unlocked => false,
+            VarLock::ReadLocked(readers) => readers.contains(txn_id),
+            VarLock::WriteLocked(writer) => writer == txn_id,
+        }
+    }
+
     /// Try to acquire a read lock, succeeding unless write-locked
     pub fn try_read(&mut self, txn_id: &TxnId) -> bool {
         match self {
@@ -261,6 +269,43 @@ impl VarState {
     }
 }
 
+/// A transaction can replace a value, or append rows to the table it locked.
+/// The latter keeps the committed rows in place until commit.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BufferedWrite {
+    Set(Value),
+    Append(Vec<Value>),
+}
+
+impl BufferedWrite {
+    /// The value a reader in this transaction observes.
+    pub fn read(&self, committed: &Value) -> Value {
+        match self {
+            Self::Set(value) => value.clone(),
+            Self::Append(rows) => {
+                let Value::List { vals } = committed else {
+                    unreachable!("appended rows require a locked table");
+                };
+                Value::List {
+                    vals: vals.iter().chain(rows).cloned().collect(),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn apply(self, committed: &mut Value) {
+        match self {
+            Self::Set(value) => *committed = value,
+            Self::Append(rows) => {
+                let Value::List { vals } = committed else {
+                    unreachable!("appended rows require a locked table");
+                };
+                vals.extend(rows);
+            }
+        }
+    }
+}
+
 /// Per-transaction state represented by `Transaction`
 ///
 /// Owned by the code executing a transaction and passed around
@@ -276,13 +321,19 @@ pub struct Transaction {
     pub locked: HashSet<(ServiceNetId, Symbol)>,
     /// Services this transaction currently holds a whole-service lock on
     pub service_locked: HashSet<ServiceNetId>,
-    /// Read snapshots keyed by (service, member). Local reads reuse the pair.
-    /// Initialization also records remote pairs without skipping later RPCs.
+    /// Read snapshots of vars keyed by (service, member). Local reads reuse the
+    /// pair. Initialization also records remote pairs without skipping later
+    /// RPCs. The commit stamp joins their clocks.
     pub read_cache: HashMap<(ServiceNetId, Symbol), ReadEntry>,
+    /// The defs computed on read, memoised until something they were computed
+    /// from may change: a local write to an input, a composed action, or the
+    /// transaction's return to a participant. Not part of the commit stamp:
+    /// what each was computed from is recorded on its own
+    pub(crate) computed: HashMap<(ServiceNetId, Symbol), ReadEntry>,
     /// Values written by this transaction, keyed by (service, variable),
     /// buffered and applied only on successful commit (so a failed
     /// transaction leaves no partial writes)
-    pub written: HashMap<(ServiceNetId, Symbol), Value>,
+    pub written: HashMap<(ServiceNetId, Symbol), BufferedWrite>,
     /// Remote nodes that joined this transaction (executed a composed action
     /// under this `id` and are holding locks or buffered writes until commit or abort)
     pub participants: HashSet<Address>,
@@ -307,6 +358,17 @@ pub struct Transaction {
     /// takes. A park rewinds it, so a replayed dispatch lands on the position
     /// the first attempt recorded
     pub composed_seq: u64,
+    /// The defs being computed on read, innermost last: a def already here is
+    /// a cycle. Kept per transaction, not on the `Manager`: while one
+    /// transaction awaits a remote read, another may compute the same def
+    pub(crate) computing: Vec<Computing>,
+}
+
+/// A def being computed on read, with the pair each member read returned
+#[derive(Debug)]
+pub(crate) struct Computing {
+    pub(crate) def: (Symbol, Symbol),
+    pub(crate) reads: HashMap<(Symbol, Symbol), ReadEntry>,
 }
 
 /// A composed action that completed under a transaction: where it was sent,
@@ -326,12 +388,14 @@ impl Transaction {
             locked: HashSet::new(),
             service_locked: HashSet::new(),
             read_cache: HashMap::new(),
+            computed: HashMap::new(),
             written: HashMap::new(),
             participants: HashSet::new(),
             participant_history: VClock::new(),
             participant_writes: HashSet::new(),
             composed_done: HashMap::new(),
             composed_seq: 0,
+            computing: Vec::new(),
         }
     }
 }

@@ -47,6 +47,9 @@ here.
 
 - `cascade_lock_wait` (in `scripts/test_mkn.py`): fails about once in 30–40
   runs with "Timeout waiting for lock response from Node A". #244.
+- `diamond_topology` (in `scripts/test_mkn.py`): server B occasionally exits
+  at startup with "Timeout waiting for remote lookup of 'D.get_active'" or
+  "Timeout waiting for commit acknowledgement". #313.
 
 List all known flaky tests with `gh issue list --label flaky`.
 

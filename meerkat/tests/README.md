@@ -18,12 +18,22 @@ across separate network nodes. A transaction starting in one service can run
 an action defined in another service atomically; commit and abort coordinate
 across all participating nodes.
 
-**Transaction boundaries in `@test`.** As of PR #201 an `@test` block is not
-itself a transaction. Each `do` in the block runs in its own transaction and
-commits before the next statement, while a `do` nested inside an action that is
-already in a transaction joins that one. So a composed action is still atomic
-end to end, but an assertion written at the `@test` level runs *after* the
-preceding `do` has committed and cannot roll it back.
+**Transaction boundaries in `@test` and the REPL.** Each top-level action
+statement commits in its own transaction. A `for` loop runs all iterations and
+nested `do` actions in that transaction. A failing assertion in the loop
+discards its buffered writes. Earlier top-level statements stay committed.
+Within the loop, reads of a written variable see its buffered value, and so
+does a `def` computed from it: inside a transaction a def is computed on read
+from the transaction's view, while a `watch` shows the value propagated after
+commit. A def on another node that reads back into the node running the
+transaction fails at once with an error naming the transaction, until
+suspendable execution (#213) can serve the read.
+
+Each `@test` block and each REPL session keeps its own vector clock. A later
+write carries the versions observed or written by earlier successful statements
+in that session. For example, in `let t = s.d; x = t + 1;`, the write to `x`
+carries the history of the read of `s.d`. An `@test` entered at the REPL starts
+a fresh block, and background `watch` evaluations leave the session clock alone.
 
 ## Local (single process)
 
@@ -153,11 +163,9 @@ read-then-write lock upgrade, nested do, and no partial writes on failure
 
 Read-your-own-writes inside a transaction (a def read after a write it depends
 on sees the new value, `var`s stay non-reactive, a failed recompute aborts the
-transaction) is specified by its own suite. The `var` test runs normally; the
-others are ignored until compute-on-read lands (tasks/12-compute-on-read.md),
-and `--ignored` runs them and shows the current gaps:
+transaction) is specified by its own suite (tasks/12-compute-on-read.md):
 
-    cargo test --test txn_reactivity_test -- --ignored
+    cargo test --test txn_reactivity_test
 
 Commit ordering for a node in the middle of a chain -- it must commit the nodes
 it composed onto before recomputing its own derived members from them -- is

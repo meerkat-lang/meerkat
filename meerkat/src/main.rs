@@ -3,19 +3,23 @@ mod repl;
 use clap::Parser;
 use meerkat_lib::net::types::NodeType;
 use meerkat_lib::net::NetworkActor;
-use meerkat_lib::net::{
-    codec, Address, MeerkatMessage, NetworkCommand, NetworkEvent, NetworkReply, ServiceNetId,
-};
-use meerkat_lib::runtime::ast::{AstPrinter, Stmt};
+use meerkat_lib::net::{Address, NetworkCommand, NetworkReply};
+use meerkat_lib::runtime::ast::{AstPrinter, Expr, Stmt};
+use meerkat_lib::runtime::driver::{Command, Output, Runtime, RuntimeHandle};
 use meerkat_lib::runtime::interner::Symbol;
+use meerkat_lib::runtime::interpreter::EvalError;
 #[cfg(test)]
 use meerkat_lib::runtime::parser;
 use meerkat_lib::runtime::{Manager, Node};
+use repl::CONSOLE;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use tokio::sync::mpsc;
 
 #[cfg(debug_assertions)]
 use meerkat_lib::net::types::LockGroup;
+#[cfg(debug_assertions)]
+use meerkat_lib::net::MeerkatMessage;
 #[cfg(debug_assertions)]
 use meerkat_lib::runtime::interner::Interner;
 #[cfg(debug_assertions)]
@@ -119,6 +123,12 @@ struct Args {
     #[arg(long = "watch", default_value_t = false)]
     watch: bool,
 
+    /// Read REPL input after starting the input file. A server keeps serving
+    /// while a line is partly typed, and after input ends; a client exits
+    /// when input ends
+    #[arg(long = "interactive", default_value_t = false)]
+    interactive: bool,
+
     /// Run lock group cascade test client (debug builds only).
     /// Accepts a test case name; requires -i flags to resolve
     /// remote service addresses.
@@ -144,10 +154,17 @@ fn remote_url_map(import_urls: &[String]) -> HashMap<String, String> {
         .collect()
 }
 
-#[tokio::main]
-pub async fn main() -> Result<(), Box<dyn Error>> {
+pub fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
+    // One thread runs the runtime and the swarm; REPL input blocks on a
+    // thread of its own
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(tokio::task::LocalSet::new().run_until(run(args)))
+}
 
+async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     // Intercept normal node execution to run the transitive
     // lock-group test client. Only compiled in debug builds;
     // the flag does not exist in release binaries.
@@ -163,6 +180,7 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
     };
     env_logger::Builder::from_default_env()
         .filter_level(log_level)
+        .target(env_logger::Target::Pipe(Box::new(repl::LogWriter)))
         .init();
 
     let mut remote_url_map = remote_url_map(&args.import_urls);
@@ -187,34 +205,19 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
             let mut opt_server_addr: Option<String> = None;
 
             if args.server {
-                let identity_keypair = match args.identity.as_ref() {
-                    Some(path) => Some(load_or_create_identity(path)?),
-                    None => None,
-                };
-                let mut net =
-                    NetworkActor::new_with_identity(NodeType::Server, identity_keypair).await?;
-                let listen_ip = if args.local { "127.0.0.1" } else { "0.0.0.0" };
-                let listen_addr = Address::new(format!("/ip4/{}/tcp/{}", listen_ip, args.port));
-                let reply = net
-                    .handle_command(NetworkCommand::Listen { addr: listen_addr })
-                    .await;
-                let actual_addr = listen_success_addr(reply)?;
-
-                let dummy_manager = Manager::new(node.interner.clone());
-                let node_ip = if args.local {
-                    "127.0.0.1".to_string()
-                } else {
-                    dummy_manager.get_node_ip()
-                };
-                let peer_id = net.local_peer_id();
-                let actual_addr_str = actual_addr
-                    .0
-                    .replace("0.0.0.0", &node_ip)
-                    .replace("127.0.0.1", &node_ip);
-                let full_addr = format!("{}/p2p/{}", actual_addr_str, peer_id);
-
+                // #151: a persistent identity keeps the Peer ID stable
+                let identity = args
+                    .identity
+                    .as_deref()
+                    .map(load_or_create_identity)
+                    .transpose()?;
+                let mut net = NetworkActor::new_with_identity(NodeType::Server, identity).await?;
+                let mut probe = Manager::default();
+                probe.local = args.local;
+                let listen_addr = format!("/ip4/{}/tcp/{}", listen_ip(args.local), args.port);
+                let node_ip = probe.get_node_ip();
+                opt_server_addr = Some(listen(&mut net, listen_addr, &node_ip).await?);
                 opt_server_net = Some(net);
-                opt_server_addr = Some(full_addr);
             }
 
             // Perform static validation checks on the parsed program
@@ -249,28 +252,24 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
                 return Ok(());
             }
 
-            if args.server {
-                let server_net = opt_server_net
-                    .expect("Server network should be initialized when args.server is true");
-                let server_addr = opt_server_addr
-                    .expect("Server address should be initialized when args.server is true");
-
-                run_server(
-                    node,
-                    prog,
-                    file,
-                    remote_url_map,
-                    ServerConfig {
+            match (opt_server_net, opt_server_addr) {
+                (Some(net), Some(full_addr)) => {
+                    let config = ServerConfig {
                         port: args.port,
                         ws_port: args.ws_port,
                         local: args.local,
-                        identity: args.identity,
-                    },
-                    Some((server_net, server_addr)),
-                )
-                .await
-            } else {
-                run_client(node, prog, remote_url_map, args.local, args.watch).await
+                        interactive: args.interactive,
+                    };
+                    run_server(node, prog, file, remote_url_map, config, net, full_addr).await
+                }
+                _ => {
+                    let client = ClientConfig {
+                        local: args.local,
+                        watch: args.watch,
+                        interactive: args.interactive,
+                    };
+                    run_client(node, prog, remote_url_map, client).await
+                }
             }
         }
         None => {
@@ -281,9 +280,57 @@ pub async fn main() -> Result<(), Box<dyn Error>> {
             }
             let mut manager = node.start();
             manager.local = args.local;
-            repl::run_repl(manager, remote_url_map).await
+            if !remote_url_map.is_empty() {
+                connect(&mut manager).await?;
+            }
+            let mut runtime = Runtime::new(manager).with_import_urls(remote_url_map);
+            let outputs = runtime.attach(CONSOLE);
+            serve(runtime, outputs, true, true, None).await?;
+            Ok(())
         }
     }
+}
+
+fn listen_ip(local: bool) -> &'static str {
+    if local {
+        "127.0.0.1"
+    } else {
+        "0.0.0.0"
+    }
+}
+
+/// Listen on `addr`, returning the address peers dial to reach it there:
+/// with `node_ip` in place of a loopback or unspecified IP, and the Peer ID
+async fn listen(
+    net: &mut NetworkActor,
+    addr: String,
+    node_ip: &str,
+) -> Result<String, Box<dyn Error>> {
+    let reply = net
+        .handle_command(NetworkCommand::Listen {
+            addr: Address::new(addr),
+        })
+        .await;
+    let actual = listen_success_addr(reply)?
+        .0
+        .replace("0.0.0.0", node_ip)
+        .replace("127.0.0.1", node_ip);
+    Ok(format!("{}/p2p/{}", actual, net.local_peer_id()))
+}
+
+/// Give a client a network listening on an ephemeral port, so that peers can
+/// answer it and send it updates
+async fn connect(manager: &mut Manager) -> Result<(), Box<dyn Error>> {
+    let mut net = NetworkActor::new(NodeType::Server)
+        .await
+        .map_err(|e| format!("Network error: {}", e))?;
+    let addr = format!("/ip4/{}/tcp/0", listen_ip(manager.local));
+    let address = listen(&mut net, addr, &manager.get_node_ip()).await?;
+    manager.network = Some(net);
+    // A canonical address keeps service identities stable for the life of
+    // the process
+    manager.set_local_address(address);
+    Ok(())
 }
 
 fn listen_success_addr(reply: NetworkReply) -> Result<Address, Box<dyn Error>> {
@@ -302,44 +349,83 @@ struct ServerConfig {
     port: u16,
     ws_port: Option<u16>,
     local: bool,
-    identity: Option<std::path::PathBuf>,
+    interactive: bool,
 }
 
-/// Populate a server `Manager` with the program's services: the unified AST,
-/// the configured remote services and the locally resolved imports, then the
-/// services this program declares itself, in program order.
+struct ClientConfig {
+    local: bool,
+    watch: bool,
+    interactive: bool,
+}
+
+/// Start a program through the runtime's command entry point: install it
+/// with everything it imports, register the `-i` remotes, instantiate the
+/// imports this node runs, then run its declarations and, with `tests`, its
+/// `@test` blocks, in program order.
 ///
-/// Split out of `run_server` so that this sequence can be tested without
-/// standing up a network or entering the event loop. It is the part of server
-/// startup that has no network dependency of its own -- the caller wires the
-/// network into `manager` first, because instantiating a service may issue a
-/// remote lookup.
+/// Its own function so that startup can be tested without standing up a
+/// network or serving. Attach the network to `runtime` first: instantiating a
+/// service may issue a remote lookup.
 ///
 /// `full_ast` is the dependency-ordered AST of this program plus everything it
 /// imports, and must be kept distinct from `prog`. Server mode once passed the
 /// program alone whenever any `-i` flag was present, which silently dropped
 /// every import and left services that read one failing with `ServiceNotFound`.
 /// `imports` is the part of it this node runs, `Node::local_imports`.
-async fn init_server_services(
-    manager: &mut Manager,
+async fn start_program(
+    mut runtime: Runtime,
     full_ast: Vec<Stmt>,
-    imports: &[Stmt],
+    imports: Vec<Stmt>,
     prog: &[Stmt],
-    remote_url_map: &std::collections::HashMap<String, String>,
-) -> Result<(), Box<dyn Error>> {
-    // `register_and_instantiate_imports` walks this, and runtime updates
-    // against remote services resolve their targets through it.
-    manager.install_unified_ast(full_ast);
-
-    manager
-        .register_and_instantiate_imports(imports, prog, remote_url_map)
+    remote_url_map: HashMap<String, String>,
+    tests: bool,
+) -> Result<Runtime, Box<dyn Error>> {
+    let bootstrap = Command::Imports {
+        ast: full_ast,
+        imports,
+        program: prog.to_vec(),
+        remotes: remote_url_map,
+    };
+    runtime = runtime
+        .bootstrap(CONSOLE, bootstrap)
         .await
         .map_err(|e| format!("Import service error: {}", e))?;
 
+    let mut session = CONSOLE;
     for stmt in prog {
-        manager.run_declaration(stmt).await?;
+        match stmt {
+            Stmt::Service { .. } | Stmt::Update { .. } | Stmt::Atomic { .. } => {
+                let declaration = Command::Declaration(stmt.clone());
+                runtime = runtime
+                    .bootstrap(CONSOLE, declaration)
+                    .await
+                    .map_err(|e| match e {
+                        EvalError::RuntimeError(message) => message,
+                        e => e.to_string(),
+                    })?;
+            }
+            Stmt::Test {
+                service_name,
+                stmts,
+            } if tests => {
+                // A session of its own: the block starts with no bindings
+                // and an empty clock
+                session += 1;
+                let test = Command::Statements {
+                    service: *service_name,
+                    statements: stmts.clone(),
+                };
+                let name = runtime.manager().interner.get(*service_name).to_string();
+                runtime = runtime
+                    .bootstrap(session, test)
+                    .await
+                    .map_err(|e| format!("Test failed in '{}': {}", name, e))?;
+                println!("@test({}) passed", name);
+            }
+            _ => {}
+        }
     }
-    Ok(())
+    Ok(runtime)
 }
 
 /// The services this node advertises a `Service URL` for.
@@ -384,9 +470,10 @@ async fn run_server(
     node: Node,
     prog: Vec<Stmt>,
     input_file: &str,
-    remote_url_map: std::collections::HashMap<String, String>,
+    remote_url_map: HashMap<String, String>,
     config: ServerConfig,
-    pre_init: Option<(NetworkActor, String)>,
+    mut net: NetworkActor,
+    full_addr: String,
 ) -> Result<(), Box<dyn Error>> {
     // #39: the directory the server was started from is the root for serving
     // `.mkt` files: a ServiceCodeRequest names a file by path, which is
@@ -400,39 +487,6 @@ async fn run_server(
     manager.local = config.local;
     manager.served_base_dir = Some(served_base_dir);
 
-    let (mut net, full_addr) = match pre_init {
-        Some(pair) => pair,
-        None => {
-            // #151: when an identity file is configured, load (or create) a
-            // persistent keypair so the Peer ID is stable across restarts.
-            let identity_keypair = match config.identity {
-                Some(ref path) => Some(load_or_create_identity(path)?),
-                None => None,
-            };
-            let mut net =
-                NetworkActor::new_with_identity(NodeType::Server, identity_keypair).await?;
-            let node_ip = manager.get_node_ip();
-            let listen_ip = if config.local { "127.0.0.1" } else { "0.0.0.0" };
-            let listen_addr = Address::new(format!("/ip4/{}/tcp/{}", listen_ip, config.port));
-            let reply = net
-                .handle_command(NetworkCommand::Listen { addr: listen_addr })
-                .await;
-            let actual_addr = listen_success_addr(reply)?;
-
-            let peer_id = net.local_peer_id();
-            // Replace loopback/unspecified with actual node IP
-            let actual_addr_str = actual_addr
-                .0
-                .replace("0.0.0.0", &node_ip)
-                .replace("127.0.0.1", &node_ip);
-            let full_addr = format!("{}/p2p/{}", actual_addr_str, peer_id);
-            (net, full_addr)
-        }
-    };
-
-    let node_ip = manager.get_node_ip();
-    let listen_ip = if config.local { "127.0.0.1" } else { "0.0.0.0" };
-    let peer_id = net.local_peer_id();
     println!("Server listening at: {}", full_addr);
 
     // #39: browser (wasm) clients can only speak WebSocket, so listen on a
@@ -445,18 +499,8 @@ async fn run_server(
             .checked_add(1)
             .ok_or("port 65535 has no room for a default WebSocket port; pass --ws-port")?,
     };
-    let ws_listen_addr = Address::new(format!("/ip4/{}/tcp/{}/ws", listen_ip, ws_port));
-    let ws_reply = net
-        .handle_command(NetworkCommand::Listen {
-            addr: ws_listen_addr,
-        })
-        .await;
-    let actual_ws_addr = listen_success_addr(ws_reply)?;
-    let actual_ws_addr_str = actual_ws_addr
-        .0
-        .replace("0.0.0.0", &node_ip)
-        .replace("127.0.0.1", &node_ip);
-    let ws_full_addr = format!("{}/p2p/{}", actual_ws_addr_str, peer_id);
+    let ws_addr = format!("/ip4/{}/tcp/{}/ws", listen_ip(config.local), ws_port);
+    let ws_full_addr = listen(&mut net, ws_addr, &manager.get_node_ip()).await?;
     println!("Browser clients connect at: {}", ws_full_addr);
 
     // Wire network into manager so server can also do remote lookups
@@ -465,260 +509,154 @@ async fn run_server(
     // the advertised Service URLs below.
     manager.set_local_address(full_addr.clone());
 
-    // Called after the network is wired, so that remote lookups during
-    // service initialization work correctly.
-    init_server_services(
-        &mut manager,
+    // The runtime receives from here on, serving what arrives during service
+    // initialization's remote lookups
+    let mut runtime = Runtime::new(manager);
+    let outputs = runtime.attach(CONSOLE);
+    let runtime = start_program(
+        runtime,
         node.unified_ast,
-        &node.local_imports,
+        node.local_imports,
         &prog,
-        &remote_url_map,
+        remote_url_map,
+        false,
     )
     .await?;
 
-    print_service_urls(&manager, &full_addr);
+    print_service_urls(runtime.manager(), &full_addr);
 
-    println!("Server running, press Ctrl+C to stop...");
+    let ready = "Server running, press Ctrl+C to stop...";
+    serve(runtime, outputs, config.interactive, false, Some(ready)).await?;
+    Ok(())
+}
 
-    let mut last_keepalive = tokio::time::Instant::now();
-    loop {
-        // Wake what is parked on locks released with no dispatcher to hand the
-        // keys to, e.g. by a `LockRequest` served inline while
-        // `send_and_await_reply` pumped events during the last iteration
-        manager.wake_freed().await;
+/// Serve until the runtime stops: with REPL input if `interactive`,
+/// otherwise printing what the console session is shown, such as `--watch`
+/// changes. With `stop_at_end`, the end of REPL input stops the runtime;
+/// otherwise the process serves until it is ended.
+async fn serve(
+    runtime: Runtime,
+    mut outputs: mpsc::UnboundedReceiver<Output>,
+    interactive: bool,
+    stop_at_end: bool,
+    ready: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    // Announce readiness only once a signal would reach the shutdown path
+    stop_on_signal(runtime.handle())?;
+    if let Some(ready) = ready {
+        println!("{ready}");
+    }
+    if interactive {
+        let frontend = repl::run(runtime.handle(), outputs, stop_at_end);
+        let ((), result) = tokio::join!(runtime.run(), frontend);
+        result?;
+    } else {
+        let print = async {
+            while let Some(output) = outputs.recv().await {
+                repl::print(output);
+            }
+        };
+        tokio::join!(runtime.run(), print);
+    }
+    Ok(())
+}
 
-        manager.complete_code_updates().await;
-
-        // Periodically reassure parked waiters (wait-die wait) that they are
-        // still queued, so their reply timeout never fires while we hold them.
-        if last_keepalive.elapsed() >= meerkat_lib::runtime::limits::KEEPALIVE_INTERVAL {
-            manager.keepalive_waiters().await;
-            last_keepalive = tokio::time::Instant::now();
-        }
-        let event = manager.try_recv_event();
-        if let Some(NetworkEvent::MessageReceived { msg, peer }) = event {
-            match msg {
-                MeerkatMessage::UpdateServiceRequest {
-                    request_id,
-                    txn_id,
-                    service_name,
-                    source,
-                    reply_to,
-                } => {
-                    manager
-                        .apply_service_update(
-                            peer,
-                            request_id,
-                            txn_id,
-                            &service_name,
-                            &source,
-                            reply_to,
-                        )
-                        .await;
-                }
-                msg @ (MeerkatMessage::LookupRequest { .. }
-                | MeerkatMessage::ActionRequest { .. }
-                | MeerkatMessage::Commit { .. }
-                | MeerkatMessage::Abort { .. }
-                | MeerkatMessage::LockRequest { .. }
-                | MeerkatMessage::ServiceCodeRequest { .. }) => {
-                    manager.serve_request(msg).await;
-                }
-                // #24: reactive messages are handled inline, never queued
-                msg @ (MeerkatMessage::RequestUpdates { .. } | MeerkatMessage::Update { .. }) => {
-                    manager.serve_reactive(msg).await;
-                }
-                // #39: a client is requesting a .mkt file by path. Validate,
-                // safely resolve the path against the served base directory,
-                // read that file, and reply with its whole source so the client
-                // can process it (services and any imports) through the normal
-                // program-loading path. Returning the requested file (not the
-                // server's own program) lets a client run code distinct from
-                // the server, which is the point of the web client.
-                MeerkatMessage::Ping { .. }
-                | MeerkatMessage::Pong { .. }
-                | MeerkatMessage::Announce { .. }
-                | MeerkatMessage::Transaction { .. }
-                | MeerkatMessage::Propagation { .. }
-                | MeerkatMessage::LookupResponse { .. }
-                | MeerkatMessage::LookupError { .. }
-                | MeerkatMessage::ActionResponse { .. }
-                | MeerkatMessage::CommitResponse { .. }
-                | MeerkatMessage::AbortResponse { .. }
-                // `LockResponse` is a reply routed back to an
-                // originator via the oneshot reply table. It is not
-                // directly handled by a server's message loop.
-                | MeerkatMessage::LockResponse { .. }
-                // #39: code responses are client-bound replies, not seen at the server.
-                | MeerkatMessage::ServiceCodeResponse { .. }
-                | MeerkatMessage::ServiceCodeError { .. }
-                | MeerkatMessage::UpdateServiceResponse { .. }
-                | MeerkatMessage::WaitParked { .. } => {}
+/// Ctrl-C outside the line editor, or SIGTERM, shuts the runtime down as
+/// `Runtime::run` describes, finishing what peers are owed. A second signal
+/// exits at once. The handlers are registered before this returns; while
+/// rustyline is editing, Ctrl-C only clears the line.
+fn stop_on_signal(handle: RuntimeHandle) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    tokio::task::spawn_local(async move {
+        for first in [true, false] {
+            #[cfg(unix)]
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+            if first {
+                eprintln!("Shutting down; press Ctrl+C again to exit now");
+                let _ = handle.stop();
             }
         }
-
-        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-    }
+        std::process::exit(130);
+    });
+    Ok(())
 }
 
 async fn run_client(
     node: Node,
     prog: Vec<Stmt>,
-    remote_url_map: std::collections::HashMap<String, String>,
-    local: bool,
-    watch: bool,
+    remote_url_map: HashMap<String, String>,
+    config: ClientConfig,
 ) -> Result<(), Box<dyn Error>> {
     let mut manager = Manager::new(node.interner);
-    manager.local = local;
-    // Pre-populate unified_ast with the full AST (including remote imports)
-    // so that runtime updates against remote services can successfully find
-    // the target service definitions to patch against and type-check.
-    manager.install_unified_ast(node.unified_ast);
-
-    // Start the network if we have remote imports, or always in watch mode
-    // (watch needs the network to receive change notifications).
-    let mut net: Option<NetworkActor> = None;
-    let mut local_full_addr: Option<String> = None;
-    if watch || !remote_url_map.is_empty() {
-        let mut n = NetworkActor::new(NodeType::Server)
-            .await
-            .map_err(|e| format!("Network error: {}", e))?;
-        let listen_ip = if local { "127.0.0.1" } else { "0.0.0.0" };
-        let listen_addr = Address::new(format!("/ip4/{}/tcp/0", listen_ip));
-        let reply = n
-            .handle_command(NetworkCommand::Listen { addr: listen_addr })
-            .await;
-        let addr = listen_success_addr(reply)?;
-        let node_ip = manager.get_node_ip();
-        let peer_id = n.local_peer_id();
-        let addr_str = if local {
-            addr.0.clone()
-        } else {
-            addr.0
-                .replace("0.0.0.0", &node_ip)
-                .replace("127.0.0.1", &node_ip)
-        };
-        local_full_addr = Some(format!("{}/p2p/{}", addr_str, peer_id));
-        net = Some(n);
+    manager.local = config.local;
+    // Watch mode needs the network to receive change notifications
+    if config.watch || !remote_url_map.is_empty() {
+        connect(&mut manager).await?;
     }
+    let mut runtime = Runtime::new(manager);
+    let outputs = runtime.attach(CONSOLE);
+    // Watch mode only observes; it does not run @test actions
+    let mut runtime = start_program(
+        runtime,
+        node.unified_ast,
+        node.local_imports,
+        &prog,
+        remote_url_map,
+        !config.watch,
+    )
+    .await?;
 
-    // Wire network actor into manager
-    if let Some(n) = net {
-        manager.network = Some(n);
-    }
-    // Record the canonical address (if networked) so service identities are
-    // stable for the life of the process.
-    if let Some(addr) = local_full_addr {
-        manager.set_local_address(addr);
-    }
-
-    // Register the -i remotes and run the imports, before any of this
-    // program's own statements.
-    manager
-        .register_and_instantiate_imports(&node.local_imports, &prog, &remote_url_map)
-        .await
-        .map_err(|e| format!("Import service error: {}", e))?;
-
-    for stmt in &prog {
-        match stmt {
-            Stmt::Service { .. } | Stmt::Update { .. } | Stmt::Atomic { .. } => {
-                manager.run_declaration(stmt).await?;
-            }
-            &Stmt::Test {
-                service_name,
-                ref stmts,
-            } => {
-                // Watch mode only observes; it does not run @test actions.
-                if !watch {
-                    manager
-                        .execute_test_block(service_name, stmts)
-                        .await
-                        .map_err(|e| {
-                            format!(
-                                "Test failed in '{}': {}",
-                                manager.interner.get(service_name),
-                                e
-                            )
-                        })?;
-                    println!("@test({}) passed", manager.interner.get(service_name));
-                }
-            }
-            Stmt::Import { path, .. } => {
-                // Remote services were registered, and local imports
-                // instantiated, before this loop started.
-                let _ = path;
-            }
-            &Stmt::ActionStmt(_) | &Stmt::Connect { .. } | &Stmt::Watch { .. } => {}
+    let mut ready = None;
+    if config.watch {
+        ready = Some("Watching for changes, press Ctrl+C to stop...");
+        for expr in watched(&prog, runtime.manager()) {
+            runtime = runtime.bootstrap(CONSOLE, Command::Watch(expr)).await?;
         }
+    } else if !config.interactive {
+        // Done: shut down, finishing what peers are owed and what was sent
+        runtime.handle().stop()?;
+        runtime.run().await;
+        return Ok(());
     }
+    serve(runtime, outputs, config.interactive, true, ready).await?;
+    Ok(())
+}
 
-    if watch {
-        println!("Watching for changes, press Ctrl+C to stop...");
-        let mut last_keepalive = tokio::time::Instant::now();
-        loop {
-            if last_keepalive.elapsed() >= meerkat_lib::runtime::limits::KEEPALIVE_INTERVAL {
-                manager.keepalive_waiters().await;
-                last_keepalive = tokio::time::Instant::now();
-            }
-            manager.complete_code_updates().await;
-            manager.wake_freed().await;
-            let msg = manager.try_recv_event().and_then(|ev| match ev {
-                NetworkEvent::MessageReceived { msg, .. } => Some(msg),
-                _ => None,
-            });
-            let msg = match msg {
-                Some(msg) => manager.serve_request(msg).await,
-                None => None,
-            };
-            if let Some(MeerkatMessage::Update {
-                listener_service,
-                listener_def,
-                source_service,
-                member,
-                value,
-                clock,
-                sources,
-            }) = msg
-            {
-                if let Ok(parsed) = codec::decode_value(value.clone(), &mut manager.interner) {
-                    println!("[update] {}.{} = {:?}", source_service, member, parsed);
-                }
-                let lid = ServiceNetId(listener_service);
-                // #24: validate + intern wire names through codec; skip on bad
-                // input. The clock's dimension names are interned here too, so
-                // a bad one drops the whole message.
-                let (def_sym, source_sym, member_sym, vclock, sources) = match codec::decode_update(
-                    &listener_def,
-                    &source_service,
-                    &member,
-                    &mut manager.interner,
-                    clock,
-                    sources,
-                ) {
-                    Ok(syms) => syms,
-                    Err(_) => continue,
-                };
-                manager
-                    .handle_update(
-                        lid.clone(),
-                        def_sym,
-                        (source_sym, member_sym),
-                        value,
-                        vclock,
-                        sources,
-                    )
-                    .await;
-                if let Some((_, svc)) = manager.services.iter().find(|(_, s)| s.id == lid) {
-                    if let Some(vs) = svc.vars.get(&def_sym) {
-                        println!("          -> {} = {:?}", listener_def, vs.value);
+/// What `--watch` shows: each def of the program's services, and each of its
+/// `watch` statements
+fn watched(prog: &[Stmt], manager: &Manager) -> Vec<Expr> {
+    let mut watched = Vec::new();
+    for stmt in prog {
+        match stmt {
+            Stmt::Service { name, .. } => {
+                if let Some(service) = manager.services.get(name) {
+                    let mut members: Vec<_> = service.defs.keys().copied().collect();
+                    members.sort_by_key(|member| manager.interner.get(*member));
+                    for member in members {
+                        watched.push(Expr::ServiceAccess {
+                            service: *name,
+                            member,
+                        });
                     }
                 }
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            Stmt::Watch { expr } => watched.push(expr.clone()),
+            _ => {}
         }
     }
-
-    Ok(())
+    watched
 }
 
 /// Lock group cascade integration test client (debug builds only).
@@ -1114,7 +1052,7 @@ mod tests {
     /// locally, not only for the services its own file declares.
     ///
     /// The regression this guards: `run_server` listed the root program while
-    /// `init_server_services` went on creating the imports too, so an
+    /// its startup went on creating the imports too, so an
     /// imported service was served and reachable but never announced.
     /// `scripts/mkn.py` discovers a node's services from those lines alone, so
     /// a topology whose server hosts a service via its own `import` stopped
@@ -1126,14 +1064,10 @@ mod tests {
         let app = interner.insert("app");
         let dep = interner.insert("dep");
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(&mut manager, full, &imports, &prog, &HashMap::new())
-            .await
-            .expect("server startup succeeds");
+        let runtime = started(interner, full, imports, &prog, HashMap::new()).await;
 
         assert_eq!(
-            advertised_services(&manager),
+            advertised_services(runtime.manager()),
             vec![dep, app],
             "both the import and the program's own service are served here, \
              and in dependency order"
@@ -1160,20 +1094,31 @@ mod tests {
         let mut remotes = HashMap::new();
         remotes.insert("dep".to_string(), "/ip4/127.0.0.1/tcp/9000/dep".to_string());
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(&mut manager, full, &[], &prog, &remotes)
-            .await
-            .expect("server startup succeeds");
+        let runtime = started(interner, full, Vec::new(), &prog, remotes).await;
 
         assert_eq!(
-            advertised_services(&manager),
+            advertised_services(runtime.manager()),
             vec![app],
             "a service the peer serves must not be advertised at this node"
         );
     }
 
-    /// Build the three ASTs `init_server_services` takes: the dependency-ordered
+    /// Start `prog` as a server does, without a network
+    async fn started(
+        interner: Interner,
+        full: Vec<Stmt>,
+        imports: Vec<Stmt>,
+        prog: &[Stmt],
+        remotes: HashMap<String, String>,
+    ) -> Runtime {
+        let mut manager = Manager::new(interner);
+        manager.local = true;
+        start_program(Runtime::new(manager), full, imports, prog, remotes, false)
+            .await
+            .expect("server startup succeeds")
+    }
+
+    /// Build the three ASTs `start_program` takes: the dependency-ordered
     /// program-plus-imports AST, the imports this node runs, and the root
     /// program on its own.
     fn server_asts(interner: &mut Interner) -> (Vec<Stmt>, Vec<Stmt>, Vec<Stmt>) {
@@ -1196,29 +1141,19 @@ mod tests {
     /// services in `prog`, so `app`'s read of `dep` failed with
     /// `ServiceNotFound` before the server ever reached its event loop.
     #[tokio::test]
-    async fn init_server_services_instantiates_locally_resolved_imports() {
+    async fn server_startup_instantiates_locally_resolved_imports() {
         let mut interner = Interner::new();
         let (full, imports, prog) = server_asts(&mut interner);
         let app = interner.insert("app");
         let dep = interner.insert("dep");
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(
-            &mut manager,
-            full,
-            &imports,
-            &prog,
-            &std::collections::HashMap::new(),
-        )
-        .await
-        .expect("server startup succeeds");
+        let runtime = started(interner, full, imports, &prog, HashMap::new()).await;
 
         assert!(
-            manager.services.contains_key(&dep),
+            runtime.manager().services.contains_key(&dep),
             "the imported service must be instantiated"
         );
-        assert!(manager.services.contains_key(&app));
+        assert!(runtime.manager().services.contains_key(&app));
     }
 
     /// The same, with an unrelated `-i` flag present.
@@ -1228,22 +1163,18 @@ mod tests {
     /// AST, dropping every import. A flag naming some other service must not
     /// change which services this program brings up.
     #[tokio::test]
-    async fn init_server_services_keeps_imports_when_an_unrelated_remote_is_configured() {
+    async fn server_startup_keeps_imports_when_an_unrelated_remote_is_configured() {
         let mut interner = Interner::new();
         let (full, imports, prog) = server_asts(&mut interner);
         let dep = interner.insert("dep");
 
-        let mut remotes = std::collections::HashMap::new();
+        let mut remotes = HashMap::new();
         remotes.insert("far".to_string(), "/ip4/127.0.0.1/tcp/9000/far".to_string());
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(&mut manager, full, &imports, &prog, &remotes)
-            .await
-            .expect("server startup succeeds");
+        let runtime = started(interner, full, imports, &prog, remotes).await;
 
         assert!(
-            manager.services.contains_key(&dep),
+            runtime.manager().services.contains_key(&dep),
             "an unrelated -i flag must not strip the program's imports"
         );
     }
@@ -1251,7 +1182,7 @@ mod tests {
     /// Server mode runs the program's own startup `update` statements, not
     /// only its `service` declarations
     #[tokio::test]
-    async fn init_server_services_runs_the_programs_startup_updates() {
+    async fn server_startup_runs_the_programs_startup_updates() {
         let mut interner = Interner::new();
         let full = parser::parse_string(
             "service dep { var x = 1; } service app { def y = dep.x + 1; } update app { pub def z = y + 1; }",
@@ -1268,22 +1199,19 @@ mod tests {
         let app = interner.insert("app");
         let z = interner.insert("z");
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(
-            &mut manager,
-            full,
-            &imports,
-            &prog,
-            &std::collections::HashMap::new(),
-        )
-        .await
-        .expect("server startup succeeds");
+        let runtime = started(interner, full, imports, &prog, HashMap::new()).await;
 
         assert_eq!(
-            manager.services[&app].vars[&z].value,
+            runtime.manager().services[&app].vars[&z].value,
             meerkat_lib::ast::Value::Int { val: 3 },
             "the startup update must be applied"
+        );
+        assert!(
+            watched(&prog, runtime.manager()).contains(&Expr::ServiceAccess {
+                service: app,
+                member: z,
+            }),
+            "--watch must include defs introduced by startup updates"
         );
     }
 

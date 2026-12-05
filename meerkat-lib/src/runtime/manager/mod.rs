@@ -1,10 +1,18 @@
+mod running;
+use super::driver::{Event, Inbox};
+use super::interpreter::evaluator::RUNNING_TRANSACTION_PREFIX;
+pub(crate) use running::RunningTransaction;
+use running::RunningTransactions;
+
 use super::ast::{table_decl_in_service, ActionStmt, Decl, Expr, Stmt, Value};
 use super::graphs::{
     analysis::service_declarations,
     effects::{self, Effects},
     uninstallable, ServiceGraphs, Uninstallable,
 };
-use super::interpreter::{eval, execute_seq, EvalContext, EvalError, WAIT_DIE_DISPLAY_PREFIX};
+use super::interpreter::{
+    eval, execute, execute_seq, EvalContext, EvalError, ExecuteEffect, WAIT_DIE_DISPLAY_PREFIX,
+};
 use crate::net::ast::{NetActionStmt, NetValue};
 use crate::net::network_layer::NetworkLayer;
 use crate::net::{
@@ -16,25 +24,26 @@ use crate::runtime::limits::{
     FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_PENDING_UPDATES_PER_PEER, REPLY_TIMEOUT,
 };
 use crate::runtime::txn::{
-    ComposedCall, ReadEntry, Sources, Transaction, TxnId, VClock, VarState, WaitKey,
+    BufferedWrite, ComposedCall, Computing, ReadEntry, Sources, Transaction, TxnId, VClock,
+    VarState, WaitKey,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::mpsc;
 
 /// How many times an originator re-runs a transaction that died or was told
 /// to wait before giving up.
 ///
 /// An originator has no queue to park in, so it waits by retrying (see
-/// `execute_action_with_txn`). That makes this budget the originator's wait
+/// `execute_transaction`). That makes this budget the originator's wait
 /// **timeout** as well: an older transaction -- one wait-die says should win --
 /// is killed after `MAX_WAIT_DIE_RETRIES * WAIT_ON_RETRY_BACKOFF_MS` (200ms)
 /// of backoff, plus however long the attempts themselves take. That includes
 /// aborting each attempt's participants: `send_abort` waits for every
 /// acknowledgement, up to `send_and_await_reply`'s 15-second timeout when one
 /// is lost. The bound is inherent to retrying instead of parking, not a tuning
-/// accident; lifting it needs the background message loop of #28.
+/// accident; lifting it needs suspendable execution (#213).
 pub const MAX_WAIT_DIE_RETRIES: u32 = 10;
 
 /// Pause before re-running a transaction that died (`WaitDieAbort`). A die
@@ -45,9 +54,7 @@ pub const WAIT_DIE_RETRY_BACKOFF_MS: u64 = 2;
 /// wait must give the holder time to commit, so this is longer than a die's.
 pub const WAIT_ON_RETRY_BACKOFF_MS: u64 = 20;
 
-/// Pause between two attempts of a transaction in `execute_action_with_txn`,
-/// and between two checks for a code update's first values in
-/// `await_first_values`.
+/// Pause between two attempts of a transaction in `execute_transaction`.
 ///
 /// Without it all `MAX_WAIT_DIE_RETRIES` attempts run back to back. A
 /// transaction with no participants awaits nothing on the retry path -- there
@@ -57,7 +64,7 @@ pub const WAIT_ON_RETRY_BACKOFF_MS: u64 = 20;
 ///
 /// This is a yield point, not a fix for the case where the only thing that
 /// could release the lock is a message this node cannot receive while inside
-/// the retry loop; that needs the background message loop of #28.
+/// the retry loop; that needs suspendable execution (#213).
 ///
 /// Platform-split like the timeout in `send_and_await_reply`: wasm has no tokio
 /// timer driver in the browser, and `SendWrapper` keeps the (browser-thread
@@ -67,6 +74,81 @@ async fn retry_backoff(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
     #[cfg(target_arch = "wasm32")]
     send_wrapper::SendWrapper::new(gloo_timers::future::TimeoutFuture::new(ms as u32)).await;
+}
+
+/// The clock RPC deadlines and keepalives use: tokio's natively, so tests can
+/// pause it, and the browser's on wasm, which has no tokio timer driver
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type TimerInstant = tokio::time::Instant;
+#[cfg(target_arch = "wasm32")]
+pub(crate) type TimerInstant = web_time::Instant;
+
+pub(crate) async fn sleep_until(at: TimerInstant) {
+    // An already expired deadline must be ready on its first poll, even before
+    // the executor's timer driver has advanced. This also avoids browser callbacks
+    // for passed deadlines when select recreates the timer.
+    if TimerInstant::now() >= at {
+        return;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    tokio::time::sleep_until(at).await;
+    // #39: SendWrapper makes the browser-thread-only timer `Send`, for the
+    // Send-bounded eval path. Safe: wasm is single-threaded.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ms = at
+            .saturating_duration_since(TimerInstant::now())
+            .as_millis();
+        let ms = u32::try_from(ms).unwrap_or(u32::MAX);
+        send_wrapper::SendWrapper::new(gloo_timers::future::TimeoutFuture::new(ms)).await;
+    }
+}
+
+/// A request awaiting its reply: its mailbox, registered in
+/// `Manager::pending_replies` until the terminal reply (#307), and its
+/// deadline. Awaiting it needs no `Manager`
+struct ReplyWait {
+    mailbox: mpsc::UnboundedReceiver<MeerkatMessage>,
+    deadline: TimerInstant,
+    timeout_msg: String,
+    shutdown_deadline: Option<TimerInstant>,
+}
+
+impl ReplyWait {
+    /// The terminal reply, or the error for none by the deadline. A
+    /// `WaitParked` keepalive means the owner parked the request and it is
+    /// still queued, so it moves the deadline, but never past a shutdown
+    /// deadline. A reply already in the mailbox wins over either deadline.
+    /// Safe to cancel: a keepalive taken has already moved it
+    async fn reply(&mut self) -> Result<MeerkatMessage, EvalError> {
+        loop {
+            let deadline = self
+                .shutdown_deadline
+                .map_or(self.deadline, |at| at.min(self.deadline));
+            tokio::select! {
+                biased;
+                msg = self.mailbox.recv() => match msg {
+                    Some(MeerkatMessage::WaitParked { .. }) => {
+                        self.deadline = TimerInstant::now() + REPLY_TIMEOUT;
+                    }
+                    Some(msg) => return Ok(msg),
+                    None => {
+                        return Err(EvalError::LocalDispatchFailed(
+                            "Reply channel closed".to_string(),
+                        ))
+                    }
+                },
+                () = sleep_until(deadline) => {
+                    let shutting_down = self.shutdown_deadline == Some(deadline);
+                    return Err(EvalError::LocalDispatchFailed(if shutting_down {
+                        "The node is shutting down".into()
+                    } else {
+                        self.timeout_msg.clone()
+                    }));
+                }
+            }
+        }
+    }
 }
 
 /// A delivery of function code refused for now, see `Manager::deferred_deliveries`
@@ -236,9 +318,19 @@ fn reached(target: &VClock, (_, clock, sources): &ReadEntry) -> bool {
         .is_some_and(|clock| caught_up(target, clock, sources.as_ref()))
 }
 
-/// The clock and Sources of a def evaluated against `receipts`, a batch
-/// `close_batch` accepted: the join of their clocks, and the union of their
-/// Sources, unknown if any is
+/// Whether `pairs`, one per input, form a batch the gate of §5.3 accepts:
+/// each has caught up with the join of all their clocks. This is
+/// `close_batch` with a single candidate per input
+fn is_batch<'a>(mut pairs: impl Iterator<Item = &'a ReadEntry> + Clone) -> bool {
+    let target = join_clocks(pairs.clone().filter_map(|(_, clock, _)| clock.as_ref()));
+    pairs.all(|pair| reached(&target, pair))
+}
+
+/// The clock and Sources of a def evaluated against `receipts`, one pair per
+/// input it incorporated: the join of their clocks, and the union of their
+/// Sources, unknown if any is. Propagation joins a batch `close_batch`
+/// accepted; a def computed on read joins what it read, unchecked, because
+/// the pair only reports what the value is consistent with
 fn join_receipts<'a>(
     receipts: impl Iterator<Item = &'a ReadEntry> + Clone,
 ) -> (VClock, Option<Sources>) {
@@ -314,15 +406,59 @@ impl ParkedRequest {
     }
 }
 
-/// An applied code update awaiting the first values of its new defs
-struct Completing {
+/// A peer's code update request, from its admission until it is answered
+struct UpdateRequest {
     request_id: u64,
     /// The peer that sent the request
     peer: String,
     /// Where the request is answered
     reply_to: String,
+}
+
+/// An applied code update awaiting the first values of its new defs
+struct Completing {
+    request: UpdateRequest,
     defs: Vec<(Symbol, Symbol)>,
-    deadline: web_time::Instant,
+    deadline: TimerInstant,
+}
+
+/// Why a watch that reads a remote service is refused
+pub(crate) const REMOTE_WATCH_UNSUPPORTED: &str =
+    "Watching a remote value is not supported yet (#317); watch a local def that reads it";
+
+/// A request a node shutting down will not serve
+enum Refused {
+    Lookup,
+    Action,
+    Lock(TxnId),
+    Update,
+    Code,
+}
+
+/// The error answer to a request refused because the node is shutting down
+fn refusal(request_id: u64, refused: Refused) -> MeerkatMessage {
+    let error = "The node is shutting down".to_string();
+    match refused {
+        Refused::Lookup => MeerkatMessage::LookupError { request_id, error },
+        Refused::Action => MeerkatMessage::ActionResponse {
+            request_id,
+            success: false,
+            error: Some(error),
+            history: Vec::new(),
+            writes: Vec::new(),
+        },
+        Refused::Lock(txn_id) => MeerkatMessage::LockResponse {
+            request_id,
+            txn_id,
+            success: false,
+            error: Some(error),
+        },
+        Refused::Update => MeerkatMessage::UpdateServiceResponse {
+            request_id,
+            error: Some(error),
+        },
+        Refused::Code => MeerkatMessage::ServiceCodeError { request_id, error },
+    }
 }
 
 pub struct Manager {
@@ -331,10 +467,21 @@ pub struct Manager {
     pub remote_services: HashMap<Symbol, Address>,
     /// Network actor for distributed communication
     pub network: Option<NetworkActor>,
-    /// Pending reply channels keyed by request_id
-    pub pending_replies: HashMap<u64, oneshot::Sender<MeerkatMessage>>,
+    /// The mailbox of each request awaiting a reply, keyed by request id. It
+    /// receives every `WaitParked` keepalive and then the terminal reply, which
+    /// removes it, so a keepalive never leaves the request unregistered (#307)
+    pub pending_replies: HashMap<u64, mpsc::UnboundedSender<MeerkatMessage>>,
     /// Requests received during an RPC, to serve after its caller finishes.
-    deferred_events: VecDeque<NetworkEvent>,
+    pub(crate) deferred_events: VecDeque<Event>,
+    pub(crate) inbox: Option<Inbox>,
+    keepalive_due: TimerInstant,
+    pub(crate) network_closed: bool,
+    /// While a watch evaluates: whether it tried to read a remote service.
+    /// Watches cannot follow remote values yet (#317), so such a read fails
+    /// at once, before any RPC, and a watch never waits on the network
+    pub(crate) watching: Option<bool>,
+    pub(crate) shutdown_deadline: Option<TimerInstant>,
+    running: RunningTransactions,
     /// Deliveries of function code the graphs of the running services could
     /// not take (a def's reads incomplete, or a cycle), kept outside the
     /// active inputs, the newest per edge, to be offered again when the
@@ -343,10 +490,9 @@ pub struct Manager {
     deferred_deliveries: Vec<DeferredDelivery>,
     /// Shared by server dispatch and RPC waits; completing never starts an RPC.
     completing_updates: Vec<Completing>,
-    /// The peers whose code updates are being applied, innermost last: one
-    /// that waits on a remote call lets the node serve other requests, more
-    /// updates among them
-    applying_updates: Vec<String>,
+    /// The code updates being applied, innermost last: one that waits on a
+    /// remote call lets the node serve other requests, more updates among them
+    applying_updates: Vec<UpdateRequest>,
     /// (Probabilistically) unique identifier of this node, used in transaction
     /// ids so ids minted on different nodes never collide.
     pub node_id: u64,
@@ -409,12 +555,16 @@ pub fn local_service_names(prog: &[Stmt]) -> HashSet<Symbol> {
 fn join_clocks<'a>(clocks: impl IntoIterator<Item = &'a VClock>) -> VClock {
     let mut joined = VClock::new();
     for clock in clocks {
-        for (&dim, &counter) in clock {
-            let entry = joined.entry(dim).or_insert(0);
-            *entry = (*entry).max(counter);
-        }
+        merge_clock(&mut joined, clock);
     }
     joined
+}
+
+fn merge_clock(joined: &mut VClock, clock: &VClock) {
+    for (&dim, &counter) in clock {
+        let entry = joined.entry(dim).or_insert(0);
+        *entry = (*entry).max(counter);
+    }
 }
 
 /// Whether an input's `clock` has reached `target` on every dimension its
@@ -426,23 +576,17 @@ fn caught_up(target: &VClock, clock: &VClock, sources: Option<&Sources>) -> bool
     })
 }
 
-/// §5.2's `V_new`: the joined history `v_base` advanced once in each written var
-fn advance(mut v_base: VClock, write_set: &HashSet<(Symbol, Symbol)>) -> VClock {
-    for &var in write_set {
-        let counter = v_base.entry(var).or_insert(0);
-        // Wire counters are bounded far below the maximum (`MAX_NET_CLOCK_COUNTER`)
-        *counter = counter.checked_add(1).expect("a clock counter overflowed");
-    }
-    v_base
-}
-
-/// Admit the complete stamp before installing any of the values it describes.
-/// Valid input clocks need not have a wire-representable join or successor.
+/// §5.2's simultaneous bump. Admit the complete stamp before installing
+/// any of its values, even when a caller supplies an out-of-range clock.
 fn commit_clock(
-    v_base: VClock,
+    mut clock: VClock,
     write_set: &HashSet<(Symbol, Symbol)>,
 ) -> Result<VClock, EvalError> {
-    let clock = advance(v_base, write_set);
+    for &var in write_set {
+        let counter = clock.entry(var).or_default();
+        // A saturated counter exceeds the wire limit and is rejected below.
+        *counter = counter.saturating_add(1);
+    }
     codec::validate_clock_bounds(clock.len(), clock.values().copied())
         .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
     Ok(clock)
@@ -456,6 +600,12 @@ impl Manager {
             network: None,
             pending_replies: HashMap::new(),
             deferred_events: VecDeque::new(),
+            inbox: None,
+            keepalive_due: TimerInstant::now() + KEEPALIVE_INTERVAL,
+            network_closed: false,
+            watching: None,
+            shutdown_deadline: None,
+            running: RunningTransactions::default(),
             deferred_deliveries: Vec::new(),
             completing_updates: Vec::new(),
             applying_updates: Vec::new(),
@@ -732,7 +882,10 @@ impl Manager {
         let writes: HashMap<_, _> = txn
             .written
             .iter()
-            .filter_map(|((sid, var), value)| {
+            .filter_map(|((sid, var), write)| {
+                let BufferedWrite::Set(value) = write else {
+                    return None;
+                };
                 Some(((self.service_name_for_net_id(sid)?, *var), value))
             })
             .filter(|&(member, value)| self.code_changes(member, value))
@@ -934,24 +1087,23 @@ impl Manager {
         // only when their `Stmt::Import` is reached would build `app` before
         // the `dep` it reads and fail with `ServiceNotFound`.
         let mut imported = HashMap::new();
-        self.unified_ast.retain(|stmt| match stmt {
-            Stmt::Service { name, decls }
-                if !local.contains(name) && !self.remote_services.contains_key(name) =>
-            {
-                if imported.contains_key(name) {
-                    false
-                } else {
-                    imported.insert(*name, decls.clone());
-                    true
-                }
+        for stmt in &self.unified_ast {
+            let Stmt::Service { name, decls } = stmt else {
+                continue;
+            };
+            if local.contains(name) || self.remote_services.contains_key(name) {
+                continue;
             }
-            _ => true,
-        });
+            let previous = imported.insert(*name, decls.clone());
+            debug_assert!(
+                previous.is_none(),
+                "static checks reject duplicate services"
+            );
+        }
 
         // Run each import's statements in file order, as on a node of its own:
-        // a service is built from the declaration kept above, and an update is
-        // applied where it stands, so whatever follows -- such as a later
-        // service whose `var` reads the updated member -- sees it.
+        // a service is built from the declaration collected above, and updates
+        // take effect before later services read their members.
         for stmt in imports {
             match stmt {
                 Stmt::Service { name, .. } => {
@@ -1069,7 +1221,11 @@ impl Manager {
             )
         })?;
         let id = self.compute_service_net_id(name);
-        let mut txn = Transaction::new(TxnId::new(self.node_id));
+        let mut txn = self.checkout_transaction(TxnId::new(self.node_id));
+        if self.services.contains_key(&name) {
+            // Replacing the service also replaces its members and their locks.
+            self.acquire_service_lock(name, &txn.id)?;
+        }
         txn.service_locked.insert(id.clone());
         // Register the service (with its real `ServiceNetId`) before
         // evaluating any declarations, so action closures built during
@@ -1105,13 +1261,15 @@ impl Manager {
 
         let mut env: Vec<(Symbol, Value)> = vec![];
         let svc_name = name;
+        let mut previous_service = None;
+        let mut installed = false;
 
         let result = async {
             // The graphs must be complete and acyclic, as those recomputed
             // below; the other services' follow from the same declarations
             // and do not change
             self.check_graphs(&graphs)?;
-            self.services.insert(
+            previous_service = self.services.insert(
                 name,
                 Service {
                     id,
@@ -1125,6 +1283,7 @@ impl Manager {
                     service_lock: Some(txn.id.clone()),
                 },
             );
+            installed = true;
             // Functions read from remote owners, published so far
             let mut published = 0;
             for decl in decls {
@@ -1138,24 +1297,31 @@ impl Manager {
                         env.push((name, value.clone()));
                         if let Some(service) = self.services.get_mut(&svc_name) {
                             let mut table_value = VarState::new(value);
+                            table_value.sources = Some(Sources::from([(svc_name, name)]));
                             table_value.latest_write_txn = Some(txn.id.clone());
                             service.vars.insert(name, table_value);
                         }
                         continue;
                     }
                 };
-                // Defs resolve service members through their transactional snapshots;
-                // variable initializers retain their existing declaration environment.
-                let value = eval(
-                    &val,
-                    if is_def { &[] } else { &env },
-                    &mut EvalContext {
-                        manager: self,
-                        service_name: svc_name,
-                        txn: Some(&mut txn),
-                    },
-                )
-                .await?;
+                // A def is evaluated as a read inside a transaction computes
+                // it, recording its reads. A variable initializer keeps its
+                // declaration environment
+                let (value, reads) = if is_def {
+                    self.evaluate_def((svc_name, name), &val, &mut txn).await?
+                } else {
+                    let value = eval(
+                        &val,
+                        &env,
+                        &mut EvalContext {
+                            manager: self,
+                            service_name: svc_name,
+                            txn: Some(&mut txn),
+                        },
+                    )
+                    .await?;
+                    (value, HashMap::new())
+                };
                 let mut var_value = VarState::new(value);
                 if is_def {
                     // The functions initialization read from remote owners are
@@ -1169,40 +1335,23 @@ impl Manager {
                         self.services.get_mut(&svc_name).unwrap().graphs =
                             graphs.remove(&svc_name).unwrap_or_default();
                     }
-                    // A static input this transaction read keeps its snapshot
-                    // pair. A local one it did not read, such as one of a
-                    // branch it did not take, contributes its current state. A
-                    // remote one it did not read needs no RPC and leaves the
-                    // Sources unknown
-                    let inputs: Vec<_> = self.services[&svc_name]
-                        .graphs
-                        .inputs(svc_name, name)
-                        .collect();
-                    // The pairs must form a batch, as any the def later selects
-                    let chains: Vec<_> = inputs
-                        .iter()
-                        .filter_map(|&input| {
-                            let state =
-                                self.input_candidates((svc_name, name), input, Some(&txn))?;
-                            Some(Chain { input, state })
-                        })
-                        .collect();
-                    let mut selection = vec![0; chains.len()];
-                    if !Self::close_batch(&chains, &mut selection) {
+                    // Paired, as a def computed on read, with what it read,
+                    // which must form a batch, as any the def later selects
+                    if !is_batch(reads.values()) {
                         return Err(EvalError::RuntimeError(format!(
                             "Cannot initialize '{}.{}': input clocks are missing or inconsistent",
                             self.interner.get(svc_name),
                             self.interner.get(name),
                         )));
                     }
-                    let (vector_clock, sources) = join_receipts(selected(&chains, &selection));
+                    let (vector_clock, sources) = join_receipts(reads.values());
                     codec::validate_clock_bounds(
                         vector_clock.len(),
                         vector_clock.values().copied(),
                     )
                     .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
                     var_value.vector_clock = vector_clock;
-                    var_value.sources = sources.filter(|_| chains.len() == inputs.len());
+                    var_value.sources = sources;
                 } else {
                     var_value.sources = Some(Sources::from([(svc_name, name)]));
                 }
@@ -1242,9 +1391,11 @@ impl Manager {
 
             // Commit only after every initializer succeeds; participant failures
             // take the same rollback path as failed initialization
-            self.commit_txn(&txn).await.map_or(Ok(()), Err)
+            txn.begin_commit()?;
+            self.commit_txn(&mut txn, None).await
         }
         .await;
+        let result = txn.finish(result);
         if result.is_ok() {
             // Requests received during initialization remain registered, but
             // receive their initial snapshot only after this instance commits.
@@ -1260,7 +1411,12 @@ impl Manager {
         } else {
             // Initialization only reads participants. Abort releases their locks.
             self.abort_participants(&txn).await;
-            self.services.remove(&svc_name);
+            if installed {
+                self.services.remove(&svc_name);
+                if let Some(previous) = previous_service.filter(|_| txn.is_running()) {
+                    self.services.insert(svc_name, previous);
+                }
+            }
             // A failed local instance must not erase an existing import
             if inserted {
                 self.unified_ast.retain(
@@ -1364,94 +1520,165 @@ impl Manager {
         Ok(())
     }
 
-    /// Lookup a variable or def's value within a service
-    ///
-    /// Evaluates stored def expressions to ensure freshness and acquires
-    /// appropriate read locks when executed inside a transaction.
-    ///
-    /// Args:
-    ///     var_name (Symbol): The symbol of the variable or definition to look up
-    ///     service_name (Symbol): The symbol of the service containing the variable
-    ///     txn (Option<&mut Transaction>): An optional active transaction context
-    ///
-    /// Returns:
-    ///     Result<Value, EvalError>: The retrieved runtime value, or an error
-    ///
-    /// Raises:
-    ///     EvalError::VarNotFound: If the variable does not exist in the service
-    ///     EvalError::ServiceNotFound: If the service is not found
+    /// The value of a member of a service, read under `txn` if given (see
+    /// `lookup_with_clock`)
     pub async fn lookup(
         &mut self,
         var_name: Symbol,
         service_name: Symbol,
-        mut txn: Option<&mut Transaction>,
+        txn: Option<&mut Transaction>,
     ) -> Result<Value, EvalError> {
-        // Check if service is remote
-        if self.remote_services.contains_key(&service_name) {
-            return self.remote_lookup(service_name, var_name, txn).await;
-        }
-
-        self.ensure_service_visible(service_name, txn.as_deref().map(|t| &t.id))?;
-        // Local var read. If inside a transaction, return the cached value if
-        // present, otherwise acquire a read lock lazily and cache the value.
-        // Transaction state is keyed by (service id, variable) so the same name
-        // in different services never collides.
-        let key = (self.service_net_id_for_name(service_name), var_name);
-        if let Some(t) = txn.as_deref_mut() {
-            if let Some(cached) = t.read_cache.get(&key) {
-                return Ok(cached.0.clone());
-            }
-            if !t.locked.contains(&key) {
-                self.acquire_read_lock(service_name, var_name, &t.id)?;
-                t.locked.insert(key.clone());
-            }
-        }
-
-        // Return stored var value (and cache it for the transaction)
-        if let Some(service) = self.services.get(&service_name) {
-            if let Some(var_state) = service.vars.get(&var_name) {
-                let value = var_state.value.clone();
-                if let Some(t) = txn {
-                    t.read_cache.insert(key, var_state.entry());
-                }
-                return Ok(value);
-            }
-        }
-        Err(EvalError::VarNotFound(format!(
-            "Variable '{}' not found in service '{}'",
-            self.interner.get(var_name),
-            self.interner.get(service_name)
-        )))
+        self.lookup_with_clock(var_name, service_name, txn)
+            .await
+            .map(|(value, _, _)| value)
     }
 
-    /// Read a value with the clock of that same snapshot, including cached
-    /// transactional reads. Used by lookup replies to preserve the pair.
+    /// Read a member with the clock and Sources of that same snapshot. Inside
+    /// a transaction, the read is locked and repeatable, and a def is computed
+    /// from the transaction's view (`compute_on_read`); a def being computed
+    /// records the pair in its frame. Outside one, it is the stored pair.
+    ///
+    /// Raises:
+    ///     EvalError::VarNotFound: If the member does not exist in the service
+    ///     EvalError::ServiceNotFound: If the service is not found
     pub async fn lookup_with_clock(
         &mut self,
-        var_name: Symbol,
-        service_name: Symbol,
+        member: Symbol,
+        service: Symbol,
         mut txn: Option<&mut Transaction>,
     ) -> Result<ReadEntry, EvalError> {
-        if self.remote_services.contains_key(&service_name) {
-            return self
-                .remote_lookup_with_clock(service_name, var_name, txn)
-                .await;
-        }
-        let value = self
-            .lookup(var_name, service_name, txn.as_deref_mut())
-            .await?;
-        let (clock, sources) = match txn {
-            Some(txn) => {
-                let entry =
-                    &txn.read_cache[&(self.service_net_id_for_name(service_name), var_name)];
-                (entry.1.clone(), entry.2.clone())
+        let entry = if self.remote_services.contains_key(&service) {
+            if let Some(read_remote) = self.watching.as_mut() {
+                *read_remote = true;
+                return Err(EvalError::RuntimeError(REMOTE_WATCH_UNSUPPORTED.into()));
             }
-            None => {
-                let state = &self.services[&service_name].vars[&var_name];
-                (Some(state.vector_clock.clone()), state.sources.clone())
-            }
+            self.remote_lookup(service, member, txn.as_deref_mut())
+                .await?
+        } else {
+            self.local_lookup(member, service, txn.as_deref_mut())
+                .await?
         };
-        Ok((value, clock, sources))
+        if let Some(frame) = txn.and_then(|txn| txn.computing.last_mut()) {
+            frame.reads.insert((service, member), entry.clone());
+        }
+        Ok(entry)
+    }
+
+    async fn local_lookup(
+        &mut self,
+        member: Symbol,
+        service: Symbol,
+        txn: Option<&mut Transaction>,
+    ) -> Result<ReadEntry, EvalError> {
+        self.ensure_service_visible(service, txn.as_deref().map(|t| &t.id))?;
+        if let Some(t) = txn {
+            // Transaction state is keyed by (service id, member), so the same
+            // name in different services never collides
+            let key = (self.service_net_id_for_name(service), member);
+            if let Some(write) = t.written.get(&key) {
+                let committed = &self.services[&service].vars[&member].value;
+                // Not yet committed, so it has no clock
+                return Ok((
+                    write.read(committed),
+                    None,
+                    Some(Sources::from([(service, member)])),
+                ));
+            }
+            if let Some(cached) = t.read_cache.get(&key).or_else(|| t.computed.get(&key)) {
+                return Ok(cached.clone());
+            }
+            if !t.locked.contains(&key) {
+                self.acquire_read_lock(service, member, &t.id)?;
+                t.locked.insert(key.clone());
+            }
+            if let Some(code) = self.def_code(service, member) {
+                let entry = self.compute_on_read((service, member), &code, t).await?;
+                t.computed.insert(key, entry.clone());
+                return Ok(entry);
+            }
+            let entry = self.stored_entry(service, member)?;
+            t.read_cache.insert(key, entry.clone());
+            return Ok(entry);
+        }
+        self.stored_entry(service, member)
+    }
+
+    fn stored_entry(&self, service: Symbol, member: Symbol) -> Result<ReadEntry, EvalError> {
+        self.services
+            .get(&service)
+            .and_then(|s| s.vars.get(&member))
+            .map(VarState::entry)
+            .ok_or_else(|| {
+                EvalError::VarNotFound(format!(
+                    "Variable '{}' not found in service '{}'",
+                    self.interner.get(member),
+                    self.interner.get(service)
+                ))
+            })
+    }
+
+    /// The code of `def`, if it is one
+    fn def_code(&self, service: Symbol, def: Symbol) -> Option<Expr> {
+        self.services.get(&service)?.defs.get(&def).cloned()
+    }
+
+    /// Compute `def`, whose code is `code`, from the view of `txn` (task 12),
+    /// paired with the clock and Sources of what its evaluation read (§1a).
+    /// Inputs it did not read, such as those of a branch not taken, cannot
+    /// affect the value, so the pair does not depend on them. Outside
+    /// a transaction a def is pushed: propagation recomputes and stores it
+    /// when an input changes. Inside one it is pulled, because a
+    /// transaction's own writes are buffered and propagate only at commit.
+    /// The asymmetry is deliberate.
+    ///
+    /// An evaluation error aborts the transaction, even though the stored
+    /// value outlives a failed propagation; a wait or a wait-die abort passes
+    /// through unchanged.
+    async fn compute_on_read(
+        &mut self,
+        def: (Symbol, Symbol),
+        code: &Expr,
+        txn: &mut Transaction,
+    ) -> Result<ReadEntry, EvalError> {
+        let (value, reads) = self.evaluate_def(def, code, txn).await?;
+        let (clock, sources) = join_receipts(reads.values());
+        Ok((value, Some(clock), sources))
+    }
+
+    /// Evaluate `code`, the code of `def`, under `txn`, with the pair each
+    /// member read returned. Evaluation has an empty environment and no batch
+    /// of inputs, so every member it reads goes through `lookup` under `txn`,
+    /// and is locked until the transaction ends. The def's frame detects a
+    /// cycle, and is popped on every exit.
+    async fn evaluate_def(
+        &mut self,
+        def: (Symbol, Symbol),
+        code: &Expr,
+        txn: &mut Transaction,
+    ) -> Result<(Value, HashMap<(Symbol, Symbol), ReadEntry>), EvalError> {
+        if txn.computing.iter().any(|frame| frame.def == def) {
+            return Err(EvalError::RuntimeError(format!(
+                "Cyclic definition: '{}.{}' depends on itself",
+                self.interner.get(def.0),
+                self.interner.get(def.1)
+            )));
+        }
+        txn.computing.push(Computing {
+            def,
+            reads: HashMap::new(),
+        });
+        let value = eval(
+            code,
+            &[],
+            &mut EvalContext {
+                manager: self,
+                service_name: def.0,
+                txn: Some(txn),
+            },
+        )
+        .await;
+        let frame = txn.computing.pop().expect("pushed above");
+        Ok((value?, frame.reads))
     }
 
     /// Column names of a table on `service_name`, in schema order.
@@ -1464,93 +1691,53 @@ impl Manager {
             .map(|fields| fields.iter().map(|f| f.name).collect())
     }
 
-    /// Assign a value to a service variable
-    ///
-    /// In a transaction, this acquires a write lock (or upgrades an existing read lock)
-    /// and buffers the write. Non-transactional writes are applied immediately and propagated.
-    ///
-    /// Args:
-    ///     service_name (Symbol): The symbol of the service containing the variable
-    ///     var_name (Symbol): The symbol of the variable to assign
-    ///     value (Value): The value to assign to the variable
-    ///     txn (Option<&mut Transaction>): An optional active transaction context
-    ///
-    /// Returns:
-    ///     Result<(), EvalError>: Ok on success, or a lock/validation error
-    ///
-    /// Raises:
-    ///     EvalError::VarNotFound: If the variable does not exist in the service
-    ///     EvalError::ServiceNotFound: If the service is not found
-    ///     EvalError::WaitDieAbort: If the transaction aborts due to lock contention
-    pub async fn assign(
+    /// Prepare to write an existing action target: lock it, upgrading a read
+    /// lock if necessary, and forget the defs computed from it
+    fn begin_write(
+        &mut self,
+        service: Symbol,
+        member: Symbol,
+        txn: &mut Transaction,
+    ) -> Result<(ServiceNetId, Symbol), EvalError> {
+        self.ensure_service_visible(service, Some(&txn.id))?;
+        self.acquire_write_lock(service, member, &txn.id, false)?;
+        let key = (self.service_net_id_for_name(service), member);
+        txn.locked.insert(key.clone());
+        self.invalidate(txn, key.clone());
+        Ok(key)
+    }
+
+    /// Forget the defs on this node that `txn` computed from `member`, directly
+    /// or through other defs (§3a of task 12): a walk of the listeners that
+    /// evaluates nothing and cannot fail. The next read recomputes them
+    fn invalidate(&self, txn: &mut Transaction, member: (ServiceNetId, Symbol)) {
+        let mut stack = vec![member];
+        let mut seen = HashSet::new();
+        while let Some(key) = stack.pop() {
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            txn.computed.remove(&key);
+            if let Some(listeners) = self
+                .service_name_for_net_id(&key.0)
+                .and_then(|svc| self.services[&svc].listeners.get(&key.1))
+            {
+                stack.extend(listeners.iter().cloned());
+            }
+        }
+    }
+
+    /// Stage an assignment until commit. Later reads in this transaction
+    /// see the buffered value, which has no commit stamp yet.
+    pub(crate) fn assign(
         &mut self,
         service_name: Symbol,
         var_name: Symbol,
         value: Value,
-        txn: Option<&mut Transaction>,
+        txn: &mut Transaction,
     ) -> Result<(), EvalError> {
-        self.ensure_service_visible(service_name, txn.as_deref().map(|t| &t.id))?;
-        // Inside a transaction: acquire the write lock lazily (upgrading from a
-        // read lock for read-then-write patterns like x = x + 1) and buffer the
-        // write. The buffered value is applied to the service only at commit, so
-        // a transaction that fails partway leaves no partial writes behind.
-        if txn.is_some() {
-            let key = (self.service_net_id_for_name(service_name), var_name);
-            enum LockAction {
-                Acquire,
-                Upgrade,
-            }
-            let (txn_id, kind) = {
-                let t = txn.as_deref().unwrap();
-                let kind = if t.locked.contains(&key) {
-                    LockAction::Upgrade
-                } else {
-                    LockAction::Acquire
-                };
-                (t.id.clone(), kind)
-            };
-            match kind {
-                LockAction::Upgrade => {
-                    self.upgrade_to_write_lock(service_name, var_name, &txn_id)?
-                }
-                LockAction::Acquire => self.acquire_write_lock(service_name, var_name, &txn_id)?,
-            }
-            if let Some(t) = txn {
-                t.locked.insert(key.clone());
-                t.written.insert(key.clone(), value.clone());
-                // Reads later in the same transaction see the buffered write
-                t.read_cache.insert(key, (value, None, None));
-            }
-            return Ok(());
-        }
-
-        // Non-transactional path: apply the write immediately and propagate.
-        // A function value is stored only if the defs applying it keep the
-        // reads they were installed with
-        self.check_function_writes([((service_name, var_name), &value)])?;
-        let clock = self.write_clock(VClock::new(), &HashSet::from([(service_name, var_name)]))?;
-        if let Some(service) = self.services.get_mut(&service_name) {
-            if let Some(var_state) = service.vars.get_mut(&var_name) {
-                var_state.value = value;
-                var_state.vector_clock = clock;
-            } else {
-                // in theory we should never encounter this after nameres is fully integrated
-                // keep this in mind to guide future development
-                return Err(EvalError::VarNotFound(format!(
-                    "Variable '{}' not found in service '{}'",
-                    self.interner.get(var_name),
-                    self.interner.get(service_name)
-                )));
-            }
-        } else {
-            return Err(EvalError::ServiceNotFound(format!(
-                "Service '{}' not found",
-                self.interner.get(service_name)
-            )));
-        }
-
-        // propagate: re-evaluate defs that depend on this var in topo order
-        self.propagate(service_name, var_name).await;
+        let key = self.begin_write(service_name, var_name, txn)?;
+        txn.written.insert(key, BufferedWrite::Set(value));
         Ok(())
     }
 
@@ -1606,149 +1793,38 @@ impl Manager {
         (v_base, write_set)
     }
 
-    /// Append one row to a table without copying the rows already stored.
-    ///
-    /// Outside a transaction the live list is extended in place. Inside a
-    /// transaction the buffered list is extended in place; the live table is
-    /// copied only when that buffer does not exist yet.
-    pub(crate) async fn append_table_row(
+    /// Buffer only new rows. A table replaced earlier in the transaction
+    /// already has a complete staged value, so extend that value instead.
+    pub(crate) fn append_table_row(
         &mut self,
         service_name: Symbol,
         table_name: Symbol,
         row: Value,
-        mut txn: Option<&mut Transaction>,
+        txn: &mut Transaction,
     ) -> Result<(), EvalError> {
-        if let Some(t) = txn.as_mut() {
-            let key = (self.service_net_id_for_name(service_name), table_name);
-            enum LockAction {
-                Acquire,
-                Upgrade,
-            }
-            let (txn_id, kind, staged) = {
-                // Reject a missing or non-list target before locking. The
-                // write lock would otherwise create the variable.
-                let staged = if let Some(existing) = t
-                    .written
-                    .get(&key)
-                    .or_else(|| t.read_cache.get(&key).map(|(value, _, _)| value))
+        use std::collections::hash_map::Entry;
+
+        let key = self.begin_write(service_name, table_name, txn)?;
+        match txn.written.entry(key) {
+            Entry::Occupied(mut entry) => {
+                if let BufferedWrite::Set(Value::List { vals }) | BufferedWrite::Append(vals) =
+                    entry.get_mut()
                 {
-                    if !matches!(existing, Value::List { .. }) {
-                        return Err(EvalError::TypeError(
-                            "insert target is not a table".to_string(),
-                        ));
-                    }
-                    None
-                } else {
-                    let current = self.current_table(service_name, table_name)?;
-                    if !matches!(current, Value::List { .. }) {
-                        return Err(EvalError::TypeError(
-                            "insert target is not a table".to_string(),
-                        ));
-                    }
-                    Some(current)
-                };
-                let kind = if t.locked.contains(&key) {
-                    LockAction::Upgrade
-                } else {
-                    LockAction::Acquire
-                };
-                (t.id.clone(), kind, staged)
-            };
-            match kind {
-                LockAction::Upgrade => {
-                    self.upgrade_to_write_lock(service_name, table_name, &txn_id)?
-                }
-                LockAction::Acquire => {
-                    self.acquire_write_lock(service_name, table_name, &txn_id)?
-                }
-            }
-            t.locked.insert(key.clone());
-
-            if t.written.contains_key(&key) {
-                if !matches!(t.written.get(&key), Some(Value::List { .. })) {
-                    return Err(EvalError::TypeError(
-                        "insert target is not a table".to_string(),
-                    ));
-                }
-                if let Some(Value::List { vals }) = t.written.get_mut(&key) {
-                    vals.push(row.clone());
-                }
-                if let Some((Value::List { vals }, _, _)) = t.read_cache.get_mut(&key) {
                     vals.push(row);
-                } else {
-                    let updated = t.written.get(&key).unwrap().clone();
-                    t.read_cache.insert(key, (updated, None, None));
-                }
-                return Ok(());
-            }
-
-            let taken_from_cache = t.read_cache.contains_key(&key);
-            let (mut table, clock, sources) = if taken_from_cache {
-                let (value, clock, sources) = t.read_cache.remove(&key).unwrap();
-                (value, clock, sources)
-            } else {
-                (staged.unwrap(), None, None)
-            };
-            match &mut table {
-                Value::List { vals } => vals.push(row),
-                _ => {
-                    if taken_from_cache {
-                        t.read_cache.insert(key, (table, clock, sources));
-                    }
-                    return Err(EvalError::TypeError(
-                        "insert target is not a table".to_string(),
-                    ));
+                    return Ok(());
                 }
             }
-            t.read_cache
-                .insert(key.clone(), (table.clone(), clock, sources));
-            t.written.insert(key, table);
-            return Ok(());
-        }
-
-        {
-            let service = self.services.get_mut(&service_name).ok_or_else(|| {
-                EvalError::ServiceNotFound(format!(
-                    "Service '{}' not found",
-                    self.interner.get(service_name)
-                ))
-            })?;
-            let var_state = service.vars.get_mut(&table_name).ok_or_else(|| {
-                EvalError::VarNotFound(format!(
-                    "Variable '{}' not found in service '{}'",
-                    self.interner.get(table_name),
-                    self.interner.get(service_name)
-                ))
-            })?;
-            match &mut var_state.value {
-                Value::List { vals } => vals.push(row),
-                _ => {
-                    return Err(EvalError::TypeError(
-                        "insert target is not a table".to_string(),
-                    ))
+            Entry::Vacant(entry) => {
+                if matches!(
+                    self.services[&service_name].vars[&table_name].value,
+                    Value::List { .. }
+                ) {
+                    entry.insert(BufferedWrite::Append(vec![row]));
+                    return Ok(());
                 }
             }
         }
-        self.propagate(service_name, table_name).await;
-        Ok(())
-    }
-
-    /// Clone of a local variable, or the same not-found errors as `lookup`.
-    fn current_table(&self, service_name: Symbol, table_name: Symbol) -> Result<Value, EvalError> {
-        let service = self.services.get(&service_name).ok_or_else(|| {
-            EvalError::ServiceNotFound(format!(
-                "Service '{}' not found",
-                self.interner.get(service_name)
-            ))
-        })?;
-        let var_state = service.vars.get(&table_name).ok_or_else(|| {
-            EvalError::VarNotFound(format!(
-                "Variable '{}' not found in service '{}'",
-                self.interner.get(table_name),
-                self.interner.get(service_name)
-            ))
-        })?;
-        Ok(var_state.value.clone())
+        Err(EvalError::TypeError("insert target is not a table".into()))
     }
 
     pub(crate) async fn propagate(&mut self, service_name: Symbol, changed_var: Symbol) {
@@ -1782,26 +1858,17 @@ impl Manager {
         }
     }
 
-    /// The pairs `def` may select for `input`, oldest first (§3.2): the pair
-    /// `txn` read; else the deliveries of a cross-service member, starting
-    /// with the one it incorporated; else the single current pair of a
-    /// visible local member. A pair without a clock is returned as read; the
-    /// gate rejects it. A remote member without a delivery, or a local one
-    /// still initializing, has none; a remote member is never read live here
+    /// The pairs `def` may select for `input`, oldest first (§3.2): the
+    /// deliveries of a cross-service member, starting with the one it
+    /// incorporated; else the single current pair of a visible local member.
+    /// A remote member without a delivery, or a local one still
+    /// initializing, has none; a remote member is never read live here
     fn input_candidates(
         &self,
         (svc, def): (Symbol, Symbol),
         (owner, member): (Symbol, Symbol),
-        txn: Option<&Transaction>,
     ) -> Option<InputState> {
-        self.ensure_service_visible(owner, txn.map(|txn| &txn.id))
-            .ok()?;
-        if let Some(entry) = txn.and_then(|txn| {
-            txn.read_cache
-                .get(&(self.service_net_id_for_name(owner), member))
-        }) {
-            return Some(InputState::seeded(entry.clone()));
-        }
+        self.ensure_service_visible(owner, None).ok()?;
         let delivered = (owner != svc)
             .then(|| {
                 self.services
@@ -1956,7 +2023,7 @@ impl Manager {
                 absent = true;
                 continue;
             }
-            let Some(state) = self.input_candidates((svc, def), input, None) else {
+            let Some(state) = self.input_candidates((svc, def), input) else {
                 return Ok(None);
             };
             chains.push(Chain { input, state });
@@ -2013,12 +2080,7 @@ impl Manager {
         (svc, def): (Symbol, Symbol),
         delivered: bool,
     ) -> (bool, Option<EvalError>) {
-        let Some(expr) = self
-            .services
-            .get(&svc)
-            .and_then(|service| service.defs.get(&def))
-            .cloned()
-        else {
+        let Some(expr) = self.def_code(svc, def) else {
             log::warn!(
                 "recompute_def: def '{}' not found in service '{}'",
                 self.interner.get(def),
@@ -2148,12 +2210,14 @@ impl Manager {
         source: &str,
         reply_to: String,
     ) {
+        let mut request = UpdateRequest {
+            request_id,
+            peer,
+            reply_to,
+        };
         let pending = self
-            .completing_updates
-            .iter()
-            .map(|held| &held.peer)
-            .chain(&self.applying_updates)
-            .filter(|from| **from == peer)
+            .admitted_updates()
+            .filter(|admitted| admitted.peer == request.peer)
             .count();
         let stmts = if pending >= MAX_PENDING_UPDATES_PER_PEER {
             Err("Too many pending updates from this peer".to_string())
@@ -2170,28 +2234,33 @@ impl Manager {
                     Some(tid) => crate::runtime::update::Transaction::new_with_id(tid, stmts),
                     None => crate::runtime::update::Transaction::new(stmts),
                 };
-                // The update counts from here on: applying it may wait on a
-                // remote call, during which the peer can ask for another
-                self.applying_updates.push(peer.clone());
+                // The update counts, and its peer receives keepalives, from
+                // here on: applying it may wait on a remote call, during which
+                // the peer can ask for another. Nested applications finish
+                // first, so the innermost is this one
+                self.applying_updates.push(request);
                 let result = Box::pin(txn.apply(self)).await;
-                self.applying_updates.pop();
+                request = self.applying_updates.pop().expect("pushed above");
                 result.map_err(|e| e.to_string())
             }
             Err(e) => Err(e),
         };
         match result {
             Ok(defs) => self.completing_updates.push(Completing {
-                request_id,
-                peer,
-                reply_to,
+                request,
                 defs,
-                deadline: web_time::Instant::now() + FIRST_VALUE_TIMEOUT,
+                deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
             }),
-            Err(error) => {
-                self.reply_update_service(request_id, &reply_to, Some(error))
-                    .await
-            }
+            Err(error) => self.reply_update_service(&request, Some(error)).await,
         }
+    }
+
+    /// The peers' code update requests being applied or held, each once
+    fn admitted_updates(&self) -> impl Iterator<Item = &UpdateRequest> {
+        self.completing_updates
+            .iter()
+            .map(|held| &held.request)
+            .chain(&self.applying_updates)
     }
 
     /// Advance applied updates using paired inputs already available locally.
@@ -2200,41 +2269,141 @@ impl Manager {
         for held in std::mem::take(&mut self.completing_updates) {
             let error = match self.first_values(&held.defs).await {
                 Ok(None) => None,
-                Ok(Some(_)) if web_time::Instant::now() < held.deadline => {
+                Ok(Some(_)) if TimerInstant::now() < held.deadline => {
                     self.completing_updates.push(held);
                     continue;
                 }
                 Ok(Some(waiting)) => Some(self.uninitialized(waiting).to_string()),
                 Err(e) => Some(e.to_string()),
             };
-            self.reply_update_service(held.request_id, &held.reply_to, error)
-                .await;
+            self.reply_update_service(&held.request, error).await;
         }
     }
 
     /// Answer an `UpdateServiceRequest`, unless its sender gave no address
-    async fn reply_update_service(
-        &mut self,
-        request_id: u64,
-        reply_to: &str,
-        error: Option<String>,
-    ) {
-        if !reply_to.is_empty() {
+    async fn reply_update_service(&mut self, request: &UpdateRequest, error: Option<String>) {
+        if !request.reply_to.is_empty() {
             self.send_oneway(
-                Address::new(reply_to),
-                MeerkatMessage::UpdateServiceResponse { request_id, error },
+                Address::new(&request.reply_to),
+                MeerkatMessage::UpdateServiceResponse {
+                    request_id: request.request_id,
+                    error,
+                },
             )
             .await;
         }
     }
 
-    /// Reassure requests waiting on locks or the first values of a code update.
+    /// Whether peers are still owed work: the outcome of a participant
+    /// transaction, a parked or deferred request, or a held code update's reply
+    pub(crate) fn owes_peers(&self) -> bool {
+        !self.pending_txns.is_empty()
+            || self.wait_queue.values().any(|parked| !parked.is_empty())
+            || self.admitted_updates().next().is_some()
+            || self
+                .deferred_events
+                .iter()
+                .any(|event| matches!(event, Event::Network(_)))
+    }
+
+    /// Answer every held code update now, as at its own deadline: success if
+    /// its first values have arrived, else the error that it committed without
+    /// them. A node shutting down cannot wait for them any longer.
+    pub(crate) async fn finish_held_updates(&mut self) {
+        let now = TimerInstant::now();
+        for held in &mut self.completing_updates {
+            held.deadline = held.deadline.min(now);
+        }
+        self.complete_code_updates().await;
+    }
+
+    /// Refuse every parked request: a node shutting down cannot wait for the
+    /// lock it needs
+    pub(crate) async fn refuse_parked(&mut self) {
+        let queues = std::mem::take(&mut self.wait_queue);
+        for parked in queues.into_values().flatten() {
+            self.refuse(parked).await;
+        }
+    }
+
+    /// Refuse one parked request because the node is shutting down
+    async fn refuse(&mut self, parked: ParkedRequest) {
+        let (request_id, reply_to, refused) = match parked {
+            ParkedRequest::Action {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Action),
+            ParkedRequest::Lookup {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Lookup),
+            ParkedRequest::Lock {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } => (request_id, reply_to, Refused::Lock(txn_id)),
+        };
+        self.send_oneway(Address::new(reply_to), refusal(request_id, refused))
+            .await;
+    }
+
+    /// While shutting down, refuse a request that would start new work: one
+    /// for a transaction this node is not already part of, a code update or a
+    /// source request. A new subscription is dropped. Replies, deliveries,
+    /// decisions, and requests of pending or running transactions are owed
+    /// and pass. Returns whether the message was refused or dropped.
+    async fn refused_while_shutting_down(&mut self, msg: &MeerkatMessage) -> bool {
+        let owed = |tid: &TxnId| self.pending_txns.contains_key(tid) || self.running.contains(tid);
+        let (request_id, reply_to, refused) = match msg {
+            MeerkatMessage::LookupRequest {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } if !txn_id.as_ref().is_some_and(owed) => (request_id, reply_to, Refused::Lookup),
+            MeerkatMessage::ActionRequest {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } if !txn_id.as_ref().is_some_and(owed) => (request_id, reply_to, Refused::Action),
+            MeerkatMessage::LockRequest {
+                request_id,
+                reply_to,
+                txn_id,
+                ..
+            } if !owed(txn_id) => (request_id, reply_to, Refused::Lock(txn_id.clone())),
+            MeerkatMessage::UpdateServiceRequest {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Update),
+            MeerkatMessage::ServiceCodeRequest {
+                request_id,
+                reply_to,
+                ..
+            } => (request_id, reply_to, Refused::Code),
+            MeerkatMessage::RequestUpdates { .. } => return true,
+            _ => return false,
+        };
+        if !reply_to.is_empty() {
+            let refusal = refusal(*request_id, refused);
+            self.send_oneway(Address::new(reply_to), refusal).await;
+        }
+        true
+    }
+
+    /// Reassure requests waiting on locks, or on a code update being applied
+    /// or awaiting first values.
     pub async fn keepalive_waiters(&mut self) {
         let mut targets = self.parked_keepalive_targets();
         targets.extend(
-            self.completing_updates
-                .iter()
-                .map(|held| (held.request_id, held.reply_to.clone())),
+            self.admitted_updates()
+                .filter(|request| !request.reply_to.is_empty())
+                .map(|request| (request.request_id, request.reply_to.clone())),
         );
         for (request_id, reply_to) in targets {
             self.send_oneway(
@@ -2245,24 +2414,48 @@ impl Manager {
         }
     }
 
-    /// Drive a top-level code update until its new defs have first values.
+    /// Serve the node as at a request boundary until a committed top-level
+    /// code update's new defs have first values, rechecking them after each
+    /// event and at the deadline; nothing polls. Commands are deferred, and
+    /// the deadline is checked after every event, so a steady stream of them
+    /// cannot postpone it. At the deadline, one bounded pass serves what is
+    /// already queued, so a value that arrived in time is not lost to the
+    /// timeout. Scaffolding: the wait keeps the caller's stack and
+    /// `Manager` borrow until #213 releases the borrow while it waits
     pub async fn await_first_values(&mut self, defs: &[(Symbol, Symbol)]) -> Result<(), EvalError> {
-        let deadline = web_time::Instant::now() + FIRST_VALUE_TIMEOUT;
-        let mut keepalive = web_time::Instant::now() + KEEPALIVE_INTERVAL;
+        let deadline = TimerInstant::now() + FIRST_VALUE_TIMEOUT;
         loop {
-            self.serve_network_events().await;
-            let Some(waiting) = self.first_values(defs).await? else {
+            // Applying the update may have released locks before this wait began.
+            self.wake_freed().await;
+            if self.first_values(defs).await?.is_none() {
                 return Ok(());
+            }
+            if TimerInstant::now() >= deadline {
+                // A value queued by now still counts, as when this wait
+                // polled: serve the queue once (one bounded pass) and recheck
+                self.serve_network_events().await;
+                return match self.first_values(defs).await? {
+                    None => Ok(()),
+                    Some(waiting) => Err(self.uninitialized(waiting)),
+                };
+            }
+            // As at the driver's boundary, due maintenance precedes a
+            // deferred backlog
+            let event = if self.maintenance_is_due() {
+                Event::Maintenance
+            } else if let Some(event) = self.take_deferred_network() {
+                Event::Network(event)
+            } else {
+                tokio::select! {
+                    biased;
+                    () = sleep_until(deadline) => continue,
+                    // A closed legacy network would report closure forever;
+                    // an attached inbox still delivers commands
+                    event = self.receive_event(),
+                        if !(self.network_closed && self.inbox.is_none()) => event,
+                }
             };
-            let now = web_time::Instant::now();
-            if now >= deadline {
-                return Err(self.uninitialized(waiting));
-            }
-            if now >= keepalive {
-                self.keepalive_waiters().await;
-                keepalive = now + KEEPALIVE_INTERVAL;
-            }
-            retry_backoff(10).await;
+            self.dispatch_runtime_event(event, true).await;
         }
     }
 
@@ -2366,14 +2559,12 @@ impl Manager {
         this_id: ServiceNetId,
         listener_def: Symbol,
     ) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_SUB_ID: AtomicU64 = AtomicU64::new(1);
         let addr = match self.remote_addr(owner) {
             Ok(a) => a,
             Err(_) => return,
         };
         let reply_to = self.local_reply_addr().await;
-        let request_id = NEXT_SUB_ID.fetch_add(1, Ordering::SeqCst);
+        let request_id = Self::next_request_id();
         let msg = MeerkatMessage::RequestUpdates {
             request_id,
             service: self.interner.get(owner).to_string(),
@@ -2591,12 +2782,15 @@ impl Manager {
         }
     }
 
-    /// Next event at a request boundary, including requests deferred by an RPC.
-    /// Never use this while a request is still executing.
-    pub fn try_recv_event(&mut self) -> Option<NetworkEvent> {
-        self.deferred_events
-            .pop_front()
-            .or_else(|| self.network.as_mut().and_then(|n| n.try_recv_event()))
+    fn take_deferred_network(&mut self) -> Option<NetworkEvent> {
+        let at = self
+            .deferred_events
+            .iter()
+            .position(|e| matches!(e, Event::Network(_)))?;
+        match self.deferred_events.remove(at) {
+            Some(Event::Network(event)) => Some(event),
+            _ => unreachable!(),
+        }
     }
 
     /// Dispatch at a request boundary, where participant transactions are stored
@@ -2681,123 +2875,309 @@ impl Manager {
         self.dispatch_events(false).await
     }
 
-    async fn dispatch_events(&mut self, serve: bool) {
-        while let Some(event) = if serve {
-            self.try_recv_event()
-        } else {
-            self.network.as_mut().and_then(|n| n.try_recv_event())
-        } {
-            match event {
-                NetworkEvent::MessageReceived { msg, peer } => match msg {
-                    // #24: reactive messages are not replies; handle them inline
-                    // here in async context rather than buffering them.
-                    msg @ (MeerkatMessage::RequestUpdates { .. }
-                    | MeerkatMessage::Update { .. }) => {
-                        self.serve_reactive(msg).await;
+    fn try_incoming(&mut self) -> Option<Event> {
+        match self.inbox.as_mut() {
+            Some(inbox) => inbox.rx.try_recv().ok(),
+            None => self
+                .network
+                .as_mut()
+                .and_then(|n| n.try_recv_event())
+                .map(Event::Network),
+        }
+    }
+
+    /// The next keepalive or held-update deadline. Only parked requests and
+    /// admitted updates need keepalives, so an idle node sets no timer. After
+    /// an idle spell the first keepalive may come early, which is harmless
+    fn maintenance_due(&self) -> Option<TimerInstant> {
+        let awaited = self.admitted_updates().next().is_some()
+            || self.wait_queue.values().any(|parked| !parked.is_empty());
+        self.completing_updates
+            .iter()
+            .map(|held| held.deadline)
+            .chain(awaited.then_some(self.keepalive_due))
+            .min()
+    }
+
+    /// Whether a keepalive or held-update deadline has passed, so that a
+    /// boundary serving a deferred backlog handles maintenance first
+    pub(crate) fn maintenance_is_due(&self) -> bool {
+        self.maintenance_due()
+            .is_some_and(|at| TimerInstant::now() >= at)
+    }
+
+    /// Await ingress or the next maintenance deadline, computed afresh on
+    /// each call, so a handler that adds a deadline needs to schedule nothing.
+    /// Handlers run after selection, never in a future cancelled by a
+    /// competing reply. Attached runtimes receive network events and commands
+    /// through one inbox; legacy entry points read the network directly.
+    pub(crate) async fn receive_event(&mut self) -> Event {
+        let at = self.maintenance_due();
+        tokio::select! {
+            biased;
+            () = async {
+                match at {
+                    Some(at) => sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => Event::Maintenance,
+            event = async {
+                match (self.inbox.as_mut(), self.network.as_mut()) {
+                    (Some(inbox), _) => inbox.rx.recv().await.unwrap_or(Event::Stop),
+                    (None, Some(net)) => net
+                        .recv_event()
+                        .await
+                        .map_or(Event::NetworkClosed, Event::Network),
+                    (None, None) => std::future::pending().await,
+                }
+            } => event,
+        }
+    }
+
+    pub(crate) async fn dispatch_runtime_event(&mut self, event: Event, serve: bool) {
+        match event {
+            Event::Network(event) => {
+                if let NetworkEvent::MessageReceived { msg, .. } = &event {
+                    if self.shutdown_deadline.is_some()
+                        && self.refused_while_shutting_down(msg).await
+                    {
+                        return;
                     }
-                    MeerkatMessage::UpdateServiceRequest {
-                        request_id,
-                        txn_id,
-                        service_name,
-                        source,
-                        reply_to,
-                    } => {
-                        self.apply_service_update(
-                            peer,
-                            request_id,
-                            txn_id,
-                            &service_name,
-                            &source,
-                            reply_to,
-                        )
-                        .await;
-                    }
-                    msg @ MeerkatMessage::ServiceCodeRequest { .. } => {
-                        Box::pin(self.serve_request(msg)).await;
-                    }
-                    msg @ (MeerkatMessage::LookupRequest { .. }
-                    | MeerkatMessage::ActionRequest { .. }
-                    | MeerkatMessage::Commit { .. }
-                    | MeerkatMessage::Abort { .. }) => {
-                        if serve {
-                            Box::pin(self.serve_request(msg)).await;
-                        } else {
-                            self.deferred_events
-                                .push_back(NetworkEvent::MessageReceived { msg, peer });
-                        }
-                    }
-                    msg @ MeerkatMessage::LockRequest { .. } if serve => {
-                        Box::pin(self.serve_request(msg)).await;
-                    }
-                    MeerkatMessage::LockRequest {
-                        request_id,
-                        txn_id,
-                        services,
-                        reply_to,
-                    } => {
-                        let res =
-                            Box::pin(self.handle_lock_request(txn_id.clone(), services)).await;
-                        let (success, error) = match res {
-                            Ok(()) => (true, None),
-                            Err(e) => (false, Some(e.to_string())),
-                        };
-                        let reply_msg = MeerkatMessage::LockResponse {
-                            request_id,
-                            txn_id: txn_id.clone(),
-                            success,
-                            error,
-                        };
-                        let target_addr = if !peer.is_empty() { peer } else { reply_to };
-                        if !target_addr.is_empty() {
-                            self.send_oneway(Address::new(&target_addr), reply_msg)
-                                .await;
-                        }
-                    }
-                    // Everything else is a reply: route it to its waiter.
-                    other => {
-                        let rid = match &other {
-                            // #39: code responses are replies routed to the waiting client.
-                            MeerkatMessage::LookupResponse { request_id, .. }
-                            | MeerkatMessage::LookupError { request_id, .. }
-                            | MeerkatMessage::ActionResponse { request_id, .. }
-                            | MeerkatMessage::CommitResponse { request_id, .. }
-                            | MeerkatMessage::AbortResponse { request_id, .. }
-                            | MeerkatMessage::LockResponse { request_id, .. }
-                            | MeerkatMessage::WaitParked { request_id, .. }
-                            | MeerkatMessage::ServiceCodeResponse { request_id, .. }
-                            | MeerkatMessage::ServiceCodeError { request_id, .. }
-                            | MeerkatMessage::UpdateServiceResponse { request_id, .. } => {
-                                Some(*request_id)
-                            }
-                            MeerkatMessage::Ping { .. }
-                            | MeerkatMessage::Pong { .. }
-                            | MeerkatMessage::Announce { .. }
-                            | MeerkatMessage::Transaction { .. }
-                            | MeerkatMessage::Propagation { .. }
-                            | MeerkatMessage::LookupRequest { .. }
-                            | MeerkatMessage::ActionRequest { .. }
-                            | MeerkatMessage::Commit { .. }
-                            | MeerkatMessage::Abort { .. }
-                            | MeerkatMessage::LockRequest { .. }
-                            | MeerkatMessage::RequestUpdates { .. }
-                            // #39: an incoming code request is handled server-side, not a reply.
-                            | MeerkatMessage::ServiceCodeRequest { .. }
-                            | MeerkatMessage::UpdateServiceRequest { .. }
-                            | MeerkatMessage::Update { .. } => None,
-                        };
-                        if let Some(request_id) = rid {
-                            if let Some(tx) = self.pending_replies.remove(&request_id) {
-                                let _ = tx.send(other);
-                            }
-                        }
-                    }
-                },
-                NetworkEvent::SendFailed { .. } => {}
-                NetworkEvent::PeerConnected { .. } => {}
-                NetworkEvent::PeerDisconnected { .. } => {}
+                }
+                self.dispatch_event(event, serve).await;
+            }
+            Event::Maintenance => {
+                if TimerInstant::now() >= self.keepalive_due {
+                    self.keepalive_waiters().await;
+                    self.keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
+                }
+            }
+            // Even a local post-commit first-value wait may serve network
+            // requests, but must not start the next command before it finishes.
+            command @ (Event::Command(_) | Event::Stop) => {
+                self.deferred_events.push_back(command);
+                return;
+            }
+            Event::NetworkClosed => {
+                self.network_closed = true;
+                return;
             }
         }
+        // Deliveries, code updates and commits can give held updates their
+        // first values, and maintenance includes their deadlines
         self.complete_code_updates().await;
+    }
+
+    async fn dispatch_events(&mut self, serve: bool) {
+        // A read budget: at most as many inbox reads as events queued on entry,
+        // so a producer that keeps submitting commands, which this pass only
+        // defers, cannot keep the caller (such as a first-value wait at its
+        // deadline) from its own checks. A nested RPC may still take newer
+        // events. Legacy callers read the network directly, as before.
+        let mut queued = self
+            .inbox
+            .as_ref()
+            .map_or(usize::MAX, |inbox| inbox.rx.len());
+        loop {
+            let event = match serve.then(|| self.take_deferred_network()).flatten() {
+                Some(event) => Event::Network(event),
+                None if queued > 0 => {
+                    queued -= 1;
+                    match self.try_incoming() {
+                        Some(event) => event,
+                        None => break,
+                    }
+                }
+                None => break,
+            };
+            self.dispatch_runtime_event(event, serve).await;
+        }
+        // Legacy loops on this pass, such as the browser adapter's, wait on no
+        // deadline, so held updates time out here
+        self.complete_code_updates().await;
+    }
+
+    /// Handle one event, at a request boundary (`serve`) or while awaiting an
+    /// RPC, when requests that need the caller's state are deferred
+    async fn dispatch_event(&mut self, event: NetworkEvent, serve: bool) {
+        match event {
+            NetworkEvent::MessageReceived { msg, peer } => match msg {
+                // #24: reactive messages are not replies; handle them inline
+                // here in async context rather than buffering them.
+                msg @ (MeerkatMessage::RequestUpdates { .. } | MeerkatMessage::Update { .. }) => {
+                    self.serve_reactive(msg).await;
+                }
+                MeerkatMessage::UpdateServiceRequest {
+                    request_id,
+                    txn_id,
+                    service_name,
+                    source,
+                    reply_to,
+                } => {
+                    self.apply_service_update(
+                        peer,
+                        request_id,
+                        txn_id,
+                        &service_name,
+                        &source,
+                        reply_to,
+                    )
+                    .await;
+                }
+                msg @ MeerkatMessage::ServiceCodeRequest { .. } => {
+                    Box::pin(self.serve_request(msg)).await;
+                }
+                MeerkatMessage::Abort {
+                    request_id,
+                    txn_id,
+                    reply_to,
+                } if self.running.doom(&txn_id) => {
+                    self.send_oneway(
+                        Address::new(reply_to),
+                        MeerkatMessage::AbortResponse { request_id },
+                    )
+                    .await;
+                }
+                // Scaffolding, removed by #213: a read-back into a running
+                // transaction can't be served while its execution holds the
+                // `Manager`, so reject it rather than queue it until timeout.
+                // Once execution suspends, route these to that execution.
+                MeerkatMessage::LookupRequest {
+                    request_id,
+                    txn_id: Some(tid),
+                    reply_to,
+                    ..
+                } if self.running.contains(&tid) => {
+                    let error = self.read_back_error(&tid).to_string();
+                    self.send_oneway(
+                        Address::new(reply_to),
+                        MeerkatMessage::LookupError { request_id, error },
+                    )
+                    .await;
+                }
+                MeerkatMessage::ActionRequest {
+                    request_id,
+                    txn_id: Some(tid),
+                    reply_to,
+                    ..
+                } if self.running.contains(&tid) => {
+                    let error = Some(self.read_back_error(&tid).to_string());
+                    self.send_oneway(
+                        Address::new(reply_to),
+                        MeerkatMessage::ActionResponse {
+                            request_id,
+                            success: false,
+                            error,
+                            history: Vec::new(),
+                            writes: Vec::new(),
+                        },
+                    )
+                    .await;
+                }
+                msg @ (MeerkatMessage::LookupRequest { .. }
+                | MeerkatMessage::ActionRequest { .. }
+                | MeerkatMessage::Commit { .. }
+                | MeerkatMessage::Abort { .. }) => {
+                    if serve {
+                        Box::pin(self.serve_request(msg)).await;
+                    } else {
+                        self.deferred_events
+                            .push_back(Event::Network(NetworkEvent::MessageReceived { msg, peer }));
+                    }
+                }
+                MeerkatMessage::LockRequest {
+                    request_id,
+                    txn_id,
+                    reply_to,
+                    ..
+                } if self.running.rejects_locks(&txn_id) => {
+                    self.send_oneway(
+                        Address::new(reply_to),
+                        MeerkatMessage::LockResponse {
+                            request_id,
+                            txn_id,
+                            success: false,
+                            error: Some(
+                                EvalError::RunningTransaction(
+                                    "cannot acquire locks for an aborting transaction".into(),
+                                )
+                                .to_string(),
+                            ),
+                        },
+                    )
+                    .await;
+                }
+                msg @ MeerkatMessage::LockRequest { .. } if serve => {
+                    Box::pin(self.serve_request(msg)).await;
+                }
+                MeerkatMessage::LockRequest {
+                    request_id,
+                    txn_id,
+                    services,
+                    reply_to,
+                } => {
+                    let res = Box::pin(self.handle_lock_request(txn_id.clone(), services)).await;
+                    let (success, error) = match res {
+                        Ok(()) => (true, None),
+                        Err(e) => (false, Some(e.to_string())),
+                    };
+                    let reply_msg = MeerkatMessage::LockResponse {
+                        request_id,
+                        txn_id: txn_id.clone(),
+                        success,
+                        error,
+                    };
+                    // `peer` is a bare PeerId, not a dialable address.
+                    self.send_oneway(Address::new(reply_to), reply_msg).await;
+                }
+                // Everything else is a reply: route it to its waiter.
+                other => {
+                    let rid = match &other {
+                    // #39: code responses are replies routed to the waiting client.
+                    MeerkatMessage::LookupResponse { request_id, .. }
+                    | MeerkatMessage::LookupError { request_id, .. }
+                    | MeerkatMessage::ActionResponse { request_id, .. }
+                    | MeerkatMessage::CommitResponse { request_id, .. }
+                    | MeerkatMessage::AbortResponse { request_id, .. }
+                    | MeerkatMessage::LockResponse { request_id, .. }
+                    | MeerkatMessage::WaitParked { request_id, .. }
+                    | MeerkatMessage::ServiceCodeResponse { request_id, .. }
+                    | MeerkatMessage::ServiceCodeError { request_id, .. }
+                    | MeerkatMessage::UpdateServiceResponse { request_id, .. } => {
+                        Some(*request_id)
+                    }
+                    MeerkatMessage::Ping { .. }
+                    | MeerkatMessage::Pong { .. }
+                    | MeerkatMessage::Announce { .. }
+                    | MeerkatMessage::Transaction { .. }
+                    | MeerkatMessage::Propagation { .. }
+                    | MeerkatMessage::LookupRequest { .. }
+                    | MeerkatMessage::ActionRequest { .. }
+                    | MeerkatMessage::Commit { .. }
+                    | MeerkatMessage::Abort { .. }
+                    | MeerkatMessage::LockRequest { .. }
+                    | MeerkatMessage::RequestUpdates { .. }
+                    // #39: an incoming code request is handled server-side, not a reply.
+                    | MeerkatMessage::ServiceCodeRequest { .. }
+                    | MeerkatMessage::UpdateServiceRequest { .. }
+                    | MeerkatMessage::Update { .. } => None,
+                };
+                    if let Some(request_id) = rid {
+                        let mailbox = if matches!(other, MeerkatMessage::WaitParked { .. }) {
+                            self.pending_replies.get(&request_id).cloned()
+                        } else {
+                            self.pending_replies.remove(&request_id)
+                        };
+                        if let Some(mailbox) = mailbox {
+                            let _ = mailbox.send(other);
+                        }
+                    }
+                }
+            },
+            NetworkEvent::SendFailed { .. } => {}
+            NetworkEvent::PeerConnected { .. } => {}
+            NetworkEvent::PeerDisconnected { .. } => {}
+        }
     }
 
     /// Rebuild a structured error from a failure a remote node reported.
@@ -2826,13 +3206,23 @@ impl Manager {
     ///     `err` (`String`): The `Display` text a remote node reported
     ///
     /// Returns:
-    ///     `EvalError`: `WaitDieAbort` for a lock conflict, otherwise
-    ///     `LocalDispatchFailed`
+    ///     `EvalError`: preserves lock conflicts and running-transaction errors;
+    ///     other failures become `LocalDispatchFailed`
     fn remote_error(err: String) -> EvalError {
+        if let Some(reason) = err.strip_prefix(RUNNING_TRANSACTION_PREFIX) {
+            return EvalError::RunningTransaction(reason.to_string());
+        }
         match err.strip_prefix(WAIT_DIE_DISPLAY_PREFIX) {
             Some(reason) => EvalError::WaitDieAbort(reason.to_string()),
             None => EvalError::LocalDispatchFailed(err),
         }
+    }
+
+    fn read_back_error(&self, tid: &TxnId) -> EvalError {
+        EvalError::RunningTransaction(format!(
+            "read-back into {tid:?} on node {} is not supported until #213",
+            self.node_id
+        ))
     }
 
     /// Identify a composed action by what its dispatch ships, so a replay can
@@ -2846,7 +3236,16 @@ impl Manager {
         Ok(hasher.finish())
     }
 
-    /// shared by remote_lookup and remote_action.
+    /// All RPC kinds share the reply table, including nested requests.
+    pub(crate) fn next_request_id() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Send `msg` as request `request_id` and await its reply, serving the
+    /// events allowed during an RPC meanwhile. Shared by remote reads,
+    /// composed actions, lock requests and the other RPCs.
     pub async fn send_and_await_reply(
         &mut self,
         addr: Address,
@@ -2854,10 +3253,35 @@ impl Manager {
         request_id: u64,
         timeout_msg: String,
     ) -> Result<MeerkatMessage, EvalError> {
-        // Send the message
-        let net = self.network.as_mut().ok_or_else(|| {
-            EvalError::LocalDispatchFailed("No network layer available".to_string())
-        })?;
+        let mut wait = self
+            .send_request(addr, msg, request_id, timeout_msg)
+            .await?;
+        let reply = self.serve_until(&mut wait).await;
+        if reply.is_err() {
+            self.pending_replies.remove(&request_id);
+        }
+        reply
+    }
+
+    /// Send `msg` and register `request_id`'s mailbox, the part of an RPC that
+    /// needs the `Manager`
+    async fn send_request(
+        &mut self,
+        addr: Address,
+        msg: MeerkatMessage,
+        request_id: u64,
+        timeout_msg: String,
+    ) -> Result<ReplyWait, EvalError> {
+        if self.network.is_none() {
+            return Err(EvalError::LocalDispatchFailed(
+                "No network layer available".to_string(),
+            ));
+        }
+        // Registered before sending, so a reply can never precede it. The
+        // terminal reply removes it; a keepalive leaves it (#307)
+        let (tx, mailbox) = mpsc::unbounded_channel::<MeerkatMessage>();
+        self.pending_replies.insert(request_id, tx);
+        let net = self.network.as_mut().expect("checked above");
         let reply = net
             .handle_command(NetworkCommand::SendMessage {
                 addr: addr.clone(),
@@ -2865,117 +3289,41 @@ impl Manager {
             })
             .await;
         if let NetworkReply::Failure(e) = reply {
+            self.pending_replies.remove(&request_id);
             log::warn!("Failed to dispatch request to {}: {}", addr.0, e);
             return Err(EvalError::LocalDispatchFailed(e));
         }
+        Ok(ReplyWait {
+            mailbox,
+            deadline: TimerInstant::now() + REPLY_TIMEOUT,
+            timeout_msg,
+            shutdown_deadline: self.shutdown_deadline,
+        })
+    }
 
-        // Register oneshot channel for this request
-        let (tx, mut rx) = oneshot::channel::<MeerkatMessage>();
-        self.pending_replies.insert(request_id, tx);
-        let mut last_keepalive = web_time::Instant::now();
-
-        // Loop dispatching pending network events then checking for reply,
-        // timeout, or a short yield. The loop is required until the background
-        // message-loop architecture is implemented as a follow-up.
-        //
-        // #39: the timer is platform-split. Native uses tokio's timer; wasm has
-        // no tokio timer driver in the browser, so it uses gloo-timers, the same
-        // way spawn_event_loop is split between tokio and wasm_bindgen_futures.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let timeout = tokio::time::sleep(REPLY_TIMEOUT);
-            tokio::pin!(timeout);
-
-            loop {
-                self.dispatch_network_events().await;
-                if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-                    self.keepalive_waiters().await;
-                    last_keepalive = web_time::Instant::now();
+    /// Step 3's pump: until `wait` has its reply, handle each event as it
+    /// arrives, as allowed during an RPC, and keep this node's parked requests
+    /// alive. Nothing polls: it awaits the reply, the inbox and the keepalive
+    /// timer together, and handles what arrived afterwards. #213 removes it,
+    /// when a suspended caller awaits `wait.reply()` with the `Manager` released
+    async fn serve_until(&mut self, wait: &mut ReplyWait) -> Result<MeerkatMessage, EvalError> {
+        loop {
+            let event = tokio::select! {
+                biased;
+                // A passed deadline does not drain callbacks that could start
+                // another RPC. A reply already in the mailbox wins the tie.
+                reply = wait.reply() => return reply,
+                () = std::future::ready(()), if self.network_closed => {
+                    return Err(EvalError::LocalDispatchFailed(
+                        "The network layer shut down".into(),
+                    ));
                 }
-                tokio::select! {
-                    biased;
-                    result = &mut rx => {
-                        match result {
-                            // Owner parked our request (wait-die wait): it is
-                            // alive and still queued, so reset the timeout,
-                            // re-register a fresh reply channel, and keep waiting.
-                            Ok(MeerkatMessage::WaitParked { .. }) => {
-                                let (ntx, nrx) = oneshot::channel::<MeerkatMessage>();
-                                self.pending_replies.insert(request_id, ntx);
-                                rx = nrx;
-                                timeout
-                                    .as_mut()
-                                    .reset(tokio::time::Instant::now() + REPLY_TIMEOUT);
-                            }
-                            Ok(msg) => return Ok(msg),
-                            Err(_) => {
-                                return Err(EvalError::LocalDispatchFailed(
-                                    "Reply channel closed".to_string(),
-                                ))
-                            }
-                        }
-                    }
-                    _ = &mut timeout => {
-                        self.pending_replies.remove(&request_id);
-                        return Err(EvalError::LocalDispatchFailed(timeout_msg));
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-                }
-            }
-        }
-
-        #[cfg(target_arch = "wasm32")]
-        {
-            use futures::FutureExt;
-
-            // Deadline tracked with performance.now() via instant/web-time-free
-            // arithmetic: recreate the timeout each iteration rather than reset.
-            let mut remaining_ms = REPLY_TIMEOUT.as_millis() as i64;
-            loop {
-                self.dispatch_network_events().await;
-                if last_keepalive.elapsed() >= KEEPALIVE_INTERVAL {
-                    self.keepalive_waiters().await;
-                    last_keepalive = web_time::Instant::now();
-                }
-
-                // #39: SendWrapper makes the (browser-thread-only) timer
-                // futures Send so callers on the Send-bounded eval path still
-                // compile. Safe: wasm is single-threaded, so the future is only
-                // ever polled on its origin thread.
-                let mut timeout = send_wrapper::SendWrapper::new(
-                    gloo_timers::future::TimeoutFuture::new(remaining_ms.max(0) as u32),
-                )
-                .fuse();
-                let mut yield_tick =
-                    send_wrapper::SendWrapper::new(gloo_timers::future::TimeoutFuture::new(10))
-                        .fuse();
-
-                futures::select! {
-                    result = (&mut rx).fuse() => {
-                        match result {
-                            Ok(MeerkatMessage::WaitParked { .. }) => {
-                                let (ntx, nrx) = oneshot::channel::<MeerkatMessage>();
-                                self.pending_replies.insert(request_id, ntx);
-                                rx = nrx;
-                                remaining_ms = REPLY_TIMEOUT.as_millis() as i64;
-                            }
-                            Ok(msg) => return Ok(msg),
-                            Err(_) => {
-                                return Err(EvalError::LocalDispatchFailed(
-                                    "Reply channel closed".to_string(),
-                                ))
-                            }
-                        }
-                    }
-                    _ = timeout => {
-                        self.pending_replies.remove(&request_id);
-                        return Err(EvalError::LocalDispatchFailed(timeout_msg));
-                    }
-                    _ = yield_tick => {
-                        remaining_ms -= 10;
-                    }
-                }
-            }
+                event = self.receive_event() => event,
+            };
+            self.dispatch_runtime_event(event, false).await;
+            // Recheck the reply and deadline after each event. A producer can
+            // keep the inbox nonempty indefinitely, including with commands
+            // that this pump only defers.
         }
     }
 
@@ -3079,10 +3427,7 @@ impl Manager {
         path: &str,
         server_addr: Address,
     ) -> Result<String, EvalError> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-        let request_id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let request_id = Self::next_request_id();
         let reply_to = self.local_reply_addr().await;
 
         let msg = MeerkatMessage::ServiceCodeRequest {
@@ -3111,41 +3456,18 @@ impl Manager {
         }
     }
 
-    /// Perform a remote variable lookup over the network
-    ///
-    /// Sends a lookup query to the node owning the remote service and registers
-    /// the local node as a transaction participant.
-    ///
-    /// Args:
-    ///     service (Symbol): The remote service symbol
-    ///     member (Symbol): The member/variable symbol within the service
-    ///     txn (Option<&mut Transaction>): The active transaction context
-    ///
-    /// Returns:
-    ///     Result<Value, EvalError>: The retrieved value, or a network/timeout error
+    /// Read a member of a remote service from its owner, with the owner's
+    /// clock and Sources for it. Inside a transaction, the owner reads it
+    /// under the shared id and joins as a participant.
     ///
     /// Raises:
     ///     EvalError::LocalDispatchFailed: If a timeout or dispatch error occurs
-    pub async fn remote_lookup(
-        &mut self,
-        service: Symbol,
-        member: Symbol,
-        txn: Option<&mut Transaction>,
-    ) -> Result<Value, EvalError> {
-        self.remote_lookup_with_clock(service, member, txn)
-            .await
-            .map(|(value, _, _)| value)
-    }
-
-    async fn remote_lookup_with_clock(
+    async fn remote_lookup(
         &mut self,
         service: Symbol,
         member: Symbol,
         mut txn: Option<&mut Transaction>,
     ) -> Result<ReadEntry, EvalError> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
         // Remote reads are always served by the owning node, which holds this
         // transaction's buffered writes and read locks. We deliberately do not
         // reuse a cached result on the requesting side: a def's value can change
@@ -3155,7 +3477,7 @@ impl Manager {
         // with the owner's buffered state. (Caching provably-immutable reads to
         // save round-trips could be a later optimization.)
         let addr = self.remote_addr(service)?;
-        let request_id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
+        let request_id = Self::next_request_id();
         let reply_to = self.local_reply_addr().await;
         let shared_tid = txn.as_ref().map(|t| t.id.clone());
 
@@ -3196,6 +3518,9 @@ impl Manager {
                 sources,
                 ..
             } => {
+                if let Some(t) = txn.as_ref() {
+                    self.running.check(&t.id)?;
+                }
                 let value = codec::decode_value(value, &mut self.interner)
                     .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
                 let clock = clock
@@ -3213,7 +3538,7 @@ impl Manager {
                     // here. Only the clock is kept: the value is fetched again
                     // on every read
                     if let Some(clock) = &entry.1 {
-                        txn.participant_history = join_clocks([&txn.participant_history, clock]);
+                        merge_clock(&mut txn.participant_history, clock);
                     }
                     // Initialization keeps the pair: it stamps and seeds the
                     // def that read it
@@ -3266,28 +3591,25 @@ impl Manager {
         member: Symbol,
         tid: TxnId,
     ) -> Result<ReadEntry, EvalError> {
-        let mut txn = self
-            .pending_txns
-            .remove(&tid)
-            .unwrap_or_else(|| Transaction::new(tid.clone()));
-        match self
+        let mut txn = self.checkout_transaction(tid.clone());
+        let result = self
             .lookup_with_clock(member, service, Some(&mut txn))
-            .await
-        {
+            .await;
+        match txn.finish(result) {
             Ok(v) => {
-                self.pending_txns.insert(tid, txn);
+                self.pending_txns.insert(tid, txn.into_inner());
                 Ok(v)
             }
             Err(e) => {
                 // Wait-die wait: preserve the transaction so the parked read can
                 // resume on release; any other failure releases and drops it.
                 if matches!(e, EvalError::WaitOn(_)) {
-                    self.pending_txns.insert(tid, txn);
+                    self.pending_txns.insert(tid, txn.into_inner());
                     return Err(e);
                 }
                 // Could not acquire the read lock (e.g. conflict): release any
                 // locks taken and do not keep this transaction prepared.
-                self.discard_failed_participant_txn(txn).await;
+                self.discard_failed_participant_txn(&txn).await;
                 Err(e)
             }
         }
@@ -3300,15 +3622,12 @@ impl Manager {
         env: Vec<(Symbol, Value)>,
         mut txn: Option<&mut Transaction>,
     ) -> Result<(), EvalError> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ACTION_ID: AtomicU64 = AtomicU64::new(1);
-
         // Dial the node address embedded in the `ServiceNetId`; send the
         // slug as the service name the remote node uses to find its local
         // service. This works even if the service was never imported
         // into the current scope
         let (addr, slug) = Self::split_service_net_id(service_net_id);
-        let request_id = NEXT_ACTION_ID.fetch_add(1, Ordering::SeqCst);
+        let request_id = Self::next_request_id();
         let reply_to = self.local_reply_addr().await;
 
         // When part of a transaction, ship its id so the remote node executes
@@ -3348,6 +3667,10 @@ impl Manager {
         // and stop here if a parked run already completed it (`composed_done`)
         let mut claim = None;
         if let Some(t) = txn.as_deref_mut() {
+            // The action may write, on another node, what a def here was
+            // computed from, so forget them all (§3b of task 12). A replay
+            // that skips the action forgets them just the same
+            t.computed.clear();
             let seq = t.composed_seq;
             t.composed_seq += 1;
             let call = ComposedCall {
@@ -3405,6 +3728,9 @@ impl Manager {
                 ..
             } => {
                 if success {
+                    if let Some(t) = txn.as_ref() {
+                        self.running.check(&t.id)?;
+                    }
                     // Record completion before decoding metadata: the remote
                     // action has already run and must not run again on replay.
                     if let Some(txn) = txn {
@@ -3415,7 +3741,7 @@ impl Manager {
                             .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
                         let writes = codec::decode_sources(writes, &mut self.interner)
                             .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
-                        txn.participant_history = join_clocks([&txn.participant_history, &history]);
+                        merge_clock(&mut txn.participant_history, &history);
                         txn.participant_writes.extend(writes);
                     }
                     Ok(())
@@ -3591,7 +3917,18 @@ impl Manager {
     /// (`Manager::take_freed_awaiting_wake`), oldest first
     pub async fn wake_freed(&mut self) {
         let freed = self.take_freed_awaiting_wake();
+        // Take every ready waiter before running any. Waking key by key from
+        // this snapshot would wake a second waiter for a key that a nested
+        // wake has already served, against its new holder
         for parked in self.take_ready_waiters(&freed) {
+            if self
+                .shutdown_deadline
+                .is_some_and(|at| TimerInstant::now() >= at)
+            {
+                // Out of the queue already, so refused here, not by shutdown
+                self.refuse(parked).await;
+                continue;
+            }
             // Boxed: this and `run_and_reply_or_park` are mutually recursive
             Box::pin(self.run_and_reply_or_park(parked)).await;
         }
@@ -3875,30 +4212,14 @@ impl Manager {
         }
     }
 
-    /// Attempt to acquire a write lock on a service variable
-    ///
-    /// If lock contention occurs, determines whether the transaction
-    /// should wait or die according to the wait-die deadlock prevention
-    /// scheme
-    ///
-    /// Args:
-    ///     `service_name` (`Symbol`): The symbol of the service
-    ///     `var` (`Symbol`): The symbol of the variable to lock
-    ///     `txn_id` (`&TxnId`): The ID of the requesting transaction
-    ///
-    /// Returns:
-    ///     `Result<(), EvalError>`: `Ok` on successful lock acquisition, or an error
-    ///
-    /// Raises:
-    ///     `EvalError::VarNotFound`: If the variable does not exist
-    ///     `EvalError::ServiceNotFound`: If the service does not exist
-    ///     `EvalError::WaitDieAbort`: If the transaction aborts under wait-die
-    ///     `EvalError::WaitOn`: If the transaction must wait for the lock
+    /// Take or upgrade a member write lock. Code updates may introduce new
+    /// members, while value transactions can write only to existing ones.
     fn acquire_write_lock(
         &mut self,
         service_name: Symbol,
         var: Symbol,
         txn_id: &TxnId,
+        allow_new_member: bool,
     ) -> Result<(), EvalError> {
         let sid = self.service_net_id_for_name(service_name);
         let service = self.services.get_mut(&service_name).ok_or_else(|| {
@@ -3908,11 +4229,21 @@ impl Manager {
             ))
         })?;
         service_boundary(service, txn_id, &sid, service_name, &self.interner)?;
-        let var_state = service
-            .vars
-            .entry(var)
-            .or_insert_with(|| VarState::new(Value::Int { val: 0 }));
-        if var_state.lock.try_write(txn_id) {
+        let var_state = if allow_new_member {
+            service
+                .vars
+                .entry(var)
+                .or_insert_with(|| VarState::new(Value::Int { val: 0 }))
+        } else {
+            service.vars.get_mut(&var).ok_or_else(|| {
+                EvalError::VarNotFound(format!(
+                    "Variable '{}' not found in service '{}'",
+                    self.interner.get(var),
+                    self.interner.get(service_name)
+                ))
+            })?
+        };
+        if var_state.lock.try_write(txn_id) || var_state.lock.upgrade_to_write(txn_id) {
             Ok(())
         } else {
             match var_state.lock.wait_die(txn_id) {
@@ -3977,55 +4308,6 @@ impl Manager {
         }
     }
 
-    /// Upgrade an existing read lock to a write lock on a service variable
-    ///
-    /// Used for read-then-write patterns in transactions to avoid conflicts
-    ///
-    /// Args:
-    ///     `service_name` (`Symbol`): The symbol of the service
-    ///     `var` (`Symbol`): The symbol of the variable to lock
-    ///     `txn_id` (`&TxnId`): The ID of the requesting transaction
-    ///
-    /// Returns:
-    ///     `Result<(), EvalError>`: `Ok` on successful lock upgrade, or an error
-    ///
-    /// Raises:
-    ///     `EvalError::VarNotFound`: If the variable does not exist
-    ///     `EvalError::ServiceNotFound`: If the service does not exist
-    ///     `EvalError::WaitDieAbort`: If the transaction aborts under wait-die
-    ///     `EvalError::WaitOn`: If the transaction must wait for the lock
-    fn upgrade_to_write_lock(
-        &mut self,
-        service_name: Symbol,
-        var: Symbol,
-        txn_id: &TxnId,
-    ) -> Result<(), EvalError> {
-        let sid = self.service_net_id_for_name(service_name);
-        let service = self.services.get_mut(&service_name).ok_or_else(|| {
-            EvalError::ServiceNotFound(format!(
-                "Service '{}' not found",
-                self.interner.get(service_name)
-            ))
-        })?;
-        service_boundary(service, txn_id, &sid, service_name, &self.interner)?;
-        let var_state = service.vars.get_mut(&var).ok_or_else(|| {
-            EvalError::VarNotFound(format!("Variable '{}' not found", self.interner.get(var)))
-        })?;
-        if var_state.lock.upgrade_to_write(txn_id) {
-            Ok(())
-        } else {
-            match var_state.lock.wait_die(txn_id) {
-                crate::runtime::txn::WaitDie::Die => Err(EvalError::WaitDieAbort(format!(
-                    "transaction died contending to upgrade lock on '{}'",
-                    self.interner.get(var)
-                ))),
-                crate::runtime::txn::WaitDie::Wait => {
-                    Err(EvalError::WaitOn(WaitKey::Member(sid, var)))
-                }
-            }
-        }
-    }
-
     /// Helper to get all locked keys (variables and service locks) for a transaction
     fn all_locked_keys(&self, txn: &Transaction) -> HashSet<WaitKey> {
         let mut keys = HashSet::new();
@@ -4073,64 +4355,61 @@ impl Manager {
         self.freed_awaiting_wake.extend(waited_on);
     }
 
-    /// Execute action statements as a transaction with lazy lock
-    /// acquisition
-    ///
-    /// Locks are acquired on demand as each variable is first read or
-    /// written during execution (inside `lookup` and `assign`), rather
-    /// than upfront.
-    /// This handles actions invoked via function calls and conditional
-    /// branches, where the set of accessed variables cannot be
-    /// determined statically.
-    /// Read values are cached in the transaction to avoid re-fetching
-    /// (which also avoids redundant network round-trips for remote
-    /// reads)
-    ///
-    /// On completion, a commit records `latest_write_txn` for written
-    /// variables, then all locks are released (always, even on error)
-    ///
-    /// If a lock cannot be acquired, wait-die deadlock prevention
-    /// determines whether the transaction waits or dies
-    pub async fn execute_action_with_txn(
+    /// Execute an action with lazy locking and retry the whole action on wait-die.
+    /// A client statement uses the same driver and publishes its effect on commit.
+    async fn execute_transaction(
         &mut self,
         service_name: Symbol,
         stmts: &[ActionStmt],
         initial_env: &[(Symbol, Value)],
-    ) -> Result<(), EvalError> {
+        session_clock: Option<&mut VClock>,
+    ) -> Result<ExecuteEffect, EvalError> {
         let mut txn_id = TxnId::new(self.node_id);
 
         loop {
-            let mut txn = Transaction::new(txn_id.clone());
-
-            let mut env: Vec<(Symbol, Value)> = initial_env.to_vec();
-            let mut exec_error = execute_seq(stmts, &mut env, self, service_name, Some(&mut txn))
+            let mut txn = self.checkout_transaction(txn_id.clone());
+            let effect = match stmts {
+                [stmt] => execute(stmt, initial_env, self, service_name, &mut txn).await,
+                _ => execute_seq(
+                    stmts,
+                    &mut initial_env.to_vec(),
+                    self,
+                    service_name,
+                    &mut txn,
+                )
                 .await
-                .err();
-            // A function value written is committed only if the defs
-            // applying it keep the reads they were installed with
-            if exec_error.is_none() {
-                exec_error = self.check_buffered_writes(&mut txn).err();
+                .map(|()| ExecuteEffect::None),
             }
-
-            // Both wait-die outcomes retry the whole transaction. A participant
-            // told to wait parks on `wait_queue`, but an originator drives its
-            // own transaction and has no queue to park in, so retrying is how
-            // it waits.
-            if let Some(EvalError::WaitDieAbort(_) | EvalError::WaitOn(_)) = &exec_error {
-                self.abort_participants(&txn).await;
-                self.release_all_locks(&txn);
-                if txn_id.iteration < MAX_WAIT_DIE_RETRIES {
-                    txn_id = txn_id.retry();
-                    let backoff = match exec_error {
-                        Some(EvalError::WaitOn(_)) => WAIT_ON_RETRY_BACKOFF_MS,
-                        _ => WAIT_DIE_RETRY_BACKOFF_MS,
-                    };
-                    retry_backoff(backoff).await;
-                    continue;
+            .and_then(|effect| {
+                self.check_buffered_writes(&mut txn)?;
+                Ok(effect)
+            });
+            let error = match txn.finish(effect) {
+                Ok(effect) => {
+                    // A participant may refuse Commit after local writes were
+                    // installed (#191). Report the error without retrying them.
+                    txn.begin_commit()?;
+                    let committed = self.commit_txn(&mut txn, session_clock).await;
+                    self.release_all_locks(&txn);
+                    return committed.map(|()| effect);
                 }
-                // Out of retries. `WaitOn` never leaves this loop as itself:
-                // its `WaitKey` holds ids only this node can read back.
-                return Err(match exec_error.unwrap() {
+                Err(error) => error,
+            };
+            self.abort_participants(&txn).await;
+            self.release_all_locks(&txn);
+            // The attempt is already discarded. Abort forwarding can return
+            // to us during cleanup; it must not cancel a retry under a new ID.
+            drop(txn);
+
+            // A participant can park on its wait queue. The originator waits
+            // by retrying with fresh buffers under the same transaction age.
+            let backoff = match &error {
+                EvalError::WaitOn(_) => WAIT_ON_RETRY_BACKOFF_MS,
+                EvalError::WaitDieAbort(_) => WAIT_DIE_RETRY_BACKOFF_MS,
+                _ => return Err(error),
+            };
+            if txn_id.iteration == MAX_WAIT_DIE_RETRIES {
+                return Err(match error {
                     EvalError::WaitOn(key) => EvalError::WaitDieAbort(format!(
                         "gave up waiting for {} after {} retries",
                         self.describe_wait_key(&key),
@@ -4139,29 +4418,15 @@ impl Manager {
                     other => other,
                 });
             }
-
-            // A refused commit is reported, not swallowed: on `Ok` the CLI
-            // prints `@test(...) passed` for a transaction only part of which
-            // committed. There is no rollback to offer -- this node's writes
-            // are already stored (#191)
-            let error = match exec_error {
-                None => self.commit_txn(&txn).await,
-                Some(e) => {
-                    self.abort_participants(&txn).await;
-                    Some(e)
-                }
-            };
-
-            self.release_all_locks(&txn);
-
-            return error.map_or(Ok(()), Err);
+            txn_id = txn_id.retry();
+            retry_backoff(backoff).await;
         }
     }
 
     /// Render a contended lock key in program terms: `service '<name>'` or
     /// `'<service>.<member>'`, falling back to the raw `ServiceNetId` when the
     /// service is not local.
-    fn describe_wait_key(&self, key: &WaitKey) -> String {
+    pub(super) fn describe_wait_key(&self, key: &WaitKey) -> String {
         let name_of = |sid: &ServiceNetId| {
             self.service_name_for_net_id(sid)
                 .map(|n| self.interner.get(n).to_string())
@@ -4175,8 +4440,8 @@ impl Manager {
         }
     }
 
-    /// Commit a transaction on this node and on every participant, returning
-    /// the first participant's failure to commit (see `commit_participants`)
+    /// Commit a transaction on this node and on every participant. Publish the
+    /// resulting clock to the session only after the participants acknowledge.
     ///
     /// Stores this node's writes, commits the participants, and only then
     /// recomputes what derives from the writes. Propagating first would
@@ -4189,39 +4454,58 @@ impl Manager {
     ///
     /// Every write, here and on every participant, is stamped with the one
     /// `V_new` of §5.2, computed from what the participants reported
-    async fn commit_txn(&mut self, txn: &Transaction) -> Option<EvalError> {
-        let (v_base, write_set) = self.transaction_history(txn);
-        if write_set.is_empty() {
-            // Read-only transactions install no stamp; Commit just releases locks.
-            return self.commit_participants(txn, &VClock::new()).await;
+    async fn commit_txn(
+        &mut self,
+        txn: &mut Transaction,
+        session_clock: Option<&mut VClock>,
+    ) -> Result<(), EvalError> {
+        let (mut clock, write_set) = self.transaction_history(txn);
+        if let Some(previous) = session_clock.as_deref() {
+            merge_clock(&mut clock, previous);
         }
-        let clock = match commit_clock(v_base, &write_set) {
-            Ok(clock) => clock,
-            Err(e) => {
-                self.abort_participants(txn).await;
-                return Some(e);
-            }
+        // A stamp installed on a var or retained by a session must be
+        // representable, even when this statement only read.
+        if !write_set.is_empty() || session_clock.is_some() {
+            clock = match commit_clock(clock, &write_set) {
+                Ok(clock) => clock,
+                Err(e) => {
+                    self.abort_participants(txn).await;
+                    return Err(e);
+                }
+            };
+        }
+        let error = if write_set.is_empty() {
+            // Read-only participants need only the Commit that releases their locks.
+            self.commit_participants(txn, &VClock::new()).await
+        } else {
+            self.commit_stamped(txn, &clock).await
         };
-        self.commit_stamped(txn, &clock).await
+        if let Some(error) = error {
+            return Err(error);
+        }
+        if let Some(session_clock) = session_clock {
+            *session_clock = clock;
+        }
+        Ok(())
     }
 
     /// Store `txn`'s writes on this node with `clock`, the transaction's
     /// `V_new`, commit its participants with the same clock, then propagate
-    async fn commit_stamped(&mut self, txn: &Transaction, clock: &VClock) -> Option<EvalError> {
-        for ((sid, var), value) in &txn.written {
-            if let Some(service) = self.service_by_net_id_mut(sid) {
-                if let Some(var_state) = service.vars.get_mut(var) {
-                    var_state.value = value.clone();
-                    var_state.latest_write_txn = Some(txn.id.clone());
-                    var_state.vector_clock = clock.clone();
+    async fn commit_stamped(&mut self, txn: &mut Transaction, clock: &VClock) -> Option<EvalError> {
+        let mut changed = Vec::with_capacity(txn.written.len());
+        for ((sid, var), write) in txn.written.drain() {
+            if let Some(service) = self.service_by_net_id_mut(&sid) {
+                if let Some(state) = service.vars.get_mut(&var) {
+                    write.apply(&mut state.value);
+                    state.latest_write_txn = Some(txn.id.clone());
+                    state.vector_clock = clock.clone();
+                    changed.push((service.name, var));
                 }
             }
         }
         let error = self.commit_participants(txn, clock).await;
-        for (sid, var) in txn.written.keys() {
-            if let Some(name) = self.service_name_for_net_id(sid) {
-                self.propagate(name, *var).await;
-            }
+        for (service, var) in changed {
+            self.propagate(service, var).await;
         }
         error
     }
@@ -4259,10 +4543,7 @@ impl Manager {
         initial_env: &[(Symbol, Value)],
         tid: TxnId,
     ) -> Result<(), EvalError> {
-        let mut txn = self
-            .pending_txns
-            .remove(&tid)
-            .unwrap_or_else(|| Transaction::new(tid.clone()));
+        let mut txn = self.checkout_transaction(tid.clone());
         // A `WaitOn` parks the whole action and re-runs it from the first
         // statement, so a run that parks must leave the buffers as it found
         // them, or `x = x + 1` reads its own buffered `1` on replay and
@@ -4279,7 +4560,7 @@ impl Manager {
             txn.composed_seq,
         );
         let mut env: Vec<(Symbol, Value)> = initial_env.to_vec();
-        let mut exec_error = execute_seq(stmts, &mut env, self, service_name, Some(&mut txn))
+        let mut exec_error = execute_seq(stmts, &mut env, self, service_name, &mut txn)
             .await
             .err();
         if exec_error.is_none() {
@@ -4298,17 +4579,34 @@ impl Manager {
                 txn.composed_done.len() - start
             )));
         }
+        let exec_error = txn.finish(exec_error.map_or(Ok(()), Err)).err();
         if let Some(e) = exec_error {
             if matches!(e, EvalError::WaitOn(_)) {
                 (txn.written, txn.read_cache, txn.composed_seq) = before;
-                self.pending_txns.insert(tid, txn);
+                self.pending_txns.insert(tid, txn.into_inner());
                 return Err(e);
             }
-            self.discard_failed_participant_txn(txn).await;
+            self.discard_failed_participant_txn(&txn).await;
             return Err(e);
         }
-        self.pending_txns.insert(tid, txn);
+        self.pending_txns.insert(tid, txn.into_inner());
         Ok(())
+    }
+
+    /// Check out existing participant state or start a fresh attempt. All
+    /// pre-commit execution uses the same owner/registration lifetime.
+    ///
+    /// Participant state forgets its computed defs (§3c of task 12): while it
+    /// waited here, the transaction may have written their inputs on other
+    /// nodes, and only this event reaches the participant. Defs computed only
+    /// from this node's members could stay, but cost no round trip to redo.
+    pub(crate) fn checkout_transaction(&mut self, tid: TxnId) -> RunningTransaction {
+        let mut txn = self
+            .pending_txns
+            .remove(&tid)
+            .unwrap_or_else(|| Transaction::new(tid));
+        txn.computed.clear();
+        self.running.checkout(txn)
     }
 
     /// Participant side: apply and release a held transaction on `Commit`,
@@ -4322,10 +4620,10 @@ impl Manager {
         tid: &TxnId,
         clock: &VClock,
     ) -> Result<(), EvalError> {
-        let Some(txn) = self.pending_txns.remove(tid) else {
+        let Some(mut txn) = self.pending_txns.remove(tid) else {
             return Ok(());
         };
-        let forward_error = self.commit_stamped(&txn, clock).await;
+        let forward_error = self.commit_stamped(&mut txn, clock).await;
         // Held until here, like the originator holds its own. Today the
         // event loop is blocked for the whole of this call, so an earlier
         // release would be harmless. That stops being true under #28's
@@ -4345,13 +4643,15 @@ impl Manager {
     ///
     /// Args:
     ///     txn (Transaction): The transaction context
-    async fn discard_failed_participant_txn(&mut self, txn: Transaction) {
-        self.release_all_locks(&txn);
-        self.abort_participants(&txn).await;
+    async fn discard_failed_participant_txn(&mut self, txn: &Transaction) {
+        self.release_all_locks(txn);
+        self.abort_participants(txn).await;
     }
 
     /// Tell every participant of `txn` to abort
     pub(super) async fn abort_participants(&mut self, txn: &Transaction) {
+        let _running = self.running.enter(&txn.id);
+        self.running.begin_abort(&txn.id);
         for addr in txn.participants.iter().cloned().collect::<Vec<_>>() {
             self.send_abort(addr, &txn.id).await;
         }
@@ -4363,7 +4663,7 @@ impl Manager {
     /// The freed keys reach the server loop through `freed_awaiting_wake`
     pub async fn abort_participant(&mut self, tid: &TxnId) {
         if let Some(txn) = self.pending_txns.remove(tid) {
-            self.discard_failed_participant_txn(txn).await;
+            self.discard_failed_participant_txn(&txn).await;
         }
     }
 
@@ -4448,41 +4748,45 @@ impl Manager {
         codec::validate_lock_request(&services)
             .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
 
-        let mut txn = self
-            .pending_txns
-            .remove(&txn_id)
-            .unwrap_or_else(|| Transaction::new(txn_id.clone()));
-
+        let mut txn = self.checkout_transaction(txn_id.clone());
+        let prior_locked = txn.locked.clone();
+        let prior_service_locked = txn.service_locked.clone();
         let result = self.acquire_lock_group_internal(&mut txn, &services).await;
 
-        match result {
+        match txn.finish(result) {
             Ok(()) => {
-                self.pending_txns.insert(txn_id, txn);
+                if let Some(txn) = txn.park_locks() {
+                    self.pending_txns.insert(txn_id, txn);
+                }
                 Ok(())
             }
-            // CRITICAL: All-or-Nothing Eager Lock Group Release
-            // If a lock group acquisition encounters contention and
-            // yields `WaitOn`, we MUST NOT hold onto partial locks.
-            // Holding partial locks while parked would stall incoming
-            // atomic updates that require those same locks.
-            // On `WaitOn`, we immediately release all partial locks taken
-            // so far and clear the transaction's lock tracking sets,
-            // ensuring the transaction yields completely and retries
-            // from scratch when unparked
             Err(EvalError::WaitOn(key)) => {
-                self.release_all_locks(&txn);
-                txn.locked.clear();
-                txn.service_locked.clear();
+                // Release this request's partial acquisition before parking,
+                // preserving locks that protect earlier work under the same ID.
+                let acquired = txn
+                    .locked
+                    .difference(&prior_locked)
+                    .map(|(sid, member)| WaitKey::Member(sid.clone(), *member))
+                    .chain(
+                        txn.service_locked
+                            .difference(&prior_service_locked)
+                            .cloned()
+                            .map(WaitKey::Service),
+                    )
+                    .collect();
+                self.release_locks(&acquired, &txn.id);
+                txn.locked = prior_locked;
+                txn.service_locked = prior_service_locked;
+                // WaitOn is local: acquisition has not sent any remote requests.
+                // Existing participants belong to earlier work and must survive.
 
-                // Abort sub-participants to release remote partial locks
-                self.abort_participants(&txn).await;
-                txn.participants.clear();
-
-                self.pending_txns.insert(txn_id, txn);
+                if let Some(txn) = txn.park_locks() {
+                    self.pending_txns.insert(txn_id, txn);
+                }
                 Err(EvalError::WaitOn(key))
             }
             Err(e) => {
-                self.discard_failed_participant_txn(txn).await;
+                self.discard_failed_participant_txn(&txn).await;
                 Err(e)
             }
         }
@@ -4516,8 +4820,12 @@ impl Manager {
             if group.service_level_lock {
                 if self.services.contains_key(&svc_sym) {
                     let net_id = self.service_net_id_for_name(svc_sym);
+                    let already_held =
+                        self.services[&svc_sym].service_lock.as_ref() == Some(&txn.id);
                     self.acquire_service_lock(svc_sym, &txn.id)?;
-                    txn.service_locked.insert(net_id);
+                    if !already_held {
+                        txn.service_locked.insert(net_id);
+                    }
                 } else if self.remote_services.contains_key(&svc_sym) {
                     remote_locks.insert(svc_sym, group.clone());
                 } else {
@@ -4553,20 +4861,20 @@ impl Manager {
                 // def expression is mutated by another transaction
                 // after we check its dependencies but before we lock it
                 let key = (self.service_net_id_for_name(svc_sym), mem_sym);
+                // A reentrant request can use or strengthen an outer owner's
+                // lock, but must not take ownership of releasing it on failure.
+                let already_held = self.services[&svc_sym]
+                    .vars
+                    .get(&mem_sym)
+                    .is_some_and(|state| state.lock.is_held_by(&txn.id));
 
-                if !txn.locked.contains(&key) {
-                    // Acquire a new lock since the variable is not
-                    // yet locked by the current transaction
-                    if is_write {
-                        self.acquire_write_lock(svc_sym, mem_sym, &txn.id)?;
-                    } else {
-                        self.acquire_read_lock(svc_sym, mem_sym, &txn.id)?;
-                    }
+                if is_write {
+                    self.acquire_write_lock(svc_sym, mem_sym, &txn.id, true)?;
+                } else if !already_held {
+                    self.acquire_read_lock(svc_sym, mem_sym, &txn.id)?;
+                }
+                if !already_held {
                     txn.locked.insert(key);
-                } else if is_write {
-                    // Upgrade the existing read lock to a write lock
-                    // if a write lock is requested
-                    self.upgrade_to_write_lock(svc_sym, mem_sym, &txn.id)?;
                 }
 
                 // Queue the member's inputs after locking it. The queue
@@ -4630,9 +4938,7 @@ impl Manager {
         for (addr, remote_services) in node_requests {
             txn.participants.insert(addr.clone());
 
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static NEXT_LOCK_REQ_ID: AtomicU64 = AtomicU64::new(1);
-            let request_id = NEXT_LOCK_REQ_ID.fetch_add(1, Ordering::SeqCst);
+            let request_id = Self::next_request_id();
 
             let msg = MeerkatMessage::LockRequest {
                 request_id,
@@ -4657,6 +4963,7 @@ impl Manager {
                             .unwrap_or_else(|| "Lock request rejected by remote node".to_string());
                         return Err(Self::remote_error(err_str));
                     }
+                    self.running.check(&txn.id)?;
                 }
                 _ => {
                     return Err(EvalError::LocalDispatchFailed(
@@ -4676,9 +4983,7 @@ impl Manager {
         tid: &TxnId,
         clock: &VClock,
     ) -> Result<(), EvalError> {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_COMMIT_ID: AtomicU64 = AtomicU64::new(1);
-        let request_id = NEXT_COMMIT_ID.fetch_add(1, Ordering::SeqCst);
+        let request_id = Self::next_request_id();
         let reply_to = self.local_reply_addr().await;
         let msg = MeerkatMessage::Commit {
             request_id,
@@ -4735,9 +5040,7 @@ impl Manager {
     /// Originator side: tell a participant to abort, awaiting acknowledgement
     /// so its locks are released before we return (and the process may exit).
     async fn send_abort(&mut self, addr: Address, tid: &TxnId) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ABORT_ID: AtomicU64 = AtomicU64::new(1);
-        let request_id = NEXT_ABORT_ID.fetch_add(1, Ordering::SeqCst);
+        let request_id = Self::next_request_id();
         let reply_to = self.local_reply_addr().await;
         let msg = MeerkatMessage::Abort {
             request_id,
@@ -4776,24 +5079,61 @@ impl Manager {
             .await
     }
 
-    /// Execute a `@test` block's statements outside any transaction
-    ///
-    /// The block as a whole is not a transaction. Each statement runs against
-    /// committed state, so reads see the latest values and assignments apply
-    /// and propagate immediately rather than being buffered until the end of
-    /// the block. Only `do` statements are transactional, and each one opens a
-    /// fresh transaction of its own (see `executor::execute`).
-    ///
-    /// The first statement to fail ends the block. Because there is no
-    /// enclosing transaction, the effects of the statements that already ran
-    /// -- including any `do` that already committed -- stay in place.
+    /// Run the whole action in one transaction with the supplied lexical bindings.
+    pub async fn execute_action_with_txn(
+        &mut self,
+        service_name: Symbol,
+        stmts: &[ActionStmt],
+        initial_env: &[(Symbol, Value)],
+    ) -> Result<(), EvalError> {
+        self.execute_transaction(service_name, stmts, initial_env, None)
+            .await
+            .map(|_| ())
+    }
+
+    /// Commit one top-level client statement, retaining its history and any
+    /// binding for the next statement. Return an expression's value for display.
+    /// Start each session with an empty environment and clock and carry that
+    /// pair across its statements.
+    pub async fn execute_statement(
+        &mut self,
+        service_name: Symbol,
+        stmt: &ActionStmt,
+        env: &mut Vec<(Symbol, Value)>,
+        session_clock: &mut VClock,
+    ) -> Result<Option<Value>, EvalError> {
+        let effect = self
+            .execute_transaction(
+                service_name,
+                std::slice::from_ref(stmt),
+                env,
+                Some(session_clock),
+            )
+            .await?;
+        match effect {
+            ExecuteEffect::Binding(name, val) => {
+                env.push((name, val));
+                Ok(None)
+            }
+            ExecuteEffect::ExprValue(value) => Ok(Some(value)),
+            ExecuteEffect::None => Ok(None),
+        }
+    }
+
+    /// Each top-level statement commits independently. A failure ends the
+    /// block and leaves its previously committed statements in place.
     pub async fn execute_test_block(
         &mut self,
         service_name: Symbol,
         stmts: &[ActionStmt],
     ) -> Result<(), EvalError> {
-        let mut env: Vec<(Symbol, Value)> = Vec::new();
-        execute_seq(stmts, &mut env, self, service_name, None).await
+        let mut env = Vec::new();
+        let mut session_clock = VClock::new();
+        for stmt in stmts {
+            self.execute_statement(service_name, stmt, &mut env, &mut session_clock)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -4808,7 +5148,6 @@ mod tests {
     use super::*;
     use crate::ast::{Decl, Expr, Value};
     use crate::runtime::graphs::free_var::cross_service_deps;
-    use crate::runtime::interpreter::execute;
     use crate::runtime::{parser::parse_string, update::Transaction as CodeUpdate, Node};
 
     // #24: cross_service_deps pulls out exactly the (service, member) symbols
@@ -4921,7 +5260,7 @@ mod tests {
 
         // s1.x = 4  ->  s1.y = 5  ->  s2.z = 7, eagerly via the cascade
         tc.manager
-            .assign(tc.s1, tc.x, Value::Int { val: 4 }, None)
+            .execute_action(tc.s1, &[set_int(tc.x, 4)])
             .await
             .unwrap();
 
@@ -5242,6 +5581,23 @@ mod tests {
             tc.manager.lookup(total, tc.foo, None).await.unwrap(),
             Value::Int { val: 43 }
         );
+
+        let before = tc.manager.services[&tc.foo].vars[&tasks].entry();
+        let program = parse_string(
+            "@test(foo) { for i in 0..2 { insert 100 into tasks assert(i == 0); } }",
+            &mut tc.manager.interner,
+        )
+        .unwrap();
+        let [Stmt::Test { stmts, .. }] = program.as_slice() else {
+            panic!("expected a test block")
+        };
+        let error = tc
+            .manager
+            .execute_test_block(tc.foo, stmts)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, EvalError::AssertionError(_)));
+        assert_eq!(tc.manager.services[&tc.foo].vars[&tasks].entry(), before);
     }
 
     /// Recomputing a def must leave the inputs of an evaluation already in
@@ -5502,7 +5858,7 @@ mod tests {
 
         // update x to 5, f should become 15
         tc.manager
-            .assign(tc.foo, tc.x, Value::Int { val: 5 }, None)
+            .execute_action(tc.foo, &[set_int(tc.x, 5)])
             .await
             .unwrap();
         let result = tc.manager.lookup(tc.f, tc.foo, None).await.unwrap();
@@ -5510,6 +5866,13 @@ mod tests {
     }
 
     // ---- vector-clock local-diamond tests ----
+
+    fn set_int(name: Symbol, n: i32) -> ActionStmt {
+        ActionStmt::Assign {
+            name,
+            expr: lit_int(n),
+        }
+    }
 
     fn vint(n: i32) -> Value {
         Value::Int { val: n }
@@ -5574,7 +5937,7 @@ mod tests {
 
         // write x = 2  ->  a = 12, b = 22, q = 34
         tc.manager
-            .assign(tc.foo, tc.x, vint(2), None)
+            .execute_action(tc.foo, &[set_int(tc.x, 2)])
             .await
             .unwrap();
         assert_eq!(
@@ -5664,7 +6027,7 @@ mod tests {
 
         // settle at generation 1: x = 2, a = 12, q = 14
         tc.manager
-            .assign(tc.foo, tc.x, vint(2), None)
+            .execute_action(tc.foo, &[set_int(tc.x, 2)])
             .await
             .unwrap();
         assert_eq!(tc.manager.lookup(q, tc.foo, None).await.unwrap(), vint(14));
@@ -6221,6 +6584,19 @@ mod tests {
         assert_eq!(xc, yc, "co-written vars must share one identical stamp");
     }
 
+    #[tokio::test]
+    async fn test_block_assignment_rejects_an_undeclared_member() {
+        let mut tc = TestContext::new();
+        tc.manager.create_service(tc.foo, vec![]).await.unwrap();
+        let error = tc
+            .manager
+            .execute_test_block(tc.foo, &[set_int(tc.x, 1)])
+            .await
+            .unwrap_err();
+        assert!(matches!(error, EvalError::VarNotFound(_)));
+        assert!(!tc.manager.services[&tc.foo].vars.contains_key(&tc.x));
+    }
+
     // Causal consistency (operation A): the read set is folded into V_base, so a
     // written var's clock dominates the vars it read. R = {y}, W = {x}.
     #[tokio::test]
@@ -6242,7 +6618,7 @@ mod tests {
 
         // advance y to generation 1 first
         tc.manager
-            .assign(tc.foo, tc.y, vint(9), None)
+            .execute_action(tc.foo, &[set_int(tc.y, 9)])
             .await
             .unwrap();
         // now write x having READ y
@@ -6294,7 +6670,7 @@ mod tests {
         let key = (tc.foo, tc.x);
         for expected in 1..=3u64 {
             tc.manager
-                .assign(tc.foo, tc.x, vint(7), None)
+                .execute_action(tc.foo, &[set_int(tc.x, 7)])
                 .await
                 .unwrap();
             let c = tc
@@ -6453,11 +6829,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_test_block_commits_each_do_separately() {
-        // A `@test` block is not itself a transaction: each `do` opens and
-        // commits a transaction of its own, so a failure later in the block
-        // cannot roll back a `do` that already committed. Contrast with
-        // `test_txn_failed_transaction_leaves_no_partial_writes`, where the
-        // whole statement list is one transaction
+        // Each top-level statement commits separately. A failing assertion
+        // leaves both earlier `do` statements committed.
         let mut tc = manager_with_x().await;
         let bump = Expr::Action(vec![ActionStmt::Assign {
             name: tc.x,
@@ -6726,7 +7099,7 @@ mod tests {
             node_id: 1,
             iteration: 0,
         };
-        let result = tc.manager.acquire_write_lock(tc.s1, tc.x, &younger);
+        let result = tc.manager.acquire_write_lock(tc.s1, tc.x, &younger, false);
         assert!(matches!(result, Err(EvalError::WaitDieAbort(_))));
     }
 
@@ -6768,7 +7141,7 @@ mod tests {
             node_id: 1,
             iteration: 0,
         };
-        let result = tc.manager.acquire_write_lock(tc.s1, tc.x, &older);
+        let result = tc.manager.acquire_write_lock(tc.s1, tc.x, &older, false);
         assert!(matches!(result, Err(EvalError::WaitOn(_))));
     }
 
@@ -6979,7 +7352,7 @@ mod tests {
             },
             "note == \"Wait-die abort: seen in the log\"".to_string(),
         );
-        let on_the_wire = match execute(&stmt, &[], &mut tc.manager, tc.foo, None).await {
+        let on_the_wire = match tc.manager.execute_action(tc.foo, &[stmt]).await {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a false assertion must fail"),
         };
@@ -7461,7 +7834,7 @@ mod tests {
         assert!(matches!(res_read, Err(EvalError::WaitDieAbort(_))));
 
         // Younger transaction trying to write member should die
-        let res_write = tc.manager.acquire_write_lock(tc.s1, tc.x, &younger);
+        let res_write = tc.manager.acquire_write_lock(tc.s1, tc.x, &younger, false);
         assert!(matches!(res_write, Err(EvalError::WaitDieAbort(_))));
     }
 
@@ -7494,7 +7867,10 @@ mod tests {
         };
 
         // Acquire member write lock under older transaction
-        assert!(tc.manager.acquire_write_lock(tc.s1, tc.x, &older).is_ok());
+        assert!(tc
+            .manager
+            .acquire_write_lock(tc.s1, tc.x, &older, false)
+            .is_ok());
 
         // Younger transaction trying to acquire service lock should die
         let res_svc = tc.manager.acquire_service_lock(tc.s1, &younger);
@@ -7542,7 +7918,10 @@ mod tests {
         };
 
         // Younger transaction locks member x
-        assert!(tc.manager.acquire_write_lock(tc.s1, tc.x, &younger).is_ok());
+        assert!(tc
+            .manager
+            .acquire_write_lock(tc.s1, tc.x, &younger, false)
+            .is_ok());
 
         // Older transaction requests LockGroup covering y and x
         let mut writes = HashSet::new();
@@ -7557,7 +7936,7 @@ mod tests {
         services.insert(tc.manager.interner.get(tc.s1).to_string(), lg);
 
         // Seed the older transaction in `pending_txns` with a dummy
-        // participant address to verify that `participants` are drained
+        // participant address to verify that earlier work is preserved
         let mut pre_txn = crate::runtime::txn::Transaction::new(older.clone());
         pre_txn
             .participants
@@ -7585,9 +7964,13 @@ mod tests {
             crate::runtime::txn::VarLock::Unlocked
         ));
 
-        // Assert all-or-nothing: `participants` were drained on `WaitOn`
+        // Local contention occurs before remote acquisition. Preserve participants
+        // from earlier operations instead of aborting their buffered work.
         let parked_txn = tc.manager.pending_txns.get(&older).unwrap();
-        assert!(parked_txn.participants.is_empty());
+        assert_eq!(
+            parked_txn.participants,
+            HashSet::from([Address::new("remote:1234")])
+        );
     }
 
     /// Verify that handle_lock_request rejects requests with invalid identifiers before interning
@@ -7910,7 +8293,7 @@ mod tests {
             .expect("with `a` free the action completes");
         assert_eq!(
             tc.manager.pending_txns[&older].written[&(sid, tc.x)],
-            Value::Int { val: 1 },
+            BufferedWrite::Set(Value::Int { val: 1 }),
             "2 means the re-run read the value the parked attempt buffered"
         );
     }
@@ -7945,8 +8328,14 @@ mod tests {
             .unwrap();
 
         let written = &tc.manager.pending_txns[&tid].written;
-        assert_eq!(written[&(sid.clone(), a)], Value::Int { val: 7 });
-        assert_eq!(written[&(sid, tc.x)], Value::Int { val: 1 });
+        assert_eq!(
+            written[&(sid.clone(), a)],
+            BufferedWrite::Set(Value::Int { val: 7 })
+        );
+        assert_eq!(
+            written[&(sid, tc.x)],
+            BufferedWrite::Set(Value::Int { val: 1 })
+        );
     }
 
     async fn start_local_manager(code: &str) -> Manager {
@@ -8007,19 +8396,13 @@ mod tests {
         assert_eq!(manager.services[&s].vars[&a].value, Value::Int { val: 1 });
         assert_eq!(manager.services[&s].vars[&b].value, Value::Int { val: 2 });
 
-        manager
-            .assign(s, y, Value::Int { val: 20 }, None)
-            .await
-            .unwrap();
+        manager.execute_action(s, &[set_int(y, 20)]).await.unwrap();
         assert_eq!(manager.services[&s].vars[&a].value, Value::Int { val: 1 });
         assert!(manager.services[&s].vars[&a].vector_clock.is_empty());
         assert_eq!(manager.services[&s].vars[&b].value, Value::Int { val: 2 });
         assert!(manager.services[&s].vars[&b].vector_clock.is_empty());
 
-        manager
-            .assign(s, x, Value::Int { val: 7 }, None)
-            .await
-            .unwrap();
+        manager.execute_action(s, &[set_int(x, 7)]).await.unwrap();
         let clock = HashMap::from([((s, x), 1)]);
         assert_eq!(manager.services[&s].vars[&a].value, Value::Int { val: 7 });
         assert_eq!(manager.services[&s].vars[&a].vector_clock, clock);
@@ -8027,3 +8410,6 @@ mod tests {
         assert_eq!(manager.services[&s].vars[&b].vector_clock, clock);
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod read_back_tests;

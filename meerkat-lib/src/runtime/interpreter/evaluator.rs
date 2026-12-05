@@ -151,6 +151,13 @@ pub(crate) async fn eval_with_inputs(
                     service_name: closure_svc,
                     ..
                 } => {
+                    if params.len() != arg_vals.len() {
+                        return Err(EvalError::TypeError(format!(
+                            "closure expects {} argument(s), got {}",
+                            params.len(),
+                            arg_vals.len()
+                        )));
+                    }
                     let mut new_env = closure_env.clone();
                     for (param, arg_val) in params.iter().zip(arg_vals) {
                         new_env.push((param.name, arg_val));
@@ -635,6 +642,39 @@ mod tests {
         };
         let result = eval(&call_expr, &[], &mut ctx).await.unwrap();
         assert_eq!(result, Value::Int { val: 15 });
+    }
+
+    /// Calling a closure with a different number of arguments than it has parameters must be a TypeError
+    #[tokio::test]
+    async fn test_closure_arity_mismatch_is_error() {
+        let mut manager = Manager::new(Interner::new());
+        let x = manager.interner.insert("x");
+        let mut ctx = EvalContext {
+            manager: &mut manager,
+            service_name: Symbol::empty(),
+            txn: None,
+        };
+        let func_expr = Expr::Func {
+            params: vec![Param { name: x, ty: None }],
+            body: Box::new(Expr::Variable { name: x }),
+            return_ty: None,
+        };
+        let call_expr = Expr::Call {
+            func: Box::new(func_expr),
+            args: vec![
+                Expr::Literal {
+                    val: Value::Int { val: 5 },
+                },
+                Expr::Literal {
+                    val: Value::Int { val: 6 },
+                },
+            ],
+        };
+        let result = eval(&call_expr, &[], &mut ctx).await;
+        match result {
+            Err(EvalError::TypeError(_)) => {}
+            other => panic!("arity mismatch should be a TypeError, got {:?}", other),
+        }
     }
 
     /// Verify that evaluating an action statement block produces an action `Value::ActionClosure`

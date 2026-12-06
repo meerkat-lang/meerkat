@@ -381,7 +381,8 @@ Execution evidence:
 After E1, check each action, test and watch against the view at its position.
 Test an action before an update that reads a member the update adds
 (rejected), and one after it (accepted). Use `@test` blocks for executable CLI
-coverage: the current client loop skips bare actions and watches. Adding
+coverage: a file run skips bare top-level actions, and shows watches only
+with `--watch`. Adding
 execution of those forms in that mode is separate work, not a prerequisite
 for fixing static checking. Retained watches remain clients of later updates.
 

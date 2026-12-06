@@ -43,9 +43,9 @@ service type_inference_demo {
         active: bool,
     };
 
-    // Table selection returning list of units
+    // Filter and project a table with map, giving a list of records
     def active_users =
-        select id, name from users where users.active;
+        map (u in users where u.active) { id: u.id, name: u.name };
 
     // Table fold operation returning unit
     def folded_val =

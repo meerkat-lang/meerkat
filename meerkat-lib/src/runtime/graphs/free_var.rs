@@ -45,16 +45,6 @@ fn collect_free_vars(expr: &Expr, var_binded: &HashSet<Symbol>, free: &mut HashS
                 action_binds = collect_free_vars_action_stmt(stmt, &action_binds, free);
             }
         }
-        Expr::Select {
-            table_name,
-            where_clause,
-            ..
-        } => {
-            collect_free_vars(where_clause, var_binded, free);
-            if !var_binded.contains(table_name) {
-                free.insert(*table_name);
-            }
-        }
         Expr::Fold {
             table_name,
             operation,
@@ -220,7 +210,6 @@ pub fn cross_service_deps(expr: &Expr, services: &HashSet<Symbol>) -> HashSet<(S
             }
             deps
         }
-        Expr::Select { where_clause, .. } => cross_service_deps(where_clause, services),
         Expr::Fold {
             operation,
             identity,
@@ -360,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn test_free_var_func_call_html_select_fold() {
+    fn test_free_var_func_call_html_fold() {
         let mut interner = Interner::new();
         let p = interner.insert("p");
         let x = interner.insert("x");
@@ -390,15 +379,6 @@ mod tests {
         builder.push_text("hello");
         let html_expr = Expr::Html(builder.build());
         assert!(free_var(&html_expr, &HashSet::new()).is_empty());
-
-        let select_expr = Expr::Select {
-            table_name: tbl,
-            where_clause: Box::new(Expr::Variable { name: x }),
-            column_names: vec![],
-        };
-        let sel_vars = free_var(&select_expr, &HashSet::new());
-        assert!(sel_vars.contains(&tbl));
-        assert!(sel_vars.contains(&x));
 
         let fold_expr = Expr::Fold {
             table_name: tbl,
@@ -526,13 +506,6 @@ mod tests {
             args: vec![ma.clone()],
         };
         assert_eq!(cross_service_deps(&call_ma, &services).len(), 1);
-
-        let select_ma = Expr::Select {
-            table_name: tbl,
-            where_clause: Box::new(ma.clone()),
-            column_names: vec![],
-        };
-        assert_eq!(cross_service_deps(&select_ma, &services).len(), 1);
 
         let fold_ma = Expr::Fold {
             table_name: tbl,

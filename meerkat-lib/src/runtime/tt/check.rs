@@ -943,7 +943,6 @@ impl<'a, 'b> Context<'a, 'b> {
                     self.type_of_member(*service_name, *member_name)
                 }
             }
-            Expr::Select { .. } => Ok(Type::List(Box::new(Type::Unit))),
             Expr::Table { .. } => Ok(Type::Unit),
             Expr::Fold {
                 table_name,

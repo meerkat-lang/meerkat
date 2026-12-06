@@ -154,11 +154,6 @@ pub enum NetExpr {
         service_name: String,
         member_name: String,
     },
-    Select {
-        table_name: String,
-        column_names: Vec<String>,
-        where_clause: Box<NetExpr>,
-    },
     Table {
         schema: Vec<NetField>,
         records: Vec<NetExpr>,

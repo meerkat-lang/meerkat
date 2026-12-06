@@ -98,18 +98,6 @@ pub enum MeerkatMessage {
     /// Ping for testing
     Ping { content: String },
 
-    /// Pong response
-    Pong { content: String },
-
-    /// Peer announcement with their canonical `Address`
-    Announce { peer_addr: Address },
-
-    /// Transaction message (for future use)
-    Transaction { tx_id: u64, payload: Vec<u8> },
-
-    /// Propagation message (for future use)
-    Propagation { var_id: u64, new_value: Vec<u8> },
-
     /// Request to look up a member of a service on a remote node
     LookupRequest {
         request_id: u64,

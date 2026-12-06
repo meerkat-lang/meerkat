@@ -404,7 +404,7 @@ to the new.
 
 - The separate places that handle network messages outside the loop: the
   `--watch` loop and the server loop in `main.rs`, and the REPL's lack of
-  any.
+  any. Done: #316 put every CLI mode on the runtime (#28 slice E).
 
 **After step 4**, when execution is suspendable:
 

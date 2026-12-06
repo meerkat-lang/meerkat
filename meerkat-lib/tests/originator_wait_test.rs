@@ -1,7 +1,7 @@
 //! Wait-die's "wait" half has to reach the node that started the transaction.
 //!
 //! A participant that cannot take a lock because the holder is younger returns
-//! `EvalError::WaitOn`, and the server loop parks the request on the contended
+//! `EvalError::WaitOn`, and the runtime parks the request on the contended
 //! key and re-runs it when the lock frees. An originator has no such queue: it
 //! drives its own transaction, so the only way it can wait is to abort and run
 //! the transaction again.

@@ -504,19 +504,18 @@ pub struct Manager {
     /// holder (wait-die wait), keyed by the contended WaitKey. Drained
     /// oldest-first when that lock frees on commit or abort.
     pub wait_queue: HashMap<WaitKey, Vec<ParkedRequest>>,
-    /// Locks released since the server loop last looked, on which a request is
+    /// Locks released since `wake_freed` last looked, on which a request is
     /// parked waiting to be woken
     ///
     /// Every release goes through `release_locks`, which fills this, so no
     /// failure path can forget to report its keys. A failure surfaces as an
     /// `EvalError` through call paths with nowhere to put a key set, and
-    /// `handle_lock_request` under `dispatch_network_events` has no dispatcher
-    /// to hand them to at all. The loop drains it with
-    /// `take_freed_awaiting_wake`
+    /// `handle_lock_request` during an RPC wait has no dispatcher to hand them
+    /// to at all. Request boundaries drain it through `wake_freed`
     ///
     /// Only keys with a waiter are recorded. That keeps it bounded on a node
-    /// with no loop to drain it: a CLI client parks nothing, so it queues
-    /// nothing, even though it can reach the discard path
+    /// that parks nothing, so it queues nothing, even though it can reach the
+    /// discard path
     freed_awaiting_wake: HashSet<WaitKey>,
     /// This node's canonical, dialable address, set once after the network is
     /// listening. Service identities are derived from it, so they are stable for
@@ -2449,8 +2448,8 @@ impl Manager {
                 tokio::select! {
                     biased;
                     () = sleep_until(deadline) => continue,
-                    // A closed legacy network would report closure forever;
-                    // an attached inbox still delivers commands
+                    // A closed network without a runtime would report closure
+                    // forever; an attached inbox still delivers commands
                     event = self.receive_event(),
                         if !(self.network_closed && self.inbox.is_none()) => event,
                 }
@@ -2795,19 +2794,21 @@ impl Manager {
 
     /// Dispatch at a request boundary, where participant transactions are stored
     /// and their requests have already produced their replies.
+    ///
+    /// One bounded pass, for callers without an attached `Runtime`: the
+    /// browser adapter until slice W, and tests that drive a `Manager`
+    /// directly. A first-value wait also runs it once at its deadline
     pub async fn serve_network_events(&mut self) {
         self.dispatch_events(true).await;
         self.wake_freed().await;
     }
 
-    /// Pump replies and reactive traffic during an RPC. Requests that need the
-    /// suspended caller's state remain queued for the next request boundary.
     /// Handle a reactive message, a subscription or an Update: never a reply,
-    /// and in need of no request boundary. Any other message is handed back.
+    /// and in need of no request boundary. Any other message is ignored.
     /// Wire names are validated and interned through the codec, the sole
     /// interning authority for network data; a message with a bad identifier
     /// is dropped
-    pub async fn serve_reactive(&mut self, msg: MeerkatMessage) -> Option<MeerkatMessage> {
+    async fn serve_reactive(&mut self, msg: MeerkatMessage) {
         match msg {
             MeerkatMessage::RequestUpdates {
                 service,
@@ -2834,7 +2835,6 @@ impl Manager {
                     )
                     .await;
                 }
-                None
             }
             MeerkatMessage::Update {
                 listener_service,
@@ -2865,12 +2865,14 @@ impl Manager {
                     )
                     .await;
                 }
-                None
             }
-            other => Some(other),
+            _ => {}
         }
     }
 
+    /// Dispatch as during an RPC wait: requests that need a request boundary
+    /// stay deferred. One bounded pass, for tests that drive a `Manager`
+    /// directly; a `Runtime` dispatches on its own
     pub async fn dispatch_network_events(&mut self) {
         self.dispatch_events(false).await
     }
@@ -2910,7 +2912,8 @@ impl Manager {
     /// each call, so a handler that adds a deadline needs to schedule nothing.
     /// Handlers run after selection, never in a future cancelled by a
     /// competing reply. Attached runtimes receive network events and commands
-    /// through one inbox; legacy entry points read the network directly.
+    /// through one inbox. Without one (the browser adapter until slice W, and
+    /// tests that drive a `Manager` directly) this reads the network directly.
     pub(crate) async fn receive_event(&mut self) -> Event {
         let at = self.maintenance_due();
         tokio::select! {
@@ -2973,7 +2976,7 @@ impl Manager {
         // so a producer that keeps submitting commands, which this pass only
         // defers, cannot keep the caller (such as a first-value wait at its
         // deadline) from its own checks. A nested RPC may still take newer
-        // events. Legacy callers read the network directly, as before.
+        // events. Without an attached runtime this reads the network directly.
         let mut queued = self
             .inbox
             .as_ref()
@@ -2992,8 +2995,8 @@ impl Manager {
             };
             self.dispatch_runtime_event(event, serve).await;
         }
-        // Legacy loops on this pass, such as the browser adapter's, wait on no
-        // deadline, so held updates time out here
+        // Callers without a runtime, such as the browser adapter's loop, wait on
+        // no deadline, so held updates time out here
         self.complete_code_updates().await;
     }
 
@@ -3147,10 +3150,6 @@ impl Manager {
                         Some(*request_id)
                     }
                     MeerkatMessage::Ping { .. }
-                    | MeerkatMessage::Pong { .. }
-                    | MeerkatMessage::Announce { .. }
-                    | MeerkatMessage::Transaction { .. }
-                    | MeerkatMessage::Propagation { .. }
                     | MeerkatMessage::LookupRequest { .. }
                     | MeerkatMessage::ActionRequest { .. }
                     | MeerkatMessage::Commit { .. }
@@ -3555,10 +3554,6 @@ impl Manager {
             }
             MeerkatMessage::LookupError { error, .. } => Err(Self::remote_error(error)),
             MeerkatMessage::Ping { .. }
-            | MeerkatMessage::Pong { .. }
-            | MeerkatMessage::Announce { .. }
-            | MeerkatMessage::Transaction { .. }
-            | MeerkatMessage::Propagation { .. }
             | MeerkatMessage::LookupRequest { .. }
             | MeerkatMessage::ActionRequest { .. }
             | MeerkatMessage::ActionResponse { .. }
@@ -3752,10 +3747,6 @@ impl Manager {
                 }
             }
             MeerkatMessage::Ping { .. }
-            | MeerkatMessage::Pong { .. }
-            | MeerkatMessage::Announce { .. }
-            | MeerkatMessage::Transaction { .. }
-            | MeerkatMessage::Propagation { .. }
             | MeerkatMessage::LookupRequest { .. }
             | MeerkatMessage::LookupResponse { .. }
             | MeerkatMessage::LookupError { .. }
@@ -3955,12 +3946,10 @@ impl Manager {
             .unwrap_or_else(|error| MeerkatMessage::LookupError { request_id, error })
     }
 
-    /// Serve a request a node answers itself: a lookup, an action, a
-    /// participant's commit or abort, a lock request, or a request for a file
-    /// in `served_base_dir`. Shared by the CLI server loop and by the wait for
-    /// a code update's first values, which must not drop them
-    /// (`await_first_values`). Returns any other message
-    pub async fn serve_request(&mut self, msg: MeerkatMessage) -> Option<MeerkatMessage> {
+    /// Serve a request a node answers itself, at a request boundary: a lookup,
+    /// an action, a participant's commit or abort, a lock request, or a request
+    /// for a file in `served_base_dir`. Any other message is ignored
+    async fn serve_request(&mut self, msg: MeerkatMessage) {
         match msg {
             // #39: a client requests a .mkt file by path, resolved safely
             // against the served directory
@@ -3989,7 +3978,7 @@ impl Manager {
                         error: e.to_string(),
                     };
                     self.send_oneway(Address::new(&reply_to), response).await;
-                    return None;
+                    return;
                 }
                 let svc_sym = self.interner.insert(&service);
                 let mem_sym = self.interner.insert(&member);
@@ -4030,7 +4019,7 @@ impl Manager {
                         writes: Vec::new(),
                     };
                     self.send_oneway(Address::new(&reply_to), response).await;
-                    return None;
+                    return;
                 }
                 let svc_sym = self.interner.insert(&service);
                 let mut local_stmts = Vec::new();
@@ -4068,7 +4057,7 @@ impl Manager {
                         writes: Vec::new(),
                     };
                     self.send_oneway(Address::new(&reply_to), response).await;
-                    return None;
+                    return;
                 }
                 match txn_id {
                     // Part of a distributed transaction: park if older
@@ -4159,9 +4148,8 @@ impl Manager {
                 })
                 .await;
             }
-            other => return Some(other),
+            _ => {}
         }
-        None
     }
 
     /// Resolve an in-scope service name to its global `ServiceNetId`
@@ -4613,7 +4601,7 @@ impl Manager {
     /// stamping its writes with the originator's `clock`
     ///
     /// An error is a failure forwarding the commit to a node below. The local
-    /// commit is done either way, and the freed keys reach the server loop
+    /// commit is done either way, and the freed keys reach `wake_freed`
     /// through `freed_awaiting_wake`, so they are woken on that path too
     pub async fn commit_participant(
         &mut self,
@@ -4625,10 +4613,10 @@ impl Manager {
         };
         let forward_error = self.commit_stamped(&mut txn, clock).await;
         // Held until here, like the originator holds its own. Today the
-        // event loop is blocked for the whole of this call, so an earlier
-        // release would be harmless. That stops being true under #28's
-        // background message loop, which `send_and_await_reply` is also
-        // waiting on: once other work can interleave here, releasing
+        // `Manager` is borrowed for the whole of this call, and the RPC wait
+        // in `send_and_await_reply` serves only callbacks, so an earlier
+        // release would be harmless. That stops being true under #213's
+        // suspension: once other work can interleave here, releasing
         // before the nodes below have committed exposes half of a
         // distributed transaction to whoever takes the lock next
         self.release_all_locks(&txn);
@@ -4639,7 +4627,7 @@ impl Manager {
     ///
     /// Releases local locks and aborts all sub-participants before dropping the transaction
     ///
-    /// The freed keys reach the server loop through `freed_awaiting_wake`
+    /// The freed keys reach `wake_freed` through `freed_awaiting_wake`
     ///
     /// Args:
     ///     txn (Transaction): The transaction context
@@ -4660,7 +4648,7 @@ impl Manager {
     /// Participant side: discard and release a held transaction on `Abort`, and
     /// forward the abort down the chain to any sub-participants
     ///
-    /// The freed keys reach the server loop through `freed_awaiting_wake`
+    /// The freed keys reach `wake_freed` through `freed_awaiting_wake`
     pub async fn abort_participant(&mut self, tid: &TxnId) {
         if let Some(txn) = self.pending_txns.remove(tid) {
             self.discard_failed_participant_txn(&txn).await;
@@ -5010,10 +4998,6 @@ impl Manager {
                 }
             }
             MeerkatMessage::Ping { .. }
-            | MeerkatMessage::Pong { .. }
-            | MeerkatMessage::Announce { .. }
-            | MeerkatMessage::Transaction { .. }
-            | MeerkatMessage::Propagation { .. }
             | MeerkatMessage::LookupRequest { .. }
             | MeerkatMessage::LookupResponse { .. }
             | MeerkatMessage::LookupError { .. }
@@ -8103,7 +8087,7 @@ mod tests {
         tc.manager.park_request_key(key.clone(), first);
         tc.manager.park_request_key(key.clone(), second);
 
-        // The server loop commits, then wakes what the queue reports.
+        // A request boundary commits, then wakes what the queue reports.
         let clock = HashMap::from([((tc.foo, tc.x), 1)]);
         tc.manager
             .commit_participant(&holder, &clock)

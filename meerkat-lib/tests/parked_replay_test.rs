@@ -130,7 +130,7 @@ impl Setup {
 
     /// Run one participant action to completion on `mid`, with the stand-in
     /// child serving whatever it composes. Calling this again with the same
-    /// statements and id is what the server loop does for a parked request.
+    /// statements and id is what the runtime does for a parked request.
     async fn run_action(&mut self, stmts: &[ActionStmt], tid: &TxnId) -> Result<(), EvalError> {
         tokio::select! {
             biased;
@@ -213,7 +213,7 @@ impl Setup {
 
 /// Stand in for the node that owns `rc`: serve each `ActionRequest` and `Abort`
 /// against a real `Manager` under the shared transaction id, exactly as the
-/// server loop does. Records the id of every action request it served. Runs
+/// runtime does. Records the id of every action request it served. Runs
 /// until cancelled.
 async fn child_peer(net: &mut NetworkActor, child: &mut Manager, served: &mut Vec<TxnId>) {
     loop {

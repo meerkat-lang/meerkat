@@ -390,7 +390,8 @@ run as `spawn_local` tasks holding a `ManagerHandle`, and the `Manager`'s
 awaiting methods are split around their awaits.  A park becomes a wait on a
 lock-grant channel, and a remote call becomes a wait on its reply channel with
 the `Manager` released.  #209's rollback and position records, and task 09's
-re-dispatch, go away.  This step is tracked in #213.
+re-dispatch, go away.  This step is tracked in #213; its implementation plan
+is [suspendable-execution-plan.md](../plan/suspendable-execution-plan.md).
 
 ## Cleanup
 

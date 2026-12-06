@@ -263,8 +263,9 @@ slow server action does not freeze unrelated controls, while sessionful commands
 serialize per session. Successful read-backs land with removal of participant
 replay, so an outer rollback cannot erase a callback's writes and then skip the
 call that produced them. Explicit command cancellation (#344) and wait-die
-writer-starvation fairness (#345) are tracked as follow-ons. The implementation
-plan below gives the PR boundaries and required interleaving tests.
+writer-starvation fairness (#345) are tracked as follow-ons. The
+[implementation plan](../plan/suspendable-execution-plan.md) gives the PR
+boundaries and required interleaving tests.
 
 ## Sequencing
 

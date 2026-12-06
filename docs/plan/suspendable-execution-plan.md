@@ -68,6 +68,15 @@ an older transaction no longer gives up under contention.
   `CommitResponse { success: true }` immediately without re-forwarding; never
   commit or early-ack an `Active` execution. This is required in PR 4c because
   PR 5's read-backs (`A -> B -> A`) create 2-node participant cycles.
+- A `Commit` for an `Aborted` transaction is refused with
+  `CommitResponse { success: false }`, and an `Aborted` entry is kept until its
+  abort forwarding finishes, so a commit racing an abort is reported rather than
+  acknowledged. An absent transaction still answers success, as today: a
+  diamond (`A -> B -> D`, `A -> C -> D`) delivers a second `Commit` to `D` after
+  `D` has committed and removed its entry. Absent therefore cannot distinguish
+  "already committed" from "aborted and removed" or "lost in a restart";
+  retaining short-lived outcome records so that only a known commit answers
+  success belongs with commit retry in #191.
 - Writer-starvation fairness under wait-die (rejecting younger readers when an
   older exclusive waiter is queued) is deferred to #345 so PR 5 stays focused
   and read-heavy retry/backoff tradeoffs can be tuned separately.
@@ -248,6 +257,7 @@ with the same outcomes.
 
 No behaviour change; pure test and harness refactoring so PR 4c changes only
 the fixture's internals rather than ~150 test call sites and `meerkat/src/main.rs`.
+Land it after PR 3, whose transaction-access changes touch the same call sites.
 
 - Introduce a shared test fixture (e.g. `TestNode` / `TestRuntime`) backed by
   today's owned `Manager`, and migrate the direct async `Manager` call sites
@@ -293,7 +303,10 @@ scaffolding.
 
 Evidence: CI, `python3 scripts/test_mkn.py`, a regression for two peers using
 the same update request ID, and unit/integration tests covering disjoint
-`update.rs`/`create_service` AST preservation and lock-release routing.
+`update.rs`/`create_service` AST preservation and lock-release routing. The
+overwrite is likely reachable before PR 4c: the RPC pump serves an incoming
+`UpdateServiceRequest` while another update awaits a remote reply. Reproduce it
+that way if so, rather than only after suspension lands.
 
 ### PR 4c: the handle and suspended execution
 
@@ -330,6 +343,9 @@ interleaving tests.
   - `Commit` for `Committing` or absent/already-committed returns
     `CommitResponse { success: true }` immediately without re-forwarding,
     breaking cycles (`A <-> B`, `A -> B -> C -> A`, diamonds).
+  - `Commit` for `Aborted` returns `CommitResponse { success: false }` without
+    forwarding. The entry stays `Aborted` until its `ForwardAbort` completes,
+    then is removed.
   - `Commit` for `Active` (an execution is still running/suspended) is
     rejected; never install a partial execution.
   - `Abort` for `Active` marks `Aborted`, wakes RPC and lock waits, releases
@@ -388,7 +404,11 @@ interleaving tests.
   leaving push-based DOM rendering and richer handler binding to slice W.
   Verify browser operation, not just compilation.
 - Parking, replay and the originator retry still work in this PR, now without
-  blocking the loop: their backoff releases the `Manager`.
+  blocking the loop: their backoff releases the `Manager`. Freed keys are still
+  recorded by `release_locks`; the loop, not a task or the dispatcher, calls
+  `wake_freed` at its boundary, and each woken `ParkedRequest` is spawned as its
+  own task in oldest-first order rather than run inline. PR 5 deletes this
+  re-dispatch.
 
 ### PR 5: lock waits replace parking, replay and wait retries
 
@@ -485,15 +505,18 @@ These apply from PR 4c on, and reviewers should check each await against them.
    execution. Resolve #302's cyclic participant graph in PR 4c with Option A:
    `Commit` on an already `Committing` (or absent) transaction replies
    `CommitResponse { success: true }` immediately without re-forwarding,
-   accepting existing `#191` cross-branch commit-failure limitations.
+   accepting existing `#191` cross-branch commit-failure limitations. `Commit`
+   on an `Aborted` transaction is refused.
 7. Preserve task 07's downward-commit ordering and locks for transactional reads
    through propagation/release. Reactive evaluation consumes compatible pairs
    without reacquiring locks; watches may observe intermediate stored values.
    Do not move propagation ahead of participant commits just to hide those
    intermediate values from debugging watches.
-8. Keep `ManagerHandle::with` closures panic-free so `Manager` is never left
-   half-mutated on unwind, and never drop a handle-owning `Drop` guard inside a
-   `with` closure (which would double-borrow `RefCell` and panic).
+8. Never drop a handle-owning `Drop` guard inside a `with` closure: its drop
+   calls `with` again, which double-borrows the `RefCell` and panics. Treat a
+   panic inside a `with` closure as fatal to the node: unwinding releases the
+   borrow but can leave the `Manager` half-mutated, so nothing may catch it and
+   continue serving.
 
 ## Interleavings to test first
 
@@ -513,9 +536,10 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
   happen exactly once; no reply is sent afterwards.
 - **Commit while an execution for the same id is still running or suspended.**
   Assert the transition policy above, including duplicate messages, rejection
-  of `Commit` on `Active`, and #302's cyclic forwarding reproduction (`A <-> B`
-  and 3-node cycles) succeeding under Option A; never install a partial active
-  execution.
+  of `Commit` on `Active`, refusal of `Commit` on `Aborted`, a diamond whose
+  second `Commit` reaches an already-committed participant, and #302's cyclic
+  forwarding reproduction (`A <-> B` and 3-node cycles) succeeding under
+  Option A; never install a partial active execution.
 - **Lock grants.** A release and a registration in the same turn; three waiters
   woken oldest first; an older waiter granted a key sends `Die` to younger
   waiters queued behind it; a newly arriving older reader on a `ReadLocked` key

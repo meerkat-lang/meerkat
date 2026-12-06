@@ -115,7 +115,8 @@ impl Node {
                 Ok(line) if line.contains(wanted) => return line,
                 Ok(_) => {}
                 Err(_) => {
-                    self.child.kill().unwrap();
+                    // Stop it first: its stderr ends only when it exits
+                    let _ = self.child.kill();
                     panic!("no line containing {wanted:?}: {}", self.stderr());
                 }
             }
@@ -148,7 +149,7 @@ impl Node {
                 break status;
             }
             if Instant::now() >= deadline {
-                self.child.kill().unwrap();
+                let _ = self.child.kill();
                 panic!("process did not exit: {}", self.stderr());
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -162,6 +163,42 @@ impl Node {
             pipe.read_to_string(&mut stderr).unwrap();
         }
         stderr
+    }
+}
+
+impl Drop for Node {
+    /// A test that fails midway must not leave its process running: an
+    /// interactive server outlives its input. `finish` has already reaped a
+    /// process that exited
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// A temporary directory, removed when dropped, even by a failing test
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("meerkat-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    /// Write `code` to `name` in this directory, returning its path
+    fn file(&self, name: &str, code: &str) -> String {
+        let path = self.0.join(name);
+        std::fs::write(&path, code).unwrap();
+        path.to_str().unwrap().to_string()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -198,19 +235,14 @@ fn sigterm_shuts_a_server_down_gracefully() {
 #[cfg(unix)]
 #[test]
 fn interactive_server_serves_peers_while_a_line_is_incomplete() {
-    let dir = std::env::temp_dir().join(format!("meerkat-interactive-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = |name: &str, code: &str| {
-        let path = dir.join(name);
-        std::fs::write(&path, code).unwrap();
-        path.to_str().unwrap().to_string()
-    };
-    let server_file = file(
+    // Declared first, so it is removed after the processes stop
+    let dir = TempDir::new("interactive");
+    let server_file = dir.file(
         "a.mkt",
         "service a { var x = 0; pub def bump = action { x = x + 1; }; }",
     );
-    let watcher_file = file("w.mkt", "import a\nservice w { pub def seen = a.x; }");
-    let client_file = file(
+    let watcher_file = dir.file("w.mkt", "import a\nservice w { pub def seen = a.x; }");
+    let client_file = dir.file(
         "c.mkt",
         "import a\nservice c {}\nupdate a { pub def tenfold = x * 10; }\n\
          @test(c) { do a.bump; assert(a.x == 1); assert(a.tenfold == 10); }",
@@ -244,5 +276,4 @@ fn interactive_server_serves_peers_while_a_line_is_incomplete() {
     assert!(status.success(), "{status:?}: {stderr}");
     let (status, stderr) = watcher.finish();
     assert!(status.success(), "{status:?}: {stderr}");
-    std::fs::remove_dir_all(dir).unwrap();
 }

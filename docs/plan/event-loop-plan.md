@@ -2,7 +2,8 @@
 
 Status: slices A, B, D and E merged; slice F, the final cleanup and
 acceptance audit, is recorded under "Slice F: audit and evidence" below.
-Merging F completes #28; #213 follows promptly. Originally based on the
+Merging F completes #28's slices. Two RPC timing gaps from §2 remain open and
+are deferred to #336 so that #213 can start promptly. Originally based on the
 code at `90108cc` (main after PR #305), the
 [suspendable-execution design](../design/suspendable-execution.md),
 and the current discussions on [#28](https://github.com/meerkat-lang/meerkat/issues/28)
@@ -138,7 +139,9 @@ must leave no registration. A guard can unregister a dropped waiter, but is
 not permission to drop an executing transaction without its cleanup.
 Keepalives update that request's liveness using arrival time, including while
 its caller is inside a nested callback. Unrelated traffic cannot extend an
-RPC deadline. Preserve existing wire messages and timeout values.
+RPC deadline. Preserve existing wire messages and timeout values. Not yet met:
+a keepalive extends the deadline from when it is processed, and a reply
+received before the deadline but processed after it times out (#336).
 
 ### 3. Dispatch during remote waits
 
@@ -351,7 +354,8 @@ Progress as of 2026-12-05:
 - **F:** audit and evidence below. It removes dead dispatch code, adds the
   end-to-end test for the first acceptance criterion, and records the #213
   scaffolding that remains. No originator parking was added. Browser W
-  remains after #213 and does not gate closing #28.
+  remains after #213 and does not gate closing #28. The RPC timing gaps in
+  §2 are deferred to #336.
 
 Each slice must compile on native and wasm and preserve existing behavior
 except for its stated change. #316 incorporates the relevant #283 work.
@@ -426,9 +430,10 @@ to the change. No need to run these suites for this documentation-only plan.
 ### Removal audit
 
 **Event loops.** #316 removed the CLI's server loop, its `--watch` loop and
-the REPL's polling; every CLI mode now runs `Runtime::run`, and no other
-production code dispatches network events. Three loops remain, none of them
-a dispatcher:
+the REPL's polling; every CLI mode now runs `Runtime::run`. There is one
+dispatch implementation, `Manager::dispatch_events`, which the runtime and
+the browser adapter (through `serve_network_events`) share. Three loops
+remain besides the runtime's:
 
 - The browser adapter's render loop (`meerkat-wasm/src/lib.rs`), which calls
   `Manager::serve_network_events` and retries its `RefCell` borrow. Retained
@@ -463,7 +468,7 @@ the same callers and goes with them.
 
 | Scaffolding | Where | Replaced in #213 by |
 | --- | --- | --- |
-| Restricted RPC pump: while an action owns `&mut Manager`, an RPC wait serves only callbacks and defers lookups, actions, commits and aborts | `Manager::send_and_await_reply`, `serve_until` | Suspending the caller and releasing the borrow at the await |
+| Restricted RPC pump: while an action owns `&mut Manager`, an RPC wait handles replies, keepalives, reactive traffic, lock requests, source requests and code updates; it acknowledges an abort of a running transaction and rejects a read-back into one at once, and defers other lookups, actions, commits and aborts to a request boundary | `Manager::send_and_await_reply`, `serve_until` | Suspending the caller and releasing the borrow at the await |
 | Rejection of a lookup or action into a running transaction | `dispatch_event`, `read_back_error` ("not supported until #213") | Routing it to the suspended execution |
 | Running-transaction registry and the nested reservation hand-back | `manager/running.rs` | One table entry per running transaction |
 | Originator retry: abort and rerun on a wait-die wait, up to `MAX_WAIT_DIE_RETRIES`; code updates likewise | `execute_transaction`, `update.rs` | Waiting without failing |
@@ -488,13 +493,14 @@ the same callers and goes with them.
    manager `read_back_tests`.
 4. Callbacks, read-back rejection, doom/abort, reservations and replay:
    manager `read_back_tests`, `parked_replay_test`,
-   `participant_commit_order_test`, `commit_failure_test`; a nested wait with
-   keepalives and a terminal reply back to back:
-   `keepalives_and_reply_in_one_dispatch_pass_reach_the_waiter`.
-5. Updates: `update_integration_test`
-   (`update_aborts_before_retry_but_not_after_installation`,
-   `test_update_requests_held_for_first_values_are_limited_per_peer`) and the
-   driver tests `first_value_wait_times_out_without_traffic`,
+   `participant_commit_order_test`, `commit_failure_test`. A nested wait:
+   `outer_request_resumes_with_a_reply_that_arrived_during_a_nested_wait`;
+   keepalives and a terminal reply in one dispatch pass:
+   `keepalives_and_reply_in_one_dispatch_pass_reach_the_waiter` (both in
+   manager `read_back_tests`).
+5. Updates: `update_aborts_before_retry_but_not_after_installation` (manager
+   `read_back_tests`), `test_update_requests_held_for_first_values_are_limited_per_peer`
+   (`update_integration_test`), and the driver tests `first_value_wait_times_out_without_traffic`,
    `first_value_wait_completes_on_delivery`,
    `refilled_inbox_cannot_postpone_first_value_deadline` and
    `keepalives_cover_updates_being_applied`.
@@ -506,6 +512,16 @@ the same callers and goes with them.
    `stopping_runtime_releases_ingress_tasks`,
    `stopping_runtime_preserves_queued_commit_reply`, and the CLI test
    `sigterm_shuts_a_server_down_gracefully`.
+
+### Deferred
+
+- #336: the RPC timing gaps in §2. A reply received before its deadline but
+  processed after it is reported as a timeout, and a keepalive extends the
+  deadline from when it is processed rather than when it arrived. Both
+  predate #28's slices; the first was recorded on #28 during the review of
+  #311. Deferred so that #213 can start.
+- The startup import polling and the browser adapter's loop, described in the
+  removal audit above.
 
 ### Final regression run
 
@@ -566,6 +582,9 @@ the replacement meanings; this plan does not post changes to GitHub:
 | Update retry loop | Unchanged in #28; moves to #213 with the originator retry. Do not turn forwarded updates into replaying participants. |
 | Remove held-update polling | Include both remote `completing_updates` and local `await_first_values`, with event-driven checks and deadlines. |
 | Server REPL | Add `--server --interactive`, preserving server message coverage; reconcile #283 rather than copying its client polling loop. |
+
+The deadline-ordering follow-up recorded on #28 during the review of #311, and
+§2's arrival-time keepalive requirement, move to #336.
 
 Add a link to this plan when updating the issue. Mark each item complete only
 with merged code and its verification evidence. Update #213's stale references

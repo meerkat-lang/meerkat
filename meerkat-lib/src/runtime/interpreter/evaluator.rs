@@ -132,9 +132,12 @@ pub(crate) async fn eval_with_inputs(
             for e in template.embedded_exprs() {
                 values.push(eval_with_inputs(e, env, ctx, inputs).await?);
             }
-            template.render(&values).map(Value::Html).ok_or_else(|| {
-                EvalError::RuntimeError("html render: value count mismatch".to_string())
-            })
+            template
+                .render(&values, &ctx.manager.interner)
+                .map(Value::Html)
+                .ok_or_else(|| {
+                    EvalError::RuntimeError("html render: value count mismatch".to_string())
+                })
         }
 
         Expr::Call { func, args } => {
@@ -251,8 +254,10 @@ pub(crate) async fn eval_with_inputs(
                     Ok(Value::Bool { val: *v1 || *v2 })
                 }
                 _ => Err(EvalError::TypeError(format!(
-                    "Type error in binary operation: {:?} on {:?} and {:?}",
-                    op, val1, val2
+                    "Type error in binary operation: {} on {} and {}",
+                    op,
+                    val1.display(&ctx.manager.interner),
+                    val2.display(&ctx.manager.interner)
                 ))),
             }
         }

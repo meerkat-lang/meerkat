@@ -1,6 +1,6 @@
 use crate::net::ServiceNetId;
 use crate::runtime::html::{Html, HtmlTemplate};
-use crate::runtime::interner::Symbol;
+use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::tt::{Param, Type};
 use std::fmt::Display;
 
@@ -491,6 +491,101 @@ impl Display for Value {
     }
 }
 
+/// Display adapter that pairs a runtime [`Value`] with an [`Interner`] so
+/// record field names (and nested closure environment keys) resolve to their
+/// source identifiers instead of `Symbol(n)`.
+pub struct ValueDisplay<'a> {
+    value: &'a Value,
+    interner: &'a Interner,
+}
+
+impl Value {
+    /// Format this value with human-readable record field names from `interner`.
+    pub fn display<'a>(&'a self, interner: &'a Interner) -> ValueDisplay<'a> {
+        ValueDisplay {
+            value: self,
+            interner,
+        }
+    }
+}
+
+fn format_env_entries(env: &[(Symbol, Value)], interner: &Interner) -> Vec<String> {
+    env.iter()
+        .map(|(k, v)| format!("{}: {}", interner.get(*k), v.display(interner)))
+        .collect()
+}
+
+impl Display for ValueDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.value {
+            Value::Int { .. }
+            | Value::Bool { .. }
+            | Value::String { .. }
+            | Value::Html(_)
+            | Value::Range { .. } => Display::fmt(self.value, f),
+            Value::Closure {
+                params,
+                body,
+                env,
+                return_ty,
+                ..
+            } => {
+                let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                let env_str = format_env_entries(env, self.interner);
+                if let Some(ref ty) = return_ty {
+                    write!(
+                        f,
+                        "fn({}) -> {}[{:?}]{{{}}}",
+                        params_str.join(","),
+                        ty,
+                        env_str,
+                        body
+                    )
+                } else {
+                    write!(f, "fn({})[{:?}]{{{}}}", params_str.join(","), env_str, body)
+                }
+            }
+            Value::ActionClosure {
+                stmts,
+                env,
+                service_net_id,
+            } => {
+                let env_str = format_env_entries(env, self.interner);
+                write!(
+                    f,
+                    "action[{:?}][{}]{{{:?}}}",
+                    env_str, service_net_id.0, stmts
+                )
+            }
+            Value::List { vals } => {
+                write!(f, "[")?;
+                for (i, val) in vals.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", val.display(self.interner))?;
+                }
+                write!(f, "]")
+            }
+            Value::Record { fields } => {
+                write!(f, "{{")?;
+                for (i, (name, val)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(
+                        f,
+                        "{}: {}",
+                        self.interner.get(*name),
+                        val.display(self.interner)
+                    )?;
+                }
+                write!(f, "}}")
+            }
+        }
+    }
+}
+
 /// Implement the `Display` trait for the `Expr` type
 ///
 /// This prints a human-readable representation of abstract syntax tree
@@ -791,5 +886,39 @@ mod tests {
 
         let result = apply_updates_to_ast(&base_ast, &updates);
         assert_eq!(result, Err(target_sym));
+    }
+
+    #[test]
+    fn value_display_resolves_record_field_names() {
+        let mut interner = Interner::new();
+        let id = interner.insert("id");
+        let title = interner.insert("title");
+        let nested = interner.insert("meta");
+        let record = Value::Record {
+            fields: vec![
+                (id, Value::Int { val: 1 }),
+                (
+                    title,
+                    Value::String {
+                        val: "fix lamp".to_string(),
+                    },
+                ),
+            ],
+        };
+        let list = Value::List {
+            vals: vec![record.clone()],
+        };
+        let outer = Value::Record {
+            fields: vec![(nested, record)],
+        };
+
+        assert_eq!(
+            list.display(&interner).to_string(),
+            "[{id: 1, title: \"fix lamp\"}]"
+        );
+        assert_eq!(
+            outer.display(&interner).to_string(),
+            "{meta: {id: 1, title: \"fix lamp\"}}"
+        );
     }
 }

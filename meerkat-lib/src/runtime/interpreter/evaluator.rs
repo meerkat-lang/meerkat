@@ -251,8 +251,10 @@ pub(crate) async fn eval_with_inputs(
                     Ok(Value::Bool { val: *v1 || *v2 })
                 }
                 _ => Err(EvalError::TypeError(format!(
-                    "Type error in binary operation: {:?} on {:?} and {:?}",
-                    op, val1, val2
+                    "Type error in binary operation: {} on {} and {}",
+                    op,
+                    val1.display(&ctx.manager.interner),
+                    val2.display(&ctx.manager.interner)
                 ))),
             }
         }

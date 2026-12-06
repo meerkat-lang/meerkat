@@ -487,7 +487,7 @@ impl Runtime {
                     .execute_statement(Symbol::empty(), &stmt, &mut state.env, &mut state.clock)
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok(value.map(|value| value.to_string()))
+                Ok(value.map(|value| value.display(&self.manager.interner).to_string()))
             }
             Stmt::Watch { expr } => self
                 .watch(session, expr)
@@ -513,7 +513,11 @@ impl Runtime {
         let label = format_expr(&expr, &self.manager.interner);
         let last = last.ok();
         let line = match &last {
-            Some(value) => format!("Watching: {} (current value: {})", label, value),
+            Some(value) => format!(
+                "Watching: {} (current value: {})",
+                label,
+                value.display(&self.manager.interner)
+            ),
             None => format!("Watching: {} (not yet available)", label),
         };
         state.watches.push(Watch {
@@ -537,9 +541,18 @@ impl Runtime {
                     }
                     Ok(value) => {
                         let line = match &watch.last {
-                            None => format!("[watch] {} = {}", watch.label, value),
+                            None => format!(
+                                "[watch] {} = {}",
+                                watch.label,
+                                value.display(&self.manager.interner)
+                            ),
                             Some(old) => {
-                                format!("[watch] {}: {} => {}", watch.label, old, value)
+                                format!(
+                                    "[watch] {}: {} => {}",
+                                    watch.label,
+                                    old.display(&self.manager.interner),
+                                    value.display(&self.manager.interner)
+                                )
                             }
                         };
                         watch.last = Some(value);

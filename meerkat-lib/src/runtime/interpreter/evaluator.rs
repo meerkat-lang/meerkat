@@ -1071,7 +1071,10 @@ mod tests {
             Err(EvalError::TypeError(message)) => {
                 assert_eq!(message, "closure expects 2 argument(s), got 1")
             }
-            other => panic!("fold closure arity mismatch should be a TypeError, got {:?}", other),
+            other => panic!(
+                "fold closure arity mismatch should be a TypeError, got {:?}",
+                other
+            ),
         }
     }
 

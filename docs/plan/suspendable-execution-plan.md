@@ -4,9 +4,10 @@ Drafted 2026-12-06 for review, after #28 completed with slice F (#335). No
 implementation changes are included.
 
 The design is [Suspendable execution](../design/suspendable-execution.md),
-step 4. This plan records the target architecture, the order of work as five
-pull requests, the rules that keep suspended work safe, and the evidence each
-step needs. The step-3 scaffolding it removes is listed in the
+step 4. This plan records the target architecture, the order of work as seven
+pull requests (PRs 1–3, PRs 4a–4c, and PR 5), the rules that keep suspended
+work safe, and the evidence each step needs. The step-3 scaffolding it removes
+is listed in the
 [event-loop plan's slice F audit](event-loop-plan.md#slice-f-audit-and-evidence).
 
 ## Why
@@ -65,12 +66,12 @@ an older transaction no longer gives up under contention.
   transactions (Option A): when `Commit` arrives for a transaction already in
   `Committing` (or already completed/absent), reply
   `CommitResponse { success: true }` immediately without re-forwarding; never
-  commit or early-ack an `Active` execution. This is required in PR 4 because
+  commit or early-ack an `Active` execution. This is required in PR 4c because
   PR 5's read-backs (`A -> B -> A`) create 2-node participant cycles.
 - Writer-starvation fairness under wait-die (rejecting younger readers when an
   older exclusive waiter is queued) is deferred to #345 so PR 5 stays focused
   and read-heavy retry/backoff tradeoffs can be tuned separately.
-- Move `meerkat-wasm` directly onto `Runtime` in PR 4 so no temporary
+- Move `meerkat-wasm` directly onto `Runtime` in PR 4c so no temporary
   `serve_network_events`/`dispatch_network_events` adapter is carried; leave
   push-based DOM rendering and richer handler binding to slice W after #213.
 
@@ -79,9 +80,10 @@ an older transaction no longer gives up under contention.
 **`impl Manager` is synchronous.** It holds node state, the transaction table,
 locks and their waiters, reply routing (`pending_replies`), active served
 requests, update admissions and the codec. Session queues, watches and output
-remain with the driver. Once PR 4 moves `meerkat-wasm` and direct callers onto
-`Runtime`/`ManagerHandle`, there are no `async fn`s under `runtime/manager/`,
-and no suspended execution retains a manager borrow.
+remain with the driver. Once PR 4c moves `meerkat-wasm` onto `Runtime` (with
+direct test and CLI callers already behind the PR 4a fixture), there are no
+`async fn`s under `runtime/manager/`, and no suspended execution retains a
+manager borrow.
 
 **`ManagerHandle`** (new, `runtime/exec/handle.rs`) wraps
 `Rc<RefCell<Manager>>` in a private field. Its only access is
@@ -146,19 +148,25 @@ message classifier in `dispatch_event`, the persistent per-request mailboxes
 
 ## Order of work
 
-Five pull requests. PR 1 and PR 3 preserve behaviour; PR 2 deliberately fixes
-reactive reads and follows PR 1's synchronous sends. PR 3 changes transaction
-access throughout the interpreter; coordinate those edits with PR 2 rather
-than assuming independent changes. PR 4 needs all three; PR 5 needs PR 4. Each PR
-deletes what it replaces, updates this plan and the design page, and marks
-#213's checklist items complete only with merged code and its evidence.
+Seven pull requests: PRs 1–3, preparatory PRs 4a and 4b, core suspension PR 4c,
+and PR 5. PR 1, PR 3 and PR 4a preserve behaviour; PR 2 deliberately fixes
+reactive reads (following PR 1's synchronous sends) and PR 4b fixes latent
+update/admission hazards ahead of suspension. PR 3 changes transaction access
+throughout the interpreter; coordinate those edits with PR 2 rather than
+assuming independent changes. PR 4a and PR 4b peel mechanical test/harness
+migration and independent update/admission fixes out of the core suspension
+PR with zero throwaway scaffolding. PR 4c needs PRs 1–3, 4a and 4b; PR 5 needs
+PR 4c. Each PR deletes what it replaces, updates this plan and the design page,
+and marks #213's checklist items complete only with merged code and its
+evidence.
 
-Landing the handle refactor before spawning (PR 4 split in two) was
-considered. It would need a temporary `Access { Held(&mut Manager),
-Shared(&mut ManagerHandle) }` type, written and then deleted, because the
-step-3 pump must hold the `Manager` across its awaits. PR 4 instead introduces
-the handle and spawning together, organised as commits a reviewer can follow
-one at a time.
+Landing the handle refactor before spawning (splitting PR 4c itself in two) was
+considered and still rejected. It would need a temporary
+`Access { Held(&mut Manager), Shared(&mut ManagerHandle) }` type, written and
+then deleted, because the step-3 pump must hold the `Manager` across its
+awaits. Instead, PRs 4a and 4b clear out the independent churn beforehand so
+PR 4c introduces the handle and spawning together in a focused diff, organised
+as commits a reviewer can follow one at a time.
 
 ### PR 1: synchronous sends, no `Send` bounds
 
@@ -226,7 +234,7 @@ No behaviour change.
   counting moves to `TxnEntry.active_execs` so a failed nested `LockRequest`
   rolls back only its own newly acquired locks and preserves outer reservations
   without discarding the entry. A marker for an executing transaction keeps the
-  read-back rejection working through PR 4. Preserve existing dispatch policy
+  read-back rejection working through PR 4c. Preserve existing dispatch policy
   in this preparatory PR; making a transaction reachable does not yet authorize
   concurrent commits or read-backs.
 
@@ -236,12 +244,67 @@ Evidence: `registration_lifecycle`,
 `abort_ack_precedes_cleanup_while_child_is_parked`, rewritten against the table
 with the same outcomes.
 
-### PR 4: the handle and suspended execution
+### PR 4a: persistent test fixture and `--test-locks` migration
 
-The behaviour change. Suggested commits: (a) the handle, with the runtime owning
-the handle, inbox and `LocalSet`; (b) the evaluator's `Txn` source and the
-read and remote-action operations; (c) commit, abort and lock-group operations;
-(d) updates, imports and `create_service`; (e) spawning, deletions and tests.
+No behaviour change; pure test and harness refactoring so PR 4c changes only
+the fixture's internals rather than ~150 test call sites and `meerkat/src/main.rs`.
+
+- Introduce a shared test fixture (e.g. `TestNode` / `TestRuntime`) backed by
+  today's owned `Manager`, and migrate the direct async `Manager` call sites
+  across the library and integration tests (`manager/mod.rs`,
+  `read_back_tests.rs`, `txn_reactivity_test.rs`, `update_integration_test.rs`,
+  `commit_failure_test.rs`, `participant_commit_order_test.rs`,
+  `parked_replay_test.rs`, `originator_wait_test.rs`).
+- **Closure-only manager access from day 1:** expose
+  `fixture.with(|m: &mut Manager| ...)` plus async operation methods
+  (`execute_action`, `execute_statement`, `create_service`, `lookup`, etc.)
+  rather than returning `&mut Manager`. Over today's owned `Manager`, `with` is
+  `f(&mut self.manager)`; in PR 4c only the fixture internals switch to
+  `self.handle.with(f)` and `Runtime`, with zero call-site churn.
+- Migrate `--test-locks` (`run_lock_test_client` in `meerkat/src/main.rs`) off
+  direct `Manager::send_and_await_reply` onto a thin `NetworkActor` harness or
+  the shared fixture.
+
+Evidence: CI and `python3 scripts/test_mkn.py` (including the lock-group
+integration suite), with test assertions unchanged.
+
+### PR 4b: update/create_service concurrency fixes and keyed admissions
+
+Fixes latent update and admission bugs ahead of suspension; zero throwaway
+scaffolding.
+
+- **Concurrent `update.rs` and `create_service` safety.** Do not patch a copy
+  of `unified_ast` before awaiting initializers and overwrite `unified_ast` and
+  all services' `defs` on commit: two concurrent updates to disjoint services
+  (or an update interleaved with `create_service`) would silently erase each
+  other. Re-patch/merge into the current `manager.unified_ast()` and re-run
+  `check_program` / `check_graphs` synchronously at commit time, and do not
+  mutate `unified_ast` before `create_service`'s awaits.
+- **Lock releases in `update.rs`.** Remove direct
+  `var_state.lock = VarLock::Unlocked` and `service.service_lock = None` in
+  `update.rs`; route all lock releases through `release_locks` at the proper
+  point.
+- **Keyed update admissions.** Replace `applying_updates: Vec<UpdateRequest>`
+  and `completing_updates: Vec<Completing>` with an admission map keyed by
+  `(peer, request_id)` (`Applying` or `Completing`), inserted on admission and
+  retired once on completion or error. Request IDs are counters local to each
+  process, so two peers can use the same ID. (PR 4c then wires the `Drop`
+  cancellation guard for spawned update tasks into this map.)
+
+Evidence: CI, `python3 scripts/test_mkn.py`, a regression for two peers using
+the same update request ID, and unit/integration tests covering disjoint
+`update.rs`/`create_service` AST preservation and lock-release routing.
+
+### PR 4c: the handle and suspended execution
+
+The behaviour change. With PRs 4a and 4b merged, this PR stays focused on the
+core handle and spawning transition. Suggested commits: (a) `ManagerHandle`
+and `Runtime { local_set, state }` owning the handle, inbox and `LocalSet`;
+(b) the evaluator's `Txn` source and the read/remote-action operations;
+(c) commit, abort and lock-group operations; (d) updates, imports and
+`create_service` over the handle; (e) spawning, sessions/watches, `#302`
+Option A, shutdown, `meerkat-wasm` on `Runtime`, fixture flip, deletions and
+interleaving tests.
 
 - **Sessions and browser concurrency.** Sessionful commands (`Statements`,
   `Input`, `Watch`, `Declaration`, `Imports`) serialize per session FIFO, with
@@ -262,7 +325,7 @@ read and remote-action operations; (c) commit, abort and lock-group operations;
   unknown commits, and aborts of unknown or already-`Aborted` transactions are
   handled synchronously.
 - **Transaction transitions (#302 Option A).** Define the full
-  `TxnEntry.state` × message table in PR 4 before enabling concurrent commit
+  `TxnEntry.state` × message table in PR 4c before enabling concurrent commit
   handlers:
   - `Commit` for `Committing` or absent/already-committed returns
     `CommitResponse { success: true }` immediately without re-forwarding,
@@ -290,24 +353,13 @@ read and remote-action operations; (c) commit, abort and lock-group operations;
   closes the gap in which deliveries handled inside the RPC pump triggered no
   watch check. A local update's first-value wait awaits a oneshot that
   `complete_code_updates` completes.
-- **Concurrent `update.rs` and `create_service` safety.** Do not patch a copy
-  of `unified_ast` before awaiting initializers and overwrite `unified_ast` and
-  all services' `defs` on commit: two concurrent updates to disjoint services
-  (or an update interleaved with `create_service`) would silently erase each
-  other. Re-patch/merge into the current `manager.unified_ast()` and re-run
-  `check_program` / `check_graphs` synchronously inside the commit `with`, and
-  do not mutate `unified_ast` before `create_service`'s awaits. Remove direct
-  `var_state.lock = VarLock::Unlocked` and `service.service_lock = None` in
-  `update.rs`; route all lock releases through `release_locks` at the proper
-  point.
-- **Admissions** are keyed by `(peer, request_id)` (`Applying` or `Completing`),
-  inserted before spawning. Request IDs are counters local to each process,
-  so two peers can use the same ID. Normal completion and cancellation/failure
-  cleanup (via a `Drop` guard run outside any `with` closure) retire an
-  admission exactly once, even when no reply can be sent. This fixes #213's
-  stale `applying_updates` slot without relying on a cancelled future to resume
-  and pop bookkeeping. Dropping the result receiver alone leaves the admitted
-  execution running.
+- **Admission cancellation cleanup.** Wire PR 4b's `(peer, request_id)`
+  admissions into spawned update tasks with a `Drop` guard (run outside any
+  `with` closure, per Rule 8) so normal completion and cancellation/failure
+  retire each admission exactly once, even when no reply can be sent. This
+  fixes #213's stale `applying_updates` slot without relying on a cancelled
+  future to resume and pop bookkeeping. Dropping the result receiver alone
+  leaves the admitted execution running.
 - **Shutdown** refuses new commands and queued commands not yet started, and
   drives active executions and their completion events as well as peer work.
   Retain the existing policy of finishing started local commands before the
@@ -325,14 +377,12 @@ read and remote-action operations; (c) commit, abort and lock-group operations;
   take_deferred_network, dispatch_events, serve_network_events,
   dispatch_network_events}`, and the `await_first_values` pump. Read-back
   rejection and its executing marker remain until PR 5.
-- **Tests, CLI harnesses and browser.** Migrate direct async `Manager` callers
-  (library tests and `--test-locks` / `run_lock_test_client` in
-  `meerkat/src/main.rs`) to a shared fixture backed by a persistent
-  runtime/handle. Do not move the manager into a temporary runtime and wait for
-  all spawned work before moving it back: some work remains suspended until a
-  later caller or event releases its lock. Move `meerkat-wasm/src/lib.rs`
-  directly onto `Runtime` spawned on `wasm_bindgen_futures::spawn_local` (with
-  clicks submitting concurrent `Command::Action`s and removing
+- **Fixture flip and browser.** Switch PR 4a's test fixture internals from
+  owned `Manager` to persistent `Runtime`/`ManagerHandle` without moving the
+  manager into a temporary runtime (some work remains suspended until a later
+  caller or event releases its lock). Move `meerkat-wasm/src/lib.rs` directly
+  onto `Runtime` spawned on `wasm_bindgen_futures::spawn_local` (with clicks
+  submitting concurrent `Command::Action`s and removing
   `#![allow(clippy::await_holding_refcell_ref)]` and the 20ms
   `try_borrow_mut` spin loops), avoiding any temporary dispatch adapter while
   leaving push-based DOM rendering and richer handler binding to slice W.
@@ -345,7 +395,7 @@ read and remote-action operations; (c) commit, abort and lock-group operations;
 - Enable successful read-backs with replay removal in this PR. A read-back
   joins the suspended transaction's shared state, seeing its buffered writes
   and retaining its reads, clocks, locks and participant membership (relying on
-  PR 4's Option A cyclic-commit rule for the `A <-> B` participant cycle that a
+  PR 4c's Option A cyclic-commit rule for the `A <-> B` participant cycle that a
   read-back creates). A failed callback into an already-active `TxnEntry`
   (`active_execs > 1`) returns its error without discarding the outer
   execution's locks or entry. Delete the read-back rejection arms,
@@ -407,7 +457,7 @@ behavioral coverage matters more than a projected line-count reduction.
 
 ## Rules for suspended work
 
-These apply from PR 4 on, and reviewers should check each await against them.
+These apply from PR 4c on, and reviewers should check each await against them.
 
 1. The loop's select contains only drop-safe waits; handlers run after it.
 2. The runtime owns each execution through completion and cleanup, independent
@@ -428,14 +478,14 @@ These apply from PR 4 on, and reviewers should check each await against them.
    Once `begin_commit` succeeds, caller abandonment or cancellation cannot roll
    back installed writes; the runtime drives commit and its cleanup to an outcome.
    Existing commit-phase failure limitations remain #191's responsibility.
-6. Define the transaction-state/message transition table in PR 4 before enabling
-   concurrent commit handlers: an `Active` execution must not be committed out
-   from under its outstanding work; repeated commit/abort messages must not
-   start duplicate forwarding or resurrect a finished execution. Resolve #302's
-   cyclic participant graph in PR 4 with Option A: `Commit` on an already
-   `Committing` (or absent) transaction replies `CommitResponse { success: true }`
-   immediately without re-forwarding, accepting existing `#191` cross-branch
-   commit-failure limitations.
+6. Define the transaction-state/message transition table in PR 4c before
+   enabling concurrent commit handlers: an `Active` execution must not be
+   committed out from under its outstanding work; repeated commit/abort
+   messages must not start duplicate forwarding or resurrect a finished
+   execution. Resolve #302's cyclic participant graph in PR 4c with Option A:
+   `Commit` on an already `Committing` (or absent) transaction replies
+   `CommitResponse { success: true }` immediately without re-forwarding,
+   accepting existing `#191` cross-branch commit-failure limitations.
 7. Preserve task 07's downward-commit ordering and locks for transactional reads
    through propagation/release. Reactive evaluation consumes compatible pairs
    without reacquiring locks; watches may observe intermediate stored values.
@@ -447,12 +497,12 @@ These apply from PR 4 on, and reviewers should check each await against them.
 
 ## Interleavings to test first
 
-Write these tests before the code they cover, in PR 4 or PR 5:
+Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
 
 - **Read-back served.** A is suspended waiting on B, and B calls back into A
   under the same transaction id. The callback sees A's buffered writes, memos
   are invalidated, clocks are recorded, and the resulting `A <-> B` cycle
-  commits cleanly under PR 4's Option A rule. PR 4 retains rejection; PR 5
+  commits cleanly under PR 4c's Option A rule. PR 4c retains rejection; PR 5
   enables this test. Include an outer A calling B, B writing back into A, and A
   then waiting on a lock: the callback's write survives and the composed effect
   occurs exactly once. Also cover a failed callback preserving the outer
@@ -507,10 +557,10 @@ tests with the `multiple_message` exclusion, and CLI `--help`; then
 `cargo build -p meerkat` and `python3 scripts/test_mkn.py`. Check #244 and
 #313 before attributing a flaky failure to the change.
 
-For PRs 4 and 5, also the interleaving tests above, the CLI test
+For PRs 4c and 5, also the interleaving tests above, the CLI test
 `interactive_server_serves_peers_while_a_line_is_incomplete`, and #320's
 contention reproduction (two clients transferring in opposite directions),
-which should wait instead of giving up on a wait-die wait after PR 5. PR 4
+which should wait instead of giving up on a wait-die wait after PR 5. PR 4c
 retains the old wait/retry behavior. #320's message losses under load may have
 a separate cause.
 
@@ -518,7 +568,7 @@ a separate cause.
 
 - #336: RPC deadlines based on arrival time.
 - Slice W: push-based DOM rendering and richer handler binding in the browser
-  frontend; PR 4 moves `meerkat-wasm` directly onto `Runtime` so no temporary
+  frontend; PR 4c moves `meerkat-wasm` directly onto `Runtime` so no temporary
   dispatch adapter remains.
 - #306: dynamic dependency sets during propagation.
 - #343 (Meerkat DVM): general resource, admission and isolation limits on

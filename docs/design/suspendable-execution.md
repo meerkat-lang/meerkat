@@ -253,12 +253,18 @@ separation is fundamental to the semantics and scalability. Debugging watches
 read currently stored values without waiting for locks and may observe an
 intermediate commit state.
 
-Existing update admission limits remain. General limits on suspended executions
-are deferred; tracking and cleaning up those executions is part of step 4.
-Code updates wait on contention like actions. Successful read-backs land with
-removal of participant replay, so an outer rollback cannot erase a callback's
-writes and then skip the call that produced them. The implementation plan
-below gives the PR boundaries and required interleaving tests.
+Existing update admission limits remain. General resource, admission and
+isolation limits on suspended executions are deferred to the eventual Meerkat
+Distributed Virtual Machine (DVM; #343, consistent with the DVM authorization
+boundary in [code-updates.md](code-updates.md)); tracking and cleaning up
+suspended executions is part of step 4. Code updates wait on contention like
+actions. Browser UI actions (`Command::Action`) run concurrently per event so a
+slow server action does not freeze unrelated controls, while sessionful commands
+serialize per session. Successful read-backs land with removal of participant
+replay, so an outer rollback cannot erase a callback's writes and then skip the
+call that produced them. Explicit command cancellation (#344) and wait-die
+writer-starvation fairness (#345) are tracked as follow-ons. The implementation
+plan below gives the PR boundaries and required interleaving tests.
 
 ## Sequencing
 

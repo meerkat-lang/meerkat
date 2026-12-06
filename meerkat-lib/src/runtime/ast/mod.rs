@@ -425,69 +425,7 @@ impl Display for Value {
     /// Returns:
     ///     `std::fmt::Result`: The result of the formatting operation
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Value::Int { val } => write!(f, "{}", val),
-            Value::Bool { val } => write!(f, "{}", val),
-            Value::String { val } => write!(f, "\"{}\"", val),
-            Value::Html(html) => write!(f, "{}", html),
-            Value::Closure {
-                params,
-                body,
-                env,
-                return_ty,
-                ..
-            } => {
-                let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-                let env_str: Vec<String> =
-                    env.iter().map(|(k, v)| format!("{:?}: {}", k, v)).collect();
-                if let Some(ref ty) = return_ty {
-                    write!(
-                        f,
-                        "fn({}) -> {}[{:?}]{{{}}}",
-                        params_str.join(","),
-                        ty,
-                        env_str,
-                        body
-                    )
-                } else {
-                    write!(f, "fn({})[{:?}]{{{}}}", params_str.join(","), env_str, body)
-                }
-            }
-            Value::ActionClosure {
-                stmts,
-                env,
-                service_net_id,
-            } => {
-                let env_str: Vec<String> =
-                    env.iter().map(|(k, v)| format!("{:?}: {}", k, v)).collect();
-                write!(
-                    f,
-                    "action[{:?}][{}]{{{:?}}}",
-                    env_str, service_net_id.0, stmts
-                )
-            }
-            Value::List { vals } => {
-                write!(f, "[")?;
-                for (i, val) in vals.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{}", val)?;
-                }
-                write!(f, "]")
-            }
-            Value::Record { fields } => {
-                write!(f, "{{")?;
-                for (i, (name, val)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{:?}: {}", name, val)?;
-                }
-                write!(f, "}}")
-            }
-            Value::Range { start, end } => write!(f, "{}..{}", start, end),
-        }
+        format_value(self, None, f)
     }
 }
 
@@ -509,80 +447,91 @@ impl Value {
     }
 }
 
-fn format_env_entries(env: &[(Symbol, Value)], interner: &Interner) -> Vec<String> {
+fn format_env_entries(env: &[(Symbol, Value)], interner: Option<&Interner>) -> Vec<String> {
     env.iter()
-        .map(|(k, v)| format!("{}: {}", interner.get(*k), v.display(interner)))
+        .map(|(key, value)| match interner {
+            Some(interner) => format!("{}: {}", interner.get(*key), value.display(interner)),
+            None => format!("{:?}: {}", key, value),
+        })
         .collect()
+}
+
+fn format_value(
+    value: &Value,
+    interner: Option<&Interner>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    match value {
+        Value::Int { val } => write!(f, "{}", val),
+        Value::Bool { val } => write!(f, "{}", val),
+        Value::String { val } => write!(f, "\"{}\"", val),
+        Value::Html(html) => write!(f, "{}", html),
+        Value::Closure {
+            params,
+            body,
+            env,
+            return_ty,
+            ..
+        } => {
+            let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+            let env_str = format_env_entries(env, interner);
+            if let Some(ref ty) = return_ty {
+                write!(
+                    f,
+                    "fn({}) -> {}[{:?}]{{{}}}",
+                    params_str.join(","),
+                    ty,
+                    env_str,
+                    body
+                )
+            } else {
+                write!(f, "fn({})[{:?}]{{{}}}", params_str.join(","), env_str, body)
+            }
+        }
+        Value::ActionClosure {
+            stmts,
+            env,
+            service_net_id,
+        } => {
+            let env_str = format_env_entries(env, interner);
+            write!(
+                f,
+                "action[{:?}][{}]{{{:?}}}",
+                env_str, service_net_id.0, stmts
+            )
+        }
+        Value::List { vals } => {
+            write!(f, "[")?;
+            for (i, val) in vals.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                format_value(val, interner, f)?;
+            }
+            write!(f, "]")
+        }
+        Value::Record { fields } => {
+            write!(f, "{{")?;
+            for (i, (name, val)) in fields.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ", ")?;
+                }
+                if let Some(interner) = interner {
+                    write!(f, "{}: ", interner.get(*name))?;
+                } else {
+                    write!(f, "{:?}: ", name)?;
+                }
+                format_value(val, interner, f)?;
+            }
+            write!(f, "}}")
+        }
+        Value::Range { start, end } => write!(f, "{}..{}", start, end),
+    }
 }
 
 impl Display for ValueDisplay<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.value {
-            Value::Int { .. }
-            | Value::Bool { .. }
-            | Value::String { .. }
-            | Value::Html(_)
-            | Value::Range { .. } => Display::fmt(self.value, f),
-            Value::Closure {
-                params,
-                body,
-                env,
-                return_ty,
-                ..
-            } => {
-                let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
-                let env_str = format_env_entries(env, self.interner);
-                if let Some(ref ty) = return_ty {
-                    write!(
-                        f,
-                        "fn({}) -> {}[{:?}]{{{}}}",
-                        params_str.join(","),
-                        ty,
-                        env_str,
-                        body
-                    )
-                } else {
-                    write!(f, "fn({})[{:?}]{{{}}}", params_str.join(","), env_str, body)
-                }
-            }
-            Value::ActionClosure {
-                stmts,
-                env,
-                service_net_id,
-            } => {
-                let env_str = format_env_entries(env, self.interner);
-                write!(
-                    f,
-                    "action[{:?}][{}]{{{:?}}}",
-                    env_str, service_net_id.0, stmts
-                )
-            }
-            Value::List { vals } => {
-                write!(f, "[")?;
-                for (i, val) in vals.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(f, "{}", val.display(self.interner))?;
-                }
-                write!(f, "]")
-            }
-            Value::Record { fields } => {
-                write!(f, "{{")?;
-                for (i, (name, val)) in fields.iter().enumerate() {
-                    if i > 0 {
-                        write!(f, ", ")?;
-                    }
-                    write!(
-                        f,
-                        "{}: {}",
-                        self.interner.get(*name),
-                        val.display(self.interner)
-                    )?;
-                }
-                write!(f, "}}")
-            }
-        }
+        format_value(self.value, Some(self.interner), f)
     }
 }
 
@@ -919,6 +868,10 @@ mod tests {
         assert_eq!(
             outer.display(&interner).to_string(),
             "{meta: {id: 1, title: \"fix lamp\"}}"
+        );
+        assert_eq!(
+            list.to_string(),
+            format!("[{{{:?}: 1, {:?}: \"fix lamp\"}}]", id, title)
         );
     }
 }

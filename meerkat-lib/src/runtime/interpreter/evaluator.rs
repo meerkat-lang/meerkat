@@ -132,9 +132,12 @@ pub(crate) async fn eval_with_inputs(
             for e in template.embedded_exprs() {
                 values.push(eval_with_inputs(e, env, ctx, inputs).await?);
             }
-            template.render(&values).map(Value::Html).ok_or_else(|| {
-                EvalError::RuntimeError("html render: value count mismatch".to_string())
-            })
+            template
+                .render(&values, &ctx.manager.interner)
+                .map(Value::Html)
+                .ok_or_else(|| {
+                    EvalError::RuntimeError("html render: value count mismatch".to_string())
+                })
         }
 
         Expr::Call { func, args } => {

@@ -11,6 +11,7 @@
 use std::fmt;
 
 use crate::runtime::ast::{Expr, Value};
+use crate::runtime::interner::Interner;
 
 /// An evaluated HTML value
 ///
@@ -160,11 +161,12 @@ impl HtmlTemplate {
     /// evaluator owns evaluation (it has the async context); this method owns
     /// assembling the final markup, so the string representation stays inside
     /// this module. Literal text is copied verbatim; each embedded value is
-    /// formatted via its `Display`.
+    /// formatted via its interner-aware display adapter. This preserves the
+    /// existing formatting for strings and HTML while resolving record fields.
     ///
     /// Returns `None` if `values` has fewer entries than there are embedded
     /// expressions (a caller bug).
-    pub fn render(&self, values: &[Value]) -> Option<Html> {
+    pub fn render(&self, values: &[Value], interner: &Interner) -> Option<Html> {
         let mut rendered = String::new();
         let mut handlers = Vec::new();
         let mut next = 0usize;
@@ -173,11 +175,11 @@ impl HtmlTemplate {
                 HtmlPart::Text(t) => rendered.push_str(t),
                 HtmlPart::Expr(_) => {
                     let v = values.get(next)?;
-                    // #39: interpolate using the value's plain display. String
-                    // values currently include surrounding quotes; refining
-                    // string interpolation formatting is a known follow-up.
+                    // #39: keep the existing display behavior (including
+                    // surrounding quotes for strings) while resolving record
+                    // field names through the interner.
                     use std::fmt::Write as _;
-                    let _ = write!(rendered, "{}", v);
+                    let _ = write!(rendered, "{}", v.display(interner));
                     next += 1;
                 }
                 HtmlPart::Handler { event, .. } => {
@@ -259,5 +261,60 @@ mod tests {
         let c = Html::from_rendered("<b>y</b>".to_string());
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn test_html_render_uses_interner_and_preserves_other_values_and_handlers() {
+        let mut interner = Interner::new();
+        let entries = interner.insert("entries");
+        let id = interner.insert("id");
+        let record = Value::Record {
+            fields: vec![(
+                entries,
+                Value::List {
+                    vals: vec![Value::Record {
+                        fields: vec![(id, Value::Int { val: 1 })],
+                    }],
+                },
+            )],
+        };
+        let string = Value::String {
+            val: "hello".to_string(),
+        };
+        let embedded_html = Value::Html(Html::from_rendered("<strong>ok</strong>".to_string()));
+        let handler = Value::Int { val: 7 };
+
+        let mut builder = HtmlTemplateBuilder::new();
+        builder.push_text("<p>");
+        builder.push_expr(Expr::Literal {
+            val: record.clone(),
+        });
+        builder.push_text(" / ");
+        builder.push_expr(Expr::Literal {
+            val: string.clone(),
+        });
+        builder.push_text(" / ");
+        builder.push_expr(Expr::Literal {
+            val: embedded_html.clone(),
+        });
+        builder.push_text("</p><button>");
+        builder.push_handler(
+            "onclick".to_string(),
+            Expr::Literal {
+                val: handler.clone(),
+            },
+        );
+        builder.push_text("go</button>");
+
+        let template = builder.build();
+        let rendered = template
+            .render(&[record, string, embedded_html, handler.clone()], &interner)
+            .expect("all embedded expressions have values");
+
+        assert_eq!(
+            rendered.as_str(),
+            "<p>{entries: [{id: 1}]} / \"hello\" / <strong>ok</strong></p><button>go</button>"
+        );
+        assert_eq!(rendered.handlers(), &[("onclick".to_string(), handler)]);
     }
 }

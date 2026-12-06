@@ -231,17 +231,34 @@ by Dustin Juliano; see the discussion on #28 and #213.
 State that assumes one action runs at a time also has to change:
 
 - Per-action evaluation state must live in each execution's context, not on
-  the `Manager`.  This already holds: #217 removed `reactive_cache`, and
-  task 12's frames of reads and memo of computed defs live on `Transaction`.
+  the `Manager`. #217 removed `reactive_cache`, and task 12 placed read
+  frames and memoised defs on `Transaction`. Once executions share a transaction
+  entry, frame ownership and cleanup must also remain explicit.
 - `execute_action_participant` takes its transaction out of `pending_txns`
   while it runs.  An `Abort` that arrives while the action is suspended would
   not find it.  The transaction has to stay addressable, with the running
   action told about the abort.
 - `wait_queue` holds `ParkedRequest`s to re-dispatch.  It would hold wakers for
   suspended actions instead, woken oldest first as `wake_freed` does now.
-- Suspended actions get dropped when their transaction aborts.  The comment in
-  `recompute_def` already notes that its cache restore is not
-  cancellation-safe; that becomes a normal path to handle.
+- An abort must notify suspended executions and give cleanup one owner;
+  dropping their futures alone does not release locks or abort participants.
+  The runtime owns executions through cleanup even if the caller drops its
+  result receiver. After the commit decision, caller abandonment cannot roll
+  back installed state. Task 12's computation frames need explicit ownership
+  when callbacks join the same transaction.
+
+Reactive propagation consumes compatible value/clock pairs originating in
+transactions that acquired locks. It does not reacquire those locks: that
+separation is fundamental to the semantics and scalability. Debugging watches
+read currently stored values without waiting for locks and may observe an
+intermediate commit state.
+
+Existing update admission limits remain. General limits on suspended executions
+are deferred; tracking and cleaning up those executions is part of step 4.
+Code updates wait on contention like actions. Successful read-backs land with
+removal of participant replay, so an outer rollback cannot erase a callback's
+writes and then skip the call that produced them. The implementation plan
+below gives the PR boundaries and required interleaving tests.
 
 ## Sequencing
 

@@ -225,6 +225,9 @@ async fn eval_inner(
 
         Expr::Call { func, args } => {
             let func_val = eval_inner(func, env, state).await?;
+            // Check arity before evaluating the arguments, so a wrong-arity
+            // call fails with this error rather than one an argument raises
+            // (#330). `call_closure` checks again for the calls `fold` makes.
             if let Value::Closure { params, .. } = &func_val {
                 if params.len() != args.len() {
                     return Err(EvalError::TypeError(format!(

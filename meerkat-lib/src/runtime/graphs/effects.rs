@@ -374,7 +374,13 @@ impl<'a> Effects<'a> {
                                     )?);
                                 }
                             }
-                            _ => {}
+                            // An operation whose code is not known here may
+                            // return any function, as for `Expr::Call`
+                            None => {
+                                next.insert(UNKNOWN);
+                            }
+                            // Any other arity fails at run time
+                            Some(_) => {}
                         }
                     }
                     if next == acc {

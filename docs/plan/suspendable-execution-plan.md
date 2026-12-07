@@ -117,16 +117,18 @@ each shaped as `with`, then await, then `with` again: `rpc`, `read`,
 `serve(Work)`, `apply_update`, `create_service` and import resolution.
 `update.rs` takes the handle.
 
-**The evaluator has two sources** (`EvalContext` in `interpreter/evaluator.rs`):
+**The evaluator has two sources** (`EvalSource` in `interpreter/evaluator.rs`):
 
-- `Snapshot { &mut Manager, inputs }` for synchronous evaluation. Propagation
-  reads only its selected paired inputs; a missing input is `InputNotReady`.
-  Watches read currently stored local values without locks. Make this read
-  policy explicit, preserving the current rejection of remote watches (#317).
-  Both run through one `eval_now`, which polls the future once with
+- `Snapshot { &Manager, policy }` for synchronous evaluation (PR 2). It
+  borrows the Manager immutably, so it cannot await a lookup or take a lock.
+  Under `Snapshot::Inputs`, propagation reads only its selected paired inputs;
+  a missing input is `InputNotReady`. Under `Snapshot::Local`, watches read
+  currently stored local values without locks and refuse remote services
+  (#317). Both run through one `eval_now`, which polls the future once with
   `now_or_never`. An unexpected `Pending` is an invariant violation, not an
-  ordinary missing-input result. Carry the policy through every evaluator helper.
-- `Txn { &mut ManagerHandle, TxnId }` for actions. Compute-on-read becomes a
+  ordinary missing-input result. Every evaluator helper carries the policy.
+- `Txn { &mut ManagerHandle, TxnId }` for actions, replacing today's
+  `Live { &mut Manager, Option<&mut Transaction> }`. Compute-on-read becomes a
   synchronous `begin_read` returning `Read::{Done, Compute(code),
   Remote(ReplyWait), Wait(grant)}`. The evaluation of a computed def, and every
   await, happen outside any borrow.

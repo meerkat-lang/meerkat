@@ -3083,3 +3083,40 @@ async fn dropping_abort_forwarding_does_not_leave_an_active_execution() {
     .unwrap();
     assert!(manager.txns.is_empty());
 }
+
+#[tokio::test]
+async fn non_active_participant_refuses_reads_and_actions() {
+    for state in [TxnState::Committing, TxnState::Aborted] {
+        let (mut manager, _) = node("s").await;
+        let s = manager.interner.insert("s");
+        let x = manager.interner.insert("x");
+        let tid = TxnId::new(manager.node_id);
+        let execution = manager.enter_txn(&tid);
+        manager.txns.get_mut(&tid).unwrap().state = state;
+        drop(execution);
+
+        assert!(matches!(
+            manager.remote_read_participant(s, x, tid.clone()).await,
+            Err(EvalError::RunningTransaction(_))
+        ));
+        let assign = ActionStmt::Assign {
+            name: x,
+            expr: Expr::Literal {
+                val: Value::Int { val: 7 },
+            },
+        };
+        assert!(matches!(
+            manager
+                .execute_action_participant(s, &[assign], &[], tid.clone())
+                .await,
+            Err(EvalError::RunningTransaction(_))
+        ));
+        assert!(matches!(
+            manager.services[&s].vars[&x].lock,
+            VarLock::Unlocked
+        ));
+        assert_eq!(manager.txns[&tid].state, state);
+        assert_eq!(manager.txns[&tid].active_execs(), 0);
+        assert!(manager.txn(&tid).written.is_empty());
+    }
+}

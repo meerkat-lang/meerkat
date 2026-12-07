@@ -3550,6 +3550,7 @@ impl Manager {
         member: Symbol,
         tid: TxnId,
     ) -> Result<ReadEntry, EvalError> {
+        self.check_txn_active(&tid)?;
         let execution = self.enter_txn(&tid);
         let result = self.lookup_with_clock(member, service, Some(&tid)).await;
         match self.finish_txn(&tid, result) {
@@ -4492,6 +4493,7 @@ impl Manager {
         initial_env: &[(Symbol, Value)],
         tid: TxnId,
     ) -> Result<(), EvalError> {
+        self.check_txn_active(&tid)?;
         let execution = self.enter_txn(&tid);
         // A `WaitOn` parks the whole action and re-runs it from the first
         // statement, so a run that parks must leave the buffers as it found

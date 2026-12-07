@@ -191,8 +191,8 @@ avoid it, since other tasks would still wait for the `Manager`.  If it ever
 matters, the interpreter can yield periodically with
 `tokio::task::yield_now()`.
 
-**Why.**  The design removes the `Send` bounds that `#[async_recursion]` puts
-on `eval` and `execute`, the `SendWrapper`s that wasm needs today to pass
+**Why.**  The design removes the `Send` bounds that `#[async_recursion]` put
+on `eval` and `execute`, the `SendWrapper`s that wasm needed to pass
 browser timers through those bounds (`manager/mod.rs`), and most of the
 `#[cfg]` splits for spawning.  Native and wasm then run the same code, so
 native tests exercise wasm's paths too.  A single thread rules out data races.

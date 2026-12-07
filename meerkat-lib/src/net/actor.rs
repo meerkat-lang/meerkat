@@ -288,7 +288,23 @@ impl NetworkActor {
 
         spawn_event_loop(Self::event_loop(swarm, command_rx, event_tx));
 
-        Ok(Self {
+        Ok(Self::from_channels(
+            node_type,
+            local_peer_id,
+            command_tx,
+            event_rx,
+        ))
+    }
+
+    /// An actor that sends commands to, and receives events from, an event
+    /// loop through the given channels
+    fn from_channels(
+        node_type: NodeType,
+        local_peer_id: PeerId,
+        command_tx: mpsc::UnboundedSender<SwarmCommand>,
+        event_rx: mpsc::UnboundedReceiver<NetworkEvent>,
+    ) -> Self {
+        Self {
             next_message_id: AtomicU64::new(1),
             local_peer_id,
             local_addrs: Vec::new(),
@@ -296,7 +312,7 @@ impl NetworkActor {
             command_tx,
             event_rx,
             requeued: VecDeque::new(),
-        })
+        }
     }
 
     /// Transfer reception to the library runtime, including events returned by
@@ -340,21 +356,31 @@ impl NetworkActor {
         }
     }
 
+    /// Enqueue `msg` for delivery to `addr` without awaiting transport I/O.
+    pub fn send_message(&self, addr: Address, msg: MeerkatMessage) -> Result<MessageId, String> {
+        let msg_id = MessageId(self.next_message_id.fetch_add(1, Ordering::SeqCst));
+        let local_addr = self.translate_address(&addr).map_err(|e| e.to_string())?;
+        self.command_tx
+            .send(SwarmCommand::Send {
+                id: msg_id,
+                addr: local_addr,
+                msg,
+            })
+            .map_err(|_| "Event loop dropped".to_string())?;
+        Ok(msg_id)
+    }
+
+    /// Return the local listen addresses recorded by this actor.
+    pub fn local_addresses(&self) -> &[Address] {
+        &self.local_addrs
+    }
+
     pub async fn handle_command(&mut self, cmd: NetworkCommand) -> NetworkReply {
         match cmd {
-            NetworkCommand::SendMessage { addr, msg } => {
-                let msg_id = MessageId(self.next_message_id.fetch_add(1, Ordering::SeqCst));
-                let local_addr = match self.translate_address(&addr) {
-                    Ok(a) => a,
-                    Err(e) => return NetworkReply::Failure(e.to_string()),
-                };
-                let _ = self.command_tx.send(SwarmCommand::Send {
-                    id: msg_id,
-                    addr: local_addr,
-                    msg,
-                });
-                NetworkReply::MessageSent { msg_id }
-            }
+            NetworkCommand::SendMessage { addr, msg } => match self.send_message(addr, msg) {
+                Ok(msg_id) => NetworkReply::MessageSent { msg_id },
+                Err(e) => NetworkReply::Failure(e),
+            },
             NetworkCommand::Listen { addr } => {
                 if let Some(error) = port_in_use(&addr) {
                     return NetworkReply::Failure(error);
@@ -373,7 +399,7 @@ impl NetworkActor {
                 }
             }
             NetworkCommand::GetLocalAddresses => NetworkReply::LocalAddresses {
-                addrs: self.local_addrs.clone(),
+                addrs: self.local_addresses().to_vec(),
             },
             NetworkCommand::ListenViaRelay { relay_addr } => {
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -1034,5 +1060,28 @@ mod tests {
         drop(stalled);
         pump.abort();
         let _ = pump.await;
+    }
+
+    #[tokio::test]
+    async fn send_message_reports_error_when_event_loop_dropped() {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+        drop(command_rx);
+        let mut actor =
+            NetworkActor::from_channels(NodeType::Server, PeerId::random(), command_tx, event_rx);
+        let addr = Address::new("/ip4/127.0.0.1/tcp/9000");
+        let msg = MeerkatMessage::Ping {
+            content: "hi".into(),
+        };
+        assert_eq!(
+            actor.send_message(addr.clone(), msg.clone()),
+            Err("Event loop dropped".to_string())
+        );
+        assert!(matches!(
+            actor
+                .handle_command(NetworkCommand::SendMessage { addr, msg })
+                .await,
+            NetworkReply::Failure(ref err) if err == "Event loop dropped"
+        ));
     }
 }

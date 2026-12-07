@@ -1,6 +1,6 @@
 //! Real managers and real TCP dispatch, including recursive abort forwarding.
 use super::*;
-use crate::net::{ClockEntry, NodeType};
+use crate::net::{ClockEntry, NetworkCommand, NetworkReply, NodeType};
 use crate::runtime::txn::VarLock;
 use crate::runtime::{parser::parse_string, Node};
 use futures::future::join_all;
@@ -661,7 +661,7 @@ async fn await_silent(
     address: &Address,
     request_id: u64,
 ) -> Result<MeerkatMessage, EvalError> {
-    let reply_to = m.local_reply_addr().await;
+    let reply_to = m.local_reply_addr();
     let request = MeerkatMessage::LookupRequest {
         request_id,
         service: "s".into(),
@@ -841,7 +841,7 @@ async fn expired_request_times_out_without_serving_queued_events() {
     let (_silent, address) = listening().await;
     let queue = inbox(&mut m);
     let id = Manager::next_request_id();
-    let reply_to = m.local_reply_addr().await;
+    let reply_to = m.local_reply_addr();
     let request = MeerkatMessage::LookupRequest {
         request_id: id,
         service: "s".into(),
@@ -851,7 +851,6 @@ async fn expired_request_times_out_without_serving_queued_events() {
     };
     let mut wait = m
         .send_request(address.clone(), request, id, "timed out".into())
-        .await
         .unwrap();
     wait.deadline = TimerInstant::now() - Duration::from_millis(1);
     let callback = MeerkatMessage::LockRequest {
@@ -1603,9 +1602,9 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
             if !b.wait_queue.is_empty() {
                 if let Some((parked_tx, ack_tx)) = inject.take() {
                     let tid = b.wait_queue.values().next().unwrap()[0].tid().clone();
-                    b.keepalive_waiters().await;
+                    b.keepalive_waiters();
                     b.pending_replies.insert(9002, ack_tx);
-                    let reply_to = b.local_reply_addr().await;
+                    let reply_to = b.local_reply_addr();
                     b.send_oneway(
                         c.addresses[0].clone(),
                         MeerkatMessage::Abort {
@@ -1613,8 +1612,7 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
                             txn_id: tid.clone(),
                             reply_to,
                         },
-                    )
-                    .await;
+                    );
                     parked_tx.send(tid).unwrap();
                 }
             }
@@ -2322,7 +2320,7 @@ async fn keepalives_cover_updates_being_applied() {
         reply_to: address.0.clone(),
     });
     assert!(manager.maintenance_due().is_some());
-    manager.keepalive_waiters().await;
+    manager.keepalive_waiters();
     assert!(matches!(
         receive(&mut peer).await,
         MeerkatMessage::WaitParked { request_id: 7 }
@@ -2493,7 +2491,6 @@ async fn rpc_returns_its_reply_before_draining_later_commands() {
             9992,
             "timeout".into(),
         )
-        .await
         .unwrap();
     manager
         .network

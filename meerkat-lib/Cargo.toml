@@ -46,4 +46,3 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 # pins wasm-bindgen-futures =0.4.58, which pins js-sys 0.3.85. Go back to 0.4
 # once libp2p-swarm relaxes that pin.
 gloo-timers = { version = "0.3", features = ["futures"] }
-send_wrapper = { version = "0.6", features = ["futures"] }

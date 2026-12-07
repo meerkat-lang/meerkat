@@ -1,7 +1,8 @@
 # Implementation plan: suspendable execution (#213)
 
-Drafted 2026-12-06 for review, after #28 completed with slice F (#335). No
-implementation changes are included.
+Status: PR 1 (synchronous sends, no `Send` bounds) implemented; PRs 2–3,
+4a–4c and 5 remain. Originally drafted 2026-12-06 after #28 completed with
+slice F (#335).
 
 The design is [Suspendable execution](../design/suspendable-execution.md),
 step 4. This plan records the target architecture, the order of work as seven

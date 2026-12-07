@@ -139,6 +139,15 @@ pub(crate) async fn eval_with_inputs(
 
         Expr::Call { func, args } => {
             let func_val = eval_with_inputs(func, env, ctx, inputs).await?;
+            if let Value::Closure { params, .. } = &func_val {
+                if params.len() != args.len() {
+                    return Err(EvalError::TypeError(format!(
+                        "closure expects {} argument(s), got {}",
+                        params.len(),
+                        args.len()
+                    )));
+                }
+            }
             let mut arg_vals = Vec::new();
             for arg in args {
                 arg_vals.push(eval_with_inputs(arg, env, ctx, inputs).await?);
@@ -467,6 +476,13 @@ async fn call_closure(
             "Attempting to call a non-function value".to_string(),
         ));
     };
+    if params.len() != args.len() {
+        return Err(EvalError::TypeError(format!(
+            "closure expects {} argument(s), got {}",
+            params.len(),
+            args.len()
+        )));
+    }
     // Extend a copy of the captured environment. The body stays borrowed.
     let mut call_env = closure_env.clone();
     for (param, arg_val) in params.iter().zip(args) {
@@ -635,6 +651,40 @@ mod tests {
         };
         let result = eval(&call_expr, &[], &mut ctx).await.unwrap();
         assert_eq!(result, Value::Int { val: 15 });
+    }
+
+    /// Calling a closure with a different number of arguments than it has parameters must be a TypeError
+    #[tokio::test]
+    async fn test_closure_arity_mismatch_is_error() {
+        let mut manager = Manager::new(Interner::new());
+        let x = manager.interner.insert("x");
+        let missing = manager.interner.insert("missing");
+        let mut ctx = EvalContext {
+            manager: &mut manager,
+            service_name: Symbol::empty(),
+            txn: None,
+        };
+        let func_expr = Expr::Func {
+            params: vec![Param { name: x, ty: None }],
+            body: Box::new(Expr::Variable { name: x }),
+            return_ty: None,
+        };
+        let call_expr = Expr::Call {
+            func: Box::new(func_expr),
+            args: vec![
+                Expr::Literal {
+                    val: Value::Int { val: 5 },
+                },
+                Expr::Variable { name: missing },
+            ],
+        };
+        let result = eval(&call_expr, &[], &mut ctx).await;
+        match result {
+            Err(EvalError::TypeError(message)) => {
+                assert_eq!(message, "closure expects 1 argument(s), got 2")
+            }
+            other => panic!("arity mismatch should be a TypeError, got {:?}", other),
+        }
     }
 
     /// Verify that evaluating an action statement block produces an action `Value::ActionClosure`
@@ -985,6 +1035,47 @@ mod tests {
         };
         let result = eval(&curried, &env, &mut ctx).await.unwrap();
         assert_eq!(result, Value::Int { val: 23 });
+
+        let wrong_arity_curried = Expr::Fold {
+            table_name: tasks,
+            column_name: minutes,
+            operation: Box::new(Expr::Func {
+                params: vec![Param {
+                    name: acc,
+                    ty: None,
+                }],
+                body: Box::new(Expr::Func {
+                    params: vec![
+                        Param {
+                            name: item,
+                            ty: None,
+                        },
+                        Param {
+                            name: extra,
+                            ty: None,
+                        },
+                    ],
+                    body: Box::new(Expr::Literal {
+                        val: Value::Int { val: 0 },
+                    }),
+                    return_ty: None,
+                }),
+                return_ty: None,
+            }),
+            identity: Box::new(Expr::Literal {
+                val: Value::Int { val: 0 },
+            }),
+        };
+        let result = eval(&wrong_arity_curried, &env, &mut ctx).await;
+        match result {
+            Err(EvalError::TypeError(message)) => {
+                assert_eq!(message, "closure expects 2 argument(s), got 1")
+            }
+            other => panic!(
+                "fold closure arity mismatch should be a TypeError, got {:?}",
+                other
+            ),
+        }
     }
 
     /// #39: an html template evaluates to a Value::Html whose rendered markup

@@ -722,7 +722,7 @@ async fn run_lock_test_client(
             );
 
             println!("Sending LockRequest to Node A: {:?}", services);
-            let reply_to = manager.local_reply_addr().await;
+            let reply_to = manager.local_reply_addr();
             let reply = manager
                 .send_and_await_reply(
                     addr_a,
@@ -775,7 +775,7 @@ async fn run_lock_test_client(
             );
 
             println!("Acquiring conflict write-lock on F...");
-            let reply_to = manager.local_reply_addr().await;
+            let reply_to = manager.local_reply_addr();
             let reply = manager
                 .send_and_await_reply(
                     addr_f.clone(),
@@ -821,7 +821,7 @@ async fn run_lock_test_client(
                 "Sending LockRequest to A (should conflict and \
                  wait-die)..."
             );
-            let reply_to = manager.local_reply_addr().await;
+            let reply_to = manager.local_reply_addr();
             let reply = manager
                 .send_and_await_reply(
                     addr_a,
@@ -883,7 +883,7 @@ async fn run_lock_test_client(
             );
 
             println!("Acquiring younger write-lock on F...");
-            let reply_to = manager.local_reply_addr().await;
+            let reply_to = manager.local_reply_addr();
             let reply = manager
                 .send_and_await_reply(
                     addr_f.clone(),
@@ -929,7 +929,7 @@ async fn run_lock_test_client(
             // the lock and waking the parked older transaction.
             let addr_f_clone = addr_f.clone();
             let conflict_txn_id_clone = conflict_txn_id.clone();
-            let reply_to_addr = manager.local_reply_addr().await;
+            let reply_to_addr = manager.local_reply_addr();
             tokio::spawn(async move {
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
                 println!(
@@ -957,7 +957,7 @@ async fn run_lock_test_client(
                 "Sending LockRequest to A (should block on F, \
                  then get woken up and succeed)..."
             );
-            let reply_to = manager.local_reply_addr().await;
+            let reply_to = manager.local_reply_addr();
             let reply = manager
                 .send_and_await_reply(
                     addr_a,

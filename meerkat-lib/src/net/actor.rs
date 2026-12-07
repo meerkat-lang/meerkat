@@ -340,21 +340,29 @@ impl NetworkActor {
         }
     }
 
+    /// Enqueue `msg` for delivery to `addr` without awaiting transport I/O.
+    pub fn send_message(&self, addr: Address, msg: MeerkatMessage) -> Result<MessageId, String> {
+        let msg_id = MessageId(self.next_message_id.fetch_add(1, Ordering::SeqCst));
+        let local_addr = self.translate_address(&addr).map_err(|e| e.to_string())?;
+        let _ = self.command_tx.send(SwarmCommand::Send {
+            id: msg_id,
+            addr: local_addr,
+            msg,
+        });
+        Ok(msg_id)
+    }
+
+    /// Return the local listen addresses recorded by this actor.
+    pub fn local_addresses(&self) -> &[Address] {
+        &self.local_addrs
+    }
+
     pub async fn handle_command(&mut self, cmd: NetworkCommand) -> NetworkReply {
         match cmd {
-            NetworkCommand::SendMessage { addr, msg } => {
-                let msg_id = MessageId(self.next_message_id.fetch_add(1, Ordering::SeqCst));
-                let local_addr = match self.translate_address(&addr) {
-                    Ok(a) => a,
-                    Err(e) => return NetworkReply::Failure(e.to_string()),
-                };
-                let _ = self.command_tx.send(SwarmCommand::Send {
-                    id: msg_id,
-                    addr: local_addr,
-                    msg,
-                });
-                NetworkReply::MessageSent { msg_id }
-            }
+            NetworkCommand::SendMessage { addr, msg } => match self.send_message(addr, msg) {
+                Ok(msg_id) => NetworkReply::MessageSent { msg_id },
+                Err(e) => NetworkReply::Failure(e),
+            },
             NetworkCommand::Listen { addr } => {
                 if let Some(error) = port_in_use(&addr) {
                     return NetworkReply::Failure(error);
@@ -373,7 +381,7 @@ impl NetworkActor {
                 }
             }
             NetworkCommand::GetLocalAddresses => NetworkReply::LocalAddresses {
-                addrs: self.local_addrs.clone(),
+                addrs: self.local_addresses().to_vec(),
             },
             NetworkCommand::ListenViaRelay { relay_addr } => {
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();

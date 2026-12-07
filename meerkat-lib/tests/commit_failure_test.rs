@@ -78,7 +78,7 @@ async fn middle_node(net: NetworkActor, rc_net: &mut NetworkActor, rc_addr: &Add
         .insert(rc, Address::new(format!("{}/rc", rc_addr.0)));
     let [mid, mid_view, gc] = ["mid", "mid_view", "gc"].map(|n| m.interner.insert(n));
     let mid_id = m.services[&mid].id.clone();
-    m.subscribe_remote(rc, gc, mid_id, mid_view).await;
+    m.subscribe_remote(rc, gc, mid_id, mid_view);
     await_gc_update(&mut m, rc_net).await;
     m
 }

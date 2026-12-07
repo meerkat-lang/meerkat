@@ -282,7 +282,7 @@ impl Transaction {
         let updated_services: Vec<_> = declared(&self.updates).collect();
         // The staged values and declarations were installed without
         // yielding; their checked graphs are still the ones to install
-        manager.install_graphs(graphs).await;
+        manager.install_graphs(graphs);
         manager.retry_deferred_deliveries().await;
         // The service lock guarded the structural change: with the
         // declarations and graphs installed it is released here,
@@ -319,7 +319,7 @@ impl Transaction {
                 let source = format_update_source(*svc_name, decls, &manager.interner);
                 let svc_str = manager.interner.get(*svc_name).to_string();
                 let request_id = Manager::next_request_id();
-                let reply_to = manager.local_reply_addr().await;
+                let reply_to = manager.local_reply_addr();
                 let msg = crate::net::types::MeerkatMessage::UpdateServiceRequest {
                     request_id,
                     txn_id: Some(txn.id.clone()),

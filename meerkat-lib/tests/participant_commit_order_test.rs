@@ -84,7 +84,7 @@ async fn middle_node(net: NetworkActor, rc_net: &mut NetworkActor, rc_addr: &Add
     let gc = m.interner.insert("gc");
     let cv = m.interner.insert("cv");
     let mid_id = m.services[&mid].id.clone();
-    m.subscribe_remote(rc, gc, mid_id, mid_view).await;
+    m.subscribe_remote(rc, gc, mid_id, mid_view);
     tokio::select! {
         biased;
         _ = await_gc_update(&mut m, 1) => {}

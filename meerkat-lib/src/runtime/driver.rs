@@ -594,7 +594,7 @@ impl Runtime {
             }
         }
         self.manager.finish_held_updates().await;
-        self.manager.refuse_parked().await;
+        self.manager.refuse_parked();
 
         // Dropping the actor lets the swarm finish its sends and close; its
         // forwarder then reports the network closed

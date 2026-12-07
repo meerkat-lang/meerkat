@@ -16,8 +16,7 @@ use super::interpreter::{
 use crate::net::ast::{NetActionStmt, NetValue};
 use crate::net::network_layer::NetworkLayer;
 use crate::net::{
-    codec, Address, LockGroup, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent,
-    NetworkReply, ServiceNetId,
+    codec, Address, LockGroup, MeerkatMessage, NetworkActor, NetworkEvent, ServiceNetId,
 };
 use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::limits::{
@@ -67,13 +66,12 @@ pub const WAIT_ON_RETRY_BACKOFF_MS: u64 = 20;
 /// the retry loop; that needs suspendable execution (#213).
 ///
 /// Platform-split like the timeout in `send_and_await_reply`: wasm has no tokio
-/// timer driver in the browser, and `SendWrapper` keeps the (browser-thread
-/// only) timer future usable from the `Send`-bounded eval path.
+/// timer driver in the browser.
 async fn retry_backoff(ms: u64) {
     #[cfg(not(target_arch = "wasm32"))]
     tokio::time::sleep(Duration::from_millis(ms)).await;
     #[cfg(target_arch = "wasm32")]
-    send_wrapper::SendWrapper::new(gloo_timers::future::TimeoutFuture::new(ms as u32)).await;
+    gloo_timers::future::TimeoutFuture::new(ms as u32).await;
 }
 
 /// The clock RPC deadlines and keepalives use: tokio's natively, so tests can
@@ -92,15 +90,13 @@ pub(crate) async fn sleep_until(at: TimerInstant) {
     }
     #[cfg(not(target_arch = "wasm32"))]
     tokio::time::sleep_until(at).await;
-    // #39: SendWrapper makes the browser-thread-only timer `Send`, for the
-    // Send-bounded eval path. Safe: wasm is single-threaded.
     #[cfg(target_arch = "wasm32")]
     {
         let ms = at
             .saturating_duration_since(TimerInstant::now())
             .as_millis();
         let ms = u32::try_from(ms).unwrap_or(u32::MAX);
-        send_wrapper::SendWrapper::new(gloo_timers::future::TimeoutFuture::new(ms)).await;
+        gloo_timers::future::TimeoutFuture::new(ms).await;
     }
 }
 
@@ -715,10 +711,10 @@ impl Manager {
     }
 
     /// Install `graphs`, the checked graphs of the running services
-    pub(crate) async fn install_graphs(&mut self, graphs: HashMap<Symbol, ServiceGraphs>) {
+    pub(crate) fn install_graphs(&mut self, graphs: HashMap<Symbol, ServiceGraphs>) {
         for (name, graphs) in graphs {
             if self.services[&name].graphs != graphs {
-                self.update_service_graphs(name, graphs).await;
+                self.update_service_graphs(name, graphs);
             }
         }
     }
@@ -1401,7 +1397,7 @@ impl Manager {
             let deferred_members: Vec<_> =
                 self.services[&svc_name].listeners.keys().copied().collect();
             let graphs = std::mem::take(&mut self.services.get_mut(&svc_name).unwrap().graphs);
-            self.update_service_graphs(svc_name, graphs).await;
+            self.update_service_graphs(svc_name, graphs);
             self.services.get_mut(&svc_name).unwrap().initializing = None;
             self.release_all_locks(&txn);
             for member in deferred_members {
@@ -1452,7 +1448,7 @@ impl Manager {
     ///
     /// Returns:
     ///     `()`
-    pub async fn update_service_graphs(&mut self, svc_name: Symbol, new_graphs: ServiceGraphs) {
+    pub fn update_service_graphs(&mut self, svc_name: Symbol, new_graphs: ServiceGraphs) {
         let (updated_id, old_edges, edges) = match self.services.get_mut(&svc_name) {
             Some(service) => {
                 let old_edges: HashSet<_> = Self::listener_edges(svc_name, service).collect();
@@ -1480,8 +1476,7 @@ impl Manager {
             }
         }
         for &(owner, member, listener_def) in edges.difference(&old_edges) {
-            self.follow_input((svc_name, listener_def), (owner, member))
-                .await;
+            self.follow_input((svc_name, listener_def), (owner, member));
         }
     }
 
@@ -1849,8 +1844,7 @@ impl Manager {
                         }
                     }
                     None => {
-                        self.emit_update(&listener_id, listener_def, svc, member)
-                            .await;
+                        self.emit_update(&listener_id, listener_def, svc, member);
                     }
                 }
             }
@@ -1889,11 +1883,7 @@ impl Manager {
 
     /// Make changes of `input` reach `def`: a listener on a local owner,
     /// otherwise a subscription, whose first Update carries the input's pair
-    async fn follow_input(
-        &mut self,
-        (svc, def): (Symbol, Symbol),
-        (owner, member): (Symbol, Symbol),
-    ) {
+    fn follow_input(&mut self, (svc, def): (Symbol, Symbol), (owner, member): (Symbol, Symbol)) {
         let Some(listener) = self.services.get(&svc).map(|service| service.id.clone()) else {
             return;
         };
@@ -1905,7 +1895,7 @@ impl Manager {
                     .or_default()
                     .insert((listener, def));
             }
-            None => self.subscribe_remote(owner, member, listener, def).await,
+            None => self.subscribe_remote(owner, member, listener, def),
         }
     }
 
@@ -2250,7 +2240,7 @@ impl Manager {
                 defs,
                 deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
             }),
-            Err(error) => self.reply_update_service(&request, Some(error)).await,
+            Err(error) => self.reply_update_service(&request, Some(error)),
         }
     }
 
@@ -2275,12 +2265,12 @@ impl Manager {
                 Ok(Some(waiting)) => Some(self.uninitialized(waiting).to_string()),
                 Err(e) => Some(e.to_string()),
             };
-            self.reply_update_service(&held.request, error).await;
+            self.reply_update_service(&held.request, error);
         }
     }
 
     /// Answer an `UpdateServiceRequest`, unless its sender gave no address
-    async fn reply_update_service(&mut self, request: &UpdateRequest, error: Option<String>) {
+    fn reply_update_service(&self, request: &UpdateRequest, error: Option<String>) {
         if !request.reply_to.is_empty() {
             self.send_oneway(
                 Address::new(&request.reply_to),
@@ -2288,8 +2278,7 @@ impl Manager {
                     request_id: request.request_id,
                     error,
                 },
-            )
-            .await;
+            );
         }
     }
 
@@ -2318,15 +2307,15 @@ impl Manager {
 
     /// Refuse every parked request: a node shutting down cannot wait for the
     /// lock it needs
-    pub(crate) async fn refuse_parked(&mut self) {
+    pub(crate) fn refuse_parked(&mut self) {
         let queues = std::mem::take(&mut self.wait_queue);
         for parked in queues.into_values().flatten() {
-            self.refuse(parked).await;
+            self.refuse(parked);
         }
     }
 
     /// Refuse one parked request because the node is shutting down
-    async fn refuse(&mut self, parked: ParkedRequest) {
+    fn refuse(&self, parked: ParkedRequest) {
         let (request_id, reply_to, refused) = match parked {
             ParkedRequest::Action {
                 request_id,
@@ -2345,8 +2334,7 @@ impl Manager {
                 ..
             } => (request_id, reply_to, Refused::Lock(txn_id)),
         };
-        self.send_oneway(Address::new(reply_to), refusal(request_id, refused))
-            .await;
+        self.send_oneway(Address::new(reply_to), refusal(request_id, refused));
     }
 
     /// While shutting down, refuse a request that would start new work: one
@@ -2354,7 +2342,7 @@ impl Manager {
     /// source request. A new subscription is dropped. Replies, deliveries,
     /// decisions, and requests of pending or running transactions are owed
     /// and pass. Returns whether the message was refused or dropped.
-    async fn refused_while_shutting_down(&mut self, msg: &MeerkatMessage) -> bool {
+    fn refused_while_shutting_down(&self, msg: &MeerkatMessage) -> bool {
         let owed = |tid: &TxnId| self.pending_txns.contains_key(tid) || self.running.contains(tid);
         let (request_id, reply_to, refused) = match msg {
             MeerkatMessage::LookupRequest {
@@ -2390,14 +2378,14 @@ impl Manager {
         };
         if !reply_to.is_empty() {
             let refusal = refusal(*request_id, refused);
-            self.send_oneway(Address::new(reply_to), refusal).await;
+            self.send_oneway(Address::new(reply_to), refusal);
         }
         true
     }
 
     /// Reassure requests waiting on locks, or on a code update being applied
     /// or awaiting first values.
-    pub async fn keepalive_waiters(&mut self) {
+    pub fn keepalive_waiters(&self) {
         let mut targets = self.parked_keepalive_targets();
         targets.extend(
             self.admitted_updates()
@@ -2408,8 +2396,7 @@ impl Manager {
             self.send_oneway(
                 Address::new(&reply_to),
                 MeerkatMessage::WaitParked { request_id },
-            )
-            .await;
+            );
         }
     }
 
@@ -2468,23 +2455,17 @@ impl Manager {
     }
 
     /// #24: fire-and-forget send (no reply awaited).
-    pub async fn send_oneway(&mut self, addr: Address, msg: MeerkatMessage) {
-        if let Some(net) = self.network.as_mut() {
-            let reply = net
-                .handle_command(NetworkCommand::SendMessage {
-                    addr: addr.clone(),
-                    msg,
-                })
-                .await;
-            if let NetworkReply::Failure(e) = reply {
+    pub fn send_oneway(&self, addr: Address, msg: MeerkatMessage) {
+        if let Some(net) = self.network.as_ref() {
+            if let Err(e) = net.send_message(addr.clone(), msg) {
                 log::warn!("send_oneway to {} failed: {}", addr.0, e);
             }
         }
     }
 
     /// #24: send the current value of `svc.member` to a remote listener.
-    async fn emit_update(
-        &mut self,
+    fn emit_update(
+        &self,
         listener_id: &ServiceNetId,
         listener_def: Symbol,
         svc: Symbol,
@@ -2538,7 +2519,7 @@ impl Manager {
                 .as_ref()
                 .map(|sources| codec::encode_sources(sources, &self.interner)),
         };
-        self.send_oneway(Address::new(&reply_to), msg).await;
+        self.send_oneway(Address::new(&reply_to), msg);
     }
 
     /// Subscribe `this_id.listener_def` as a listener on remote `owner.member`
@@ -2551,8 +2532,8 @@ impl Manager {
     ///
     /// Returns:
     ///     `()`
-    pub async fn subscribe_remote(
-        &mut self,
+    pub fn subscribe_remote(
+        &self,
         owner: Symbol,
         member: Symbol,
         this_id: ServiceNetId,
@@ -2562,7 +2543,7 @@ impl Manager {
             Ok(a) => a,
             Err(_) => return,
         };
-        let reply_to = self.local_reply_addr().await;
+        let reply_to = self.local_reply_addr();
         let request_id = Self::next_request_id();
         let msg = MeerkatMessage::RequestUpdates {
             request_id,
@@ -2572,12 +2553,12 @@ impl Manager {
             listener_def: self.interner.get(listener_def).to_string(),
             reply_to,
         };
-        self.send_oneway(addr, msg).await;
+        self.send_oneway(addr, msg);
     }
 
     /// #24 owner side: register a remote listener on `service.member` and reply
     /// with the current value as an initial `Update` so it starts in sync.
-    pub async fn handle_request_updates(
+    pub fn handle_request_updates(
         &mut self,
         service_sym: Symbol,
         member_sym: Symbol,
@@ -2613,8 +2594,7 @@ impl Manager {
 
         // A member without a value yet is delivered when it gets one
         if has_value {
-            self.emit_update(&listener_id, listener_def_sym, service_sym, member_sym)
-                .await;
+            self.emit_update(&listener_id, listener_def_sym, service_sym, member_sym);
         }
     }
 
@@ -2654,7 +2634,7 @@ impl Manager {
         source: (Symbol, Symbol),
         entry: ReadEntry,
     ) -> Option<bool> {
-        let (svc, new_code) = self.accept_delivery(listener, def, source, entry).await?;
+        let (svc, new_code) = self.accept_delivery(listener, def, source, entry)?;
         if self.recompute_from(svc, def, true).await {
             self.propagate(svc, def).await;
         }
@@ -2667,7 +2647,7 @@ impl Manager {
     /// not hold, which changes the graphs; None when it is dropped (a member
     /// the def does not read, or a pair its history has overtaken or already
     /// knows) or deferred (function code the graphs cannot take yet)
-    async fn accept_delivery(
+    fn accept_delivery(
         &mut self,
         listener_id: ServiceNetId,
         listener_def_sym: Symbol,
@@ -2750,7 +2730,7 @@ impl Manager {
                 });
                 return None;
             }
-            self.install_graphs(graphs).await;
+            self.install_graphs(graphs);
         }
         Some((listener_svc, new_code))
     }
@@ -2832,8 +2812,7 @@ impl Manager {
                         ServiceNetId(listener_service),
                         listener_def_sym,
                         reply_to,
-                    )
-                    .await;
+                    );
                 }
             }
             MeerkatMessage::Update {
@@ -2941,9 +2920,7 @@ impl Manager {
         match event {
             Event::Network(event) => {
                 if let NetworkEvent::MessageReceived { msg, .. } = &event {
-                    if self.shutdown_deadline.is_some()
-                        && self.refused_while_shutting_down(msg).await
-                    {
+                    if self.shutdown_deadline.is_some() && self.refused_while_shutting_down(msg) {
                         return;
                     }
                 }
@@ -2951,7 +2928,7 @@ impl Manager {
             }
             Event::Maintenance => {
                 if TimerInstant::now() >= self.keepalive_due {
-                    self.keepalive_waiters().await;
+                    self.keepalive_waiters();
                     self.keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
                 }
             }
@@ -3038,8 +3015,7 @@ impl Manager {
                     self.send_oneway(
                         Address::new(reply_to),
                         MeerkatMessage::AbortResponse { request_id },
-                    )
-                    .await;
+                    );
                 }
                 // Scaffolding, removed by #213: a read-back into a running
                 // transaction can't be served while its execution holds the
@@ -3055,8 +3031,7 @@ impl Manager {
                     self.send_oneway(
                         Address::new(reply_to),
                         MeerkatMessage::LookupError { request_id, error },
-                    )
-                    .await;
+                    );
                 }
                 MeerkatMessage::ActionRequest {
                     request_id,
@@ -3074,8 +3049,7 @@ impl Manager {
                             history: Vec::new(),
                             writes: Vec::new(),
                         },
-                    )
-                    .await;
+                    );
                 }
                 msg @ (MeerkatMessage::LookupRequest { .. }
                 | MeerkatMessage::ActionRequest { .. }
@@ -3107,8 +3081,7 @@ impl Manager {
                                 .to_string(),
                             ),
                         },
-                    )
-                    .await;
+                    );
                 }
                 msg @ MeerkatMessage::LockRequest { .. } if serve => {
                     Box::pin(self.serve_request(msg)).await;
@@ -3131,7 +3104,7 @@ impl Manager {
                         error,
                     };
                     // `peer` is a bare PeerId, not a dialable address.
-                    self.send_oneway(Address::new(reply_to), reply_msg).await;
+                    self.send_oneway(Address::new(reply_to), reply_msg);
                 }
                 // Everything else is a reply: route it to its waiter.
                 other => {
@@ -3252,9 +3225,7 @@ impl Manager {
         request_id: u64,
         timeout_msg: String,
     ) -> Result<MeerkatMessage, EvalError> {
-        let mut wait = self
-            .send_request(addr, msg, request_id, timeout_msg)
-            .await?;
+        let mut wait = self.send_request(addr, msg, request_id, timeout_msg)?;
         let reply = self.serve_until(&mut wait).await;
         if reply.is_err() {
             self.pending_replies.remove(&request_id);
@@ -3264,7 +3235,7 @@ impl Manager {
 
     /// Send `msg` and register `request_id`'s mailbox, the part of an RPC that
     /// needs the `Manager`
-    async fn send_request(
+    fn send_request(
         &mut self,
         addr: Address,
         msg: MeerkatMessage,
@@ -3280,14 +3251,8 @@ impl Manager {
         // terminal reply removes it; a keepalive leaves it (#307)
         let (tx, mailbox) = mpsc::unbounded_channel::<MeerkatMessage>();
         self.pending_replies.insert(request_id, tx);
-        let net = self.network.as_mut().expect("checked above");
-        let reply = net
-            .handle_command(NetworkCommand::SendMessage {
-                addr: addr.clone(),
-                msg,
-            })
-            .await;
-        if let NetworkReply::Failure(e) = reply {
+        let net = self.network.as_ref().expect("checked above");
+        if let Err(e) = net.send_message(addr.clone(), msg) {
             self.pending_replies.remove(&request_id);
             log::warn!("Failed to dispatch request to {}: {}", addr.0, e);
             return Err(EvalError::LocalDispatchFailed(e));
@@ -3350,35 +3315,27 @@ impl Manager {
 
     /// Get our local address with peer ID for use as reply_to
     /// Replaces loopback/unspecified with the actual outbound IP
-    pub async fn local_reply_addr(&mut self) -> String {
+    pub fn local_reply_addr(&self) -> String {
         if let Some(addr) = &self.local_address {
             return addr.clone();
         }
-        let net = match self.network.as_mut() {
+        let net = match self.network.as_ref() {
             Some(n) => n,
             None => return String::new(),
         };
         let peer_id = net.local_peer_id();
-        let reply = net.handle_command(NetworkCommand::GetLocalAddresses).await;
         let node_ip = self.get_node_ip();
-        match reply {
-            NetworkReply::LocalAddresses { addrs } => {
-                if let Some(addr) = addrs.first() {
-                    let addr_str = if self.local {
-                        addr.0.clone()
-                    } else {
-                        addr.0
-                            .replace("0.0.0.0", &node_ip)
-                            .replace("127.0.0.1", &node_ip)
-                    };
-                    format!("{}/p2p/{}", addr_str, peer_id)
-                } else {
-                    String::new()
-                }
-            }
-            NetworkReply::MessageSent { .. }
-            | NetworkReply::ListenSuccess { .. }
-            | NetworkReply::Failure(_) => String::new(),
+        if let Some(addr) = net.local_addresses().first() {
+            let addr_str = if self.local {
+                addr.0.clone()
+            } else {
+                addr.0
+                    .replace("0.0.0.0", &node_ip)
+                    .replace("127.0.0.1", &node_ip)
+            };
+            format!("{}/p2p/{}", addr_str, peer_id)
+        } else {
+            String::new()
         }
     }
 
@@ -3427,7 +3384,7 @@ impl Manager {
         server_addr: Address,
     ) -> Result<String, EvalError> {
         let request_id = Self::next_request_id();
-        let reply_to = self.local_reply_addr().await;
+        let reply_to = self.local_reply_addr();
 
         let msg = MeerkatMessage::ServiceCodeRequest {
             request_id,
@@ -3477,7 +3434,7 @@ impl Manager {
         // save round-trips could be a later optimization.)
         let addr = self.remote_addr(service)?;
         let request_id = Self::next_request_id();
-        let reply_to = self.local_reply_addr().await;
+        let reply_to = self.local_reply_addr();
         let shared_tid = txn.as_ref().map(|t| t.id.clone());
 
         // Inside a transaction, the owning node will acquire and hold a read lock
@@ -3623,7 +3580,7 @@ impl Manager {
         // into the current scope
         let (addr, slug) = Self::split_service_net_id(service_net_id);
         let request_id = Self::next_request_id();
-        let reply_to = self.local_reply_addr().await;
+        let reply_to = self.local_reply_addr();
 
         // When part of a transaction, ship its id so the remote node executes
         // under the shared transaction and holds (does not commit) until our
@@ -3828,7 +3785,7 @@ impl Manager {
                             history,
                             writes,
                         };
-                        self.send_oneway(Address::new(&reply_to), response).await;
+                        self.send_oneway(Address::new(&reply_to), response);
                     }
                 }
             }
@@ -3857,7 +3814,7 @@ impl Manager {
                     }
                     result => {
                         let response = self.lookup_reply(request_id, result);
-                        self.send_oneway(Address::new(&reply_to), response).await;
+                        self.send_oneway(Address::new(&reply_to), response);
                     }
                 }
             }
@@ -3897,7 +3854,7 @@ impl Manager {
                             success: other.is_ok(),
                             error: other.err().map(|e| e.to_string()),
                         };
-                        self.send_oneway(Address::new(&reply_to), response).await;
+                        self.send_oneway(Address::new(&reply_to), response);
                     }
                 }
             }
@@ -3917,7 +3874,7 @@ impl Manager {
                 .is_some_and(|at| TimerInstant::now() >= at)
             {
                 // Out of the queue already, so refused here, not by shutdown
-                self.refuse(parked).await;
+                self.refuse(parked);
                 continue;
             }
             // Boxed: this and `run_and_reply_or_park` are mutually recursive
@@ -3962,7 +3919,7 @@ impl Manager {
                     codec::serve_service_code(request_id, path, &reply_to, base_dir)
                 });
                 if let Some(response) = response {
-                    self.send_oneway(Address::new(&reply_to), response).await;
+                    self.send_oneway(Address::new(&reply_to), response);
                 }
             }
             MeerkatMessage::LookupRequest {
@@ -3977,7 +3934,7 @@ impl Manager {
                         request_id,
                         error: e.to_string(),
                     };
-                    self.send_oneway(Address::new(&reply_to), response).await;
+                    self.send_oneway(Address::new(&reply_to), response);
                     return;
                 }
                 let svc_sym = self.interner.insert(&service);
@@ -3998,7 +3955,7 @@ impl Manager {
                     None => {
                         let result = self.lookup_with_clock(mem_sym, svc_sym, None).await;
                         let response = self.lookup_reply(request_id, result);
-                        self.send_oneway(Address::new(&reply_to), response).await;
+                        self.send_oneway(Address::new(&reply_to), response);
                     }
                 }
             }
@@ -4018,7 +3975,7 @@ impl Manager {
                         history: Vec::new(),
                         writes: Vec::new(),
                     };
-                    self.send_oneway(Address::new(&reply_to), response).await;
+                    self.send_oneway(Address::new(&reply_to), response);
                     return;
                 }
                 let svc_sym = self.interner.insert(&service);
@@ -4056,7 +4013,7 @@ impl Manager {
                         history: Vec::new(),
                         writes: Vec::new(),
                     };
-                    self.send_oneway(Address::new(&reply_to), response).await;
+                    self.send_oneway(Address::new(&reply_to), response);
                     return;
                 }
                 match txn_id {
@@ -4085,7 +4042,7 @@ impl Manager {
                             history: Vec::new(),
                             writes: Vec::new(),
                         };
-                        self.send_oneway(Address::new(&reply_to), response).await;
+                        self.send_oneway(Address::new(&reply_to), response);
                     }
                 }
             }
@@ -4106,7 +4063,7 @@ impl Manager {
                     success: result.is_ok(),
                     error: result.err().map(|e| e.to_string()),
                 };
-                self.send_oneway(Address::new(&reply_to), response).await;
+                self.send_oneway(Address::new(&reply_to), response);
                 // Wake transactions that were waiting on locks this
                 // commit just released, even if forwarding it failed.
                 self.wake_freed().await;
@@ -4123,8 +4080,7 @@ impl Manager {
                 self.send_oneway(
                     Address::new(&reply_to),
                     MeerkatMessage::AbortResponse { request_id },
-                )
-                .await;
+                );
                 // Wake transactions that were waiting on locks this
                 // abort just released.
                 self.wake_freed().await;
@@ -4932,7 +4888,7 @@ impl Manager {
                 request_id,
                 txn_id: txn.id.clone(),
                 services: remote_services,
-                reply_to: self.local_reply_addr().await,
+                reply_to: self.local_reply_addr(),
             };
 
             let reply = self
@@ -4972,7 +4928,7 @@ impl Manager {
         clock: &VClock,
     ) -> Result<(), EvalError> {
         let request_id = Self::next_request_id();
-        let reply_to = self.local_reply_addr().await;
+        let reply_to = self.local_reply_addr();
         let msg = MeerkatMessage::Commit {
             request_id,
             txn_id: tid.clone(),
@@ -5025,7 +4981,7 @@ impl Manager {
     /// so its locks are released before we return (and the process may exit).
     async fn send_abort(&mut self, addr: Address, tid: &TxnId) {
         let request_id = Self::next_request_id();
-        let reply_to = self.local_reply_addr().await;
+        let reply_to = self.local_reply_addr();
         let msg = MeerkatMessage::Abort {
             request_id,
             txn_id: tid.clone(),
@@ -5372,15 +5328,13 @@ mod tests {
         tc.manager.create_service(tc.s1, s1_decls).await.unwrap();
 
         let z = tc.manager.interner.insert("z");
-        tc.manager
-            .handle_request_updates(
-                tc.s1,
-                tc.y,
-                ServiceNetId("remote-s2-id".to_string()),
-                z,
-                "/ip4/1.2.3.4/tcp/9".to_string(),
-            )
-            .await;
+        tc.manager.handle_request_updates(
+            tc.s1,
+            tc.y,
+            ServiceNetId("remote-s2-id".to_string()),
+            z,
+            "/ip4/1.2.3.4/tcp/9".to_string(),
+        );
         let on_y = tc
             .manager
             .services

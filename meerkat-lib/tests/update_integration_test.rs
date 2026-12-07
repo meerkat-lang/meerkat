@@ -1055,15 +1055,13 @@ async fn subscribe(manager: &mut Manager, address: &Address) {
     let local = manager.interner.insert("local");
     let result = manager.interner.insert("result");
     let sink = manager.interner.insert("sink");
-    manager
-        .handle_request_updates(
-            local,
-            result,
-            ServiceNetId("observer".to_string()),
-            sink,
-            address.0.clone(),
-        )
-        .await;
+    manager.handle_request_updates(
+        local,
+        result,
+        ServiceNetId("observer".to_string()),
+        sink,
+        address.0.clone(),
+    );
 }
 
 async fn next_message(peer: &mut NetworkActor) -> MeerkatMessage {
@@ -1355,7 +1353,7 @@ async fn test_update_requests_held_for_first_values_are_limited_per_peer() {
     // the def it adds, which stays unanswered
     let (mut manager, mut peer, address) = setup_gate_test_manager().await;
     let (mut other, other_address) = listening_node().await;
-    let node = Address::new(manager.local_reply_addr().await);
+    let node = Address::new(manager.local_reply_addr());
 
     request_update(&mut peer, &address, &node, 0, "held0").await;
     let MeerkatMessage::RequestUpdates {
@@ -1438,7 +1436,7 @@ async fn received<T>(peer: &mut NetworkActor, select: impl Fn(MeerkatMessage) ->
 #[tokio::test]
 async fn test_update_being_applied_counts_toward_the_peer_limit() {
     let (mut manager, mut peer, address) = setup_gate_test_manager().await;
-    let node = Address::new(manager.local_reply_addr().await);
+    let node = Address::new(manager.local_reply_addr());
     // A second service, which the locks of an update to `local` do not cover
     let spare = parse_string("service spare { var z = 0; }", &mut manager.interner).unwrap();
     manager.run_declaration(&spare[0]).await.unwrap();

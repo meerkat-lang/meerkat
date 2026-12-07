@@ -43,7 +43,7 @@ pub async fn execute_seq(
 
 // async_recursion adds a bare #[must_use] to a fn that returns a boxed Future.
 #[allow(clippy::double_must_use)]
-#[async_recursion::async_recursion]
+#[async_recursion::async_recursion(?Send)]
 pub async fn execute(
     stmt: &ActionStmt,
     env: &[(Symbol, Value)],
@@ -198,7 +198,7 @@ pub async fn execute(
                 },
             )
             .await?;
-            let elements: Box<dyn Iterator<Item = Value> + Send> = match iterable_val {
+            let elements: Box<dyn Iterator<Item = Value>> = match iterable_val {
                 Value::List { vals } => Box::new(vals.into_iter()),
                 Value::Range { start, end } => {
                     Box::new((start..end).map(|v| Value::Int { val: v }))

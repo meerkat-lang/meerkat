@@ -444,9 +444,17 @@ impl TxnEntry {
         self.active_execs.get()
     }
 
-    /// Whether new work (reads, actions, lock requests, updates) may join.
+    /// Whether new reads, actions and updates may join.
     pub fn accepts_work(&self) -> bool {
         self.state == TxnState::Active
+    }
+
+    /// Whether a lock request may join: while active, or while its owner
+    /// still runs the commit, during which an update forwards its code under
+    /// this ID and the owners lock what they already reserved. Not once a
+    /// participant's commit was decided elsewhere, or after an abort.
+    pub fn accepts_locks(&self) -> bool {
+        self.accepts_work() || (self.state == TxnState::Committing && self.active_execs() > 0)
     }
 
     /// Whether an execution is running before commit, or forwarding aborts.

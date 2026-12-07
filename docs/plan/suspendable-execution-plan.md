@@ -273,9 +273,12 @@ No behaviour change.
   acquisitions, keeping locks a completed callback reused. A code update under
   the ID of a transaction executing here is refused: no current message flow
   sends one, and it would install values read from uncommitted writes. Refuse
-  new lock requests, reads, actions and code updates once the entry is
-  committing or aborted. PR #350 also pulls forward the lock-release routing
-  below.
+  new reads, actions and code updates once the entry is committing or
+  aborted. Refuse lock requests once it is aborted, or committing with no
+  execution left (a participant's commit decided elsewhere): while an update
+  forwards its code, the owner of the updated service locks the inputs of the
+  def it replaces again, under the update's ID, at the committing originator.
+  PR #350 also pulls forward the lock-release routing below.
 
 Evidence: `registration_lifecycle`,
 `failed_nested_lock_request_preserves_outer_reservations`,
@@ -384,6 +387,11 @@ interleaving tests.
     commit: this is the first decision for a participant whose work finished
     and whose writes and locks remain held. Enter `Committing` and install
     validated local writes without yielding before forwarding the commit.
+  - `Commit` for `Committing` from a node the transaction's own forwarded work
+    reached: the owner of a service an update changes locked its inputs at the
+    originator, so it commits the originator as a participant. Today the RPC
+    pump defers that `Commit` until the forwarding returns, and both wait for
+    the owner's reply timeout. Answer it without a second commit.
   - `Commit` for `Active` with `active_execs > 0` is rejected; never install
     a partial execution. An originator's own commit boundary must likewise
     establish that its execution work is finished before entering `Committing`.

@@ -3077,7 +3077,7 @@ impl Manager {
                     txn_id,
                     reply_to,
                     ..
-                } if self.refuses_work(&txn_id) => {
+                } if self.refuses_locks(&txn_id) => {
                     self.send_oneway(
                         Address::new(reply_to),
                         MeerkatMessage::LockResponse {
@@ -4620,13 +4620,20 @@ impl Manager {
             .is_some_and(|entry| entry.state != TxnState::Committing)
     }
 
-    /// Whether `tid` is committing or aborted here, so new work (reads,
-    /// actions, lock requests, updates) cannot join it. An absent entry
-    /// accepts work: it starts a new participant
+    /// Whether `tid` is committing or aborted here, so new reads, actions
+    /// and updates cannot join it. An absent entry accepts work: it starts a
+    /// new participant
     pub(crate) fn refuses_work(&self, tid: &TxnId) -> bool {
         self.txns
             .get(tid)
             .is_some_and(|entry| !entry.accepts_work())
+    }
+
+    /// Whether a lock request for `tid` is refused (`TxnEntry::accepts_locks`)
+    pub(crate) fn refuses_locks(&self, tid: &TxnId) -> bool {
+        self.txns
+            .get(tid)
+            .is_some_and(|entry| !entry.accepts_locks())
     }
 
     /// New execution work cannot join a transaction after its decision.
@@ -4857,7 +4864,11 @@ impl Manager {
     ) -> Result<(), EvalError> {
         codec::validate_lock_request(&services)
             .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
-        self.check_txn_active(&txn_id)?;
+        if self.refuses_locks(&txn_id) {
+            return Err(EvalError::RunningTransaction(format!(
+                "cannot acquire locks for committing or aborting transaction {txn_id:?}"
+            )));
+        }
         let execution = self.enter_txn(&txn_id);
         let mut acquired = LockAcquisition::default();
         let result = self

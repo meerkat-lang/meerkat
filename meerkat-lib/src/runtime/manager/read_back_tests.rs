@@ -3270,3 +3270,117 @@ async fn non_active_participant_refuses_reads_and_actions() {
         assert!(manager.txn(&tid).written.is_empty());
     }
 }
+
+/// The owner of `r`, whose `y` reads `s.x`, locks `s.x` at the updating node
+/// when locking `r.y`: once for the update's lock group and again, under the
+/// same ID, when applying the forwarded code. By then the updating node is
+/// committing and must grant the lock it already holds, as before #350
+#[tokio::test]
+async fn forwarded_update_relocks_inputs_at_the_committing_originator() {
+    let (mut manager, address) = node_with("service s { var x = 0; }").await;
+    let (mut peer, peer_addr) = listening().await;
+    let s = manager.interner.insert("s");
+    let x = manager.interner.insert("x");
+    import(&mut manager, "r", &peer_addr);
+    let mut declared =
+        parse_string("service r { pub def y = s.x; }", &mut manager.interner).unwrap();
+    declared.append(&mut manager.unified_ast);
+    manager.unified_ast = declared;
+    let update = parse_string("update r { pub def y = 1; }", &mut manager.interner).unwrap();
+    let mut update = crate::runtime::update::Transaction::new(update);
+    let lock_input = |request_id, txn_id: &TxnId| MeerkatMessage::LockRequest {
+        request_id,
+        txn_id: txn_id.clone(),
+        services: HashMap::from([(
+            "s".into(),
+            LockGroup {
+                service_level_lock: false,
+                reads: HashSet::from(["x".into()]),
+                writes: HashSet::new(),
+            },
+        )]),
+        reply_to: peer_addr.0.clone(),
+    };
+    let script = async {
+        let MeerkatMessage::LockRequest {
+            request_id, txn_id, ..
+        } = receive(&mut peer).await
+        else {
+            panic!("expected the lock group's request for `r`");
+        };
+        send(&mut peer, &address.0, lock_input(9910, &txn_id)).await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::LockResponse {
+                request_id: 9910,
+                success: true,
+                ..
+            }
+        ));
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LockResponse {
+                request_id,
+                txn_id: txn_id.clone(),
+                success: true,
+                error: None,
+            },
+        )
+        .await;
+        let MeerkatMessage::UpdateServiceRequest { request_id, .. } = receive(&mut peer).await
+        else {
+            panic!("expected the forwarded update");
+        };
+        send(&mut peer, &address.0, lock_input(9911, &txn_id)).await;
+        let reply = receive(&mut peer).await;
+        assert!(
+            matches!(
+                reply,
+                MeerkatMessage::LockResponse {
+                    request_id: 9911,
+                    success: true,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::UpdateServiceResponse {
+                request_id,
+                error: None,
+            },
+        )
+        .await;
+        let MeerkatMessage::Commit { request_id, .. } = receive(&mut peer).await else {
+            panic!("expected the participant commit");
+        };
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::CommitResponse {
+                request_id,
+                success: true,
+                error: None,
+            },
+        )
+        .await;
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = update.apply(&mut manager) => result,
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    assert!(manager.txns.is_empty());
+    assert!(matches!(
+        manager.services[&s].vars[&x].lock,
+        VarLock::Unlocked
+    ));
+}

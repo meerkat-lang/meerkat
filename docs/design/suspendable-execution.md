@@ -231,17 +231,48 @@ by Dustin Juliano; see the discussion on #28 and #213.
 State that assumes one action runs at a time also has to change:
 
 - Per-action evaluation state must live in each execution's context, not on
-  the `Manager`.  This already holds: #217 removed `reactive_cache`, and
-  task 12's frames of reads and memo of computed defs live on `Transaction`.
+  the `Manager`. #217 removed `reactive_cache`, and task 12 placed read
+  frames and memoised defs on `Transaction`. Once executions share a transaction
+  entry, frame ownership and cleanup must also remain explicit.
 - `execute_action_participant` takes its transaction out of `pending_txns`
   while it runs.  An `Abort` that arrives while the action is suspended would
   not find it.  The transaction has to stay addressable, with the running
   action told about the abort.
 - `wait_queue` holds `ParkedRequest`s to re-dispatch.  It would hold wakers for
   suspended actions instead, woken oldest first as `wake_freed` does now.
-- Suspended actions get dropped when their transaction aborts.  The comment in
-  `recompute_def` already notes that its cache restore is not
-  cancellation-safe; that becomes a normal path to handle.
+- An abort must notify suspended executions and give cleanup one owner;
+  dropping their futures alone does not release locks or abort participants.
+  The runtime owns executions through cleanup even if the caller drops its
+  result receiver. After the commit decision, caller abandonment cannot roll
+  back installed state. Task 12's computation frames need explicit ownership
+  when callbacks join the same transaction.
+
+Reactive propagation consumes compatible value/clock pairs originating in
+transactions that acquired locks. It does not reacquire those locks: that
+separation is fundamental to the semantics and scalability. Debugging watches
+read currently stored values without waiting for locks and may observe an
+intermediate commit state.
+
+Existing update admission limits remain. General resource, admission and
+isolation limits on suspended executions are deferred to the eventual Meerkat
+Distributed Virtual Machine (DVM; #343, consistent with the DVM authorization
+boundary in [code-updates.md](code-updates.md)); tracking and cleaning up
+suspended executions is part of step 4. Code updates wait on contention like
+actions. Browser UI actions (`Command::Action`) run concurrently per event so a
+slow server action does not freeze unrelated controls, while sessionful commands
+serialize per session. Each transaction retains one sequential execution chain
+with nested callbacks; independent commands use distinct transaction IDs.
+General parallel branches under one transaction ID are outside step 4. Verify
+this invariant before relying on a transaction's keyed def-cycle markers.
+Successful read-backs land with removal of participant replay, so an outer
+rollback cannot erase a callback's writes and then skip the call that produced
+them. Lock waiters are examined oldest first among grantable requests; a queued
+writer must not prevent its blocking reader from completing a grantable upgrade.
+Explicit command cancellation (#344) and wait-die writer-starvation fairness
+(#345) are tracked as follow-ons; until #345, an older transaction waits rather
+than gives up, but its wait is not bounded. The
+[implementation plan](../plan/suspendable-execution-plan.md) gives the PR
+boundaries and required interleaving tests.
 
 ## Sequencing
 
@@ -390,7 +421,8 @@ run as `spawn_local` tasks holding a `ManagerHandle`, and the `Manager`'s
 awaiting methods are split around their awaits.  A park becomes a wait on a
 lock-grant channel, and a remote call becomes a wait on its reply channel with
 the `Manager` released.  #209's rollback and position records, and task 09's
-re-dispatch, go away.  This step is tracked in #213.
+re-dispatch, go away.  This step is tracked in #213; its implementation plan
+is [suspendable-execution-plan.md](../plan/suspendable-execution-plan.md).
 
 ## Cleanup
 

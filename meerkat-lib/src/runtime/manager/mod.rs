@@ -1591,12 +1591,17 @@ impl Manager {
 
     /// Read a member's currently stored local value without locks or RPCs
     /// (used by watch evaluation). Remote services are rejected at once (#317).
-    pub(crate) fn lookup_stored(&self, service: Symbol, member: Symbol) -> Result<Value, EvalError> {
+    pub(crate) fn lookup_stored(
+        &self,
+        service: Symbol,
+        member: Symbol,
+    ) -> Result<Value, EvalError> {
         if self.remote_services.contains_key(&service) {
             return Err(EvalError::RuntimeError(REMOTE_WATCH_UNSUPPORTED.into()));
         }
         self.ensure_service_visible(service, None)?;
-        self.stored_entry(service, member).map(|(value, _, _)| value)
+        self.stored_entry(service, member)
+            .map(|(value, _, _)| value)
     }
 
     fn stored_entry(&self, service: Symbol, member: Symbol) -> Result<ReadEntry, EvalError> {
@@ -2735,10 +2740,7 @@ impl Manager {
             }
             let mut taken = false;
             for d in deferred {
-                if self
-                    .deliver(d.listener, d.def, d.source, d.entry)
-                    .is_some()
-                {
+                if self.deliver(d.listener, d.def, d.source, d.entry).is_some() {
                     taken = true;
                 }
             }
@@ -8457,11 +8459,7 @@ mod tests {
         let s_id = manager.services[&s].id.clone();
         let clk_x = HashMap::from([((remote, x), 2u64)]);
         let clk_init = HashMap::from([((remote, init), 3u64)]);
-        let clk_both = HashMap::from([
-            ((remote, x), 2u64),
-            ((remote, init), 3u64),
-            ((s, t), 1u64),
-        ]);
+        let clk_both = HashMap::from([((remote, x), 2u64), ((remote, init), 3u64), ((s, t), 1u64)]);
         let clk_x_with_t = HashMap::from([((remote, x), 2u64), ((s, t), 1u64)]);
         let clk_call = HashMap::from([((remote, x), 2u64), ((remote, init), 3u64)]);
 

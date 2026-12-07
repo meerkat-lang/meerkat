@@ -344,11 +344,13 @@ impl NetworkActor {
     pub fn send_message(&self, addr: Address, msg: MeerkatMessage) -> Result<MessageId, String> {
         let msg_id = MessageId(self.next_message_id.fetch_add(1, Ordering::SeqCst));
         let local_addr = self.translate_address(&addr).map_err(|e| e.to_string())?;
-        let _ = self.command_tx.send(SwarmCommand::Send {
-            id: msg_id,
-            addr: local_addr,
-            msg,
-        });
+        self.command_tx
+            .send(SwarmCommand::Send {
+                id: msg_id,
+                addr: local_addr,
+                msg,
+            })
+            .map_err(|_| "Event loop dropped".to_string())?;
         Ok(msg_id)
     }
 
@@ -1042,5 +1044,35 @@ mod tests {
         drop(stalled);
         pump.abort();
         let _ = pump.await;
+    }
+
+    #[tokio::test]
+    async fn send_message_reports_error_when_event_loop_dropped() {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (_event_tx, event_rx) = mpsc::unbounded_channel();
+        drop(command_rx);
+        let mut actor = NetworkActor {
+            next_message_id: AtomicU64::new(1),
+            local_peer_id: PeerId::random(),
+            local_addrs: Vec::new(),
+            node_type: NodeType::Server,
+            command_tx,
+            event_rx,
+            requeued: VecDeque::new(),
+        };
+        let addr = Address::new("/ip4/127.0.0.1/tcp/9000");
+        let msg = MeerkatMessage::Ping {
+            content: "hi".into(),
+        };
+        assert_eq!(
+            actor.send_message(addr.clone(), msg.clone()),
+            Err("Event loop dropped".to_string())
+        );
+        assert!(matches!(
+            actor
+                .handle_command(NetworkCommand::SendMessage { addr, msg })
+                .await,
+            NetworkReply::Failure(ref err) if err == "Event loop dropped"
+        ));
     }
 }

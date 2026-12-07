@@ -114,6 +114,9 @@ struct Lambda<'a> {
 /// The reads of the effective declarations of one program
 #[derive(Default)]
 pub(crate) struct Effects<'a> {
+    /// Changes whenever a summary's captures grow, even if its function ID
+    /// stays the same. Such growth invalidates analyses using the old captures.
+    summary_generation: usize,
     services: HashMap<Symbol, &'a [Decl]>,
     /// Each member's position and declaration: the first of its name in its service
     decls: HashMap<Member, (Position, &'a Decl)>,
@@ -354,6 +357,7 @@ impl<'a> Effects<'a> {
                 let mut acc = self.visit(identity, service, locals, reads)?;
                 let mut rounds = 0;
                 loop {
+                    let generation = self.summary_generation;
                     let mut next = acc.clone();
                     for &function in &ops {
                         match self.lambdas.get(function).map(|l| l.params.len()) {
@@ -383,7 +387,8 @@ impl<'a> Effects<'a> {
                             Some(_) => {}
                         }
                     }
-                    if next == acc {
+                    // Stable IDs do not imply stable captured functions.
+                    if next == acc && generation == self.summary_generation {
                         break;
                     }
                     rounds += 1;
@@ -570,6 +575,7 @@ impl<'a> Effects<'a> {
             }
         }
         if grew {
+            self.summary_generation += 1;
             self.applied.clear();
         }
         summary
@@ -638,6 +644,7 @@ impl<'a> Effects<'a> {
         else {
             return Ok(BTreeSet::from([UNKNOWN]));
         };
+        let generation = self.summary_generation;
         let application = (function, args.to_vec(), self.initializing);
         let cached = self.applied.get(&application).or_else(|| {
             // Calls whose captures do not depend on initialization order keep
@@ -731,8 +738,13 @@ impl<'a> Effects<'a> {
                 if !shadowing {
                     application.2 = None;
                 }
-                self.applied
-                    .insert(application, (own, result.clone(), shadowing));
+                // `summarize` clears completed applications, but an application
+                // already in progress can also have used the older captures.
+                // Do not put that stale result back into the cache.
+                if generation == self.summary_generation {
+                    self.applied
+                        .insert(application, (own, result.clone(), shadowing));
+                }
             }
         }
         Ok(result)

@@ -765,6 +765,84 @@ async fn test_def_over_a_table_sees_rows_inserted_in_the_transaction() {
     );
 }
 
+/// Later fold iterations can call functions returned by earlier iterations;
+/// invoking the final accumulator activates its reads as well.
+#[tokio::test]
+async fn test_fold_function_accumulator_dependencies() {
+    let (mut m, _) = setup(
+        "service s {
+            table t { n: int, };
+            var x = 10;
+            def folded = fold(t.n,
+                fn (acc: () -> int, item: int) =>
+                    if acc() == 0 then (fn () => x) else (fn () => x),
+                (fn () => 0));
+            def result = folded();
+        }",
+    )
+    .await;
+    let [s, x, folded, result] = ["s", "x", "folded", "result"].map(|n| m.interner.insert(n));
+    let graph = &m.services[&s].graphs.reactive_graph;
+    assert!(graph.contains_edge(x, folded));
+    assert!(graph.contains_edge(x, result));
+}
+
+/// A summary can gain captures without changing its function ID. Both fold
+/// convergence and application caching must notice that growth, or the read
+/// through acc(0) misses x and snapshot propagation lacks a required input.
+#[tokio::test]
+async fn test_fold_summary_growth_preserves_snapshot_reads() {
+    for reducer in [
+        "fn(acc: int -> int, item: int) =>",
+        "fn(acc: int -> int) => fn(item: int) =>",
+    ] {
+        let (mut m, _) = setup(&format!(
+            "service s {{
+                var x = 10;
+                def one = fn(k: int) => 1;
+                def fx = fn(k: int) => x;
+                def wrap = fn(f: int -> int) => fn(k: int) => f(k) + 1;
+                table t {{ n: int, }};
+                pub def result = fold(t.n,
+                    {reducer}
+                        if item > 0
+                        then wrap(if acc(0) > 0 then acc else fx)
+                        else wrap(if item == 0 then acc else fx),
+                    wrap(wrap(one)));
+                pub def observed = result(0);
+            }}"
+        ))
+        .await;
+        let [s, x, t, result, observed] =
+            ["s", "x", "t", "result", "observed"].map(|n| m.interner.insert(n));
+        assert!(
+            m.services[&s]
+                .graphs
+                .reactive_graph
+                .contains_edge(x, result),
+            "{reducer}: later iterations must see the summary's added capture"
+        );
+
+        let seed = action(&mut m, "insert {-1} into t insert {1} into t");
+        m.execute_action(s, &seed).await.unwrap();
+        // Inspect stored values: a transactional read could recompute a def
+        // and hide a failure in propagation.
+        assert_eq!(m.services[&s].vars[&observed].value, Value::Int { val: 12 });
+
+        let change = action(&mut m, "x = 20;");
+        m.execute_action(s, &change).await.unwrap();
+        let vars = &m.services[&s].vars;
+        assert_eq!(vars[&observed].value, Value::Int { val: 22 });
+        let mut expected_clock = vars[&t].vector_clock.clone();
+        for (&source, &version) in &vars[&x].vector_clock {
+            let current = expected_clock.entry(source).or_default();
+            *current = (*current).max(version);
+        }
+        assert_eq!(vars[&result].vector_clock, expected_clock);
+        assert_eq!(vars[&observed].vector_clock, expected_clock);
+    }
+}
+
 /// A participant's read of a def locks, under the transaction, the def and
 /// the inputs it was computed from, and abort releases them. The reply pairs
 /// the value with the clock and Sources of those inputs.

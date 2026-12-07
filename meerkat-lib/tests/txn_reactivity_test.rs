@@ -843,6 +843,77 @@ async fn test_fold_summary_growth_preserves_snapshot_reads() {
     }
 }
 
+/// A chain of closures repeats a body as a fold does: the summary of `lift2`'s
+/// closures applies itself. Its round calls `a(0)` before `wrap`'s summary
+/// comes to capture `fx`, and returns an int, so only that growth can make the
+/// round run again and find the read of `x`
+#[tokio::test]
+async fn test_closure_chain_summary_growth_preserves_reads() {
+    let (mut m, _) = setup(
+        "service s {
+            var x = 10;
+            def one = fn(k: int) => 0 - 10;
+            def fx = fn(k: int) => x;
+            def wrap = fn(f: int -> int) => fn(k: int) => f(k) + 1;
+            def last = fn(v: int -> int) => 0;
+            def lift2 = fn(h: (int -> int) -> int) => fn(a: int -> int) =>
+                a(0) + h(wrap(if a(0) > 0 then a else fx));
+            pub def result = lift2(lift2(lift2(last)))(wrap(wrap(one)));
+        }",
+    )
+    .await;
+    let [s, x, result] = ["s", "x", "result"].map(|n| m.interner.insert(n));
+    assert!(m.services[&s]
+        .graphs
+        .reactive_graph
+        .contains_edge(x, result));
+    // -8 from wrap(wrap(one)), then x + 1 and x + 2 from the wrapped fx
+    assert_eq!(m.services[&s].vars[&result].value, Value::Int { val: 15 });
+
+    let change = action(&mut m, "x = 20;");
+    m.execute_action(s, &change).await.unwrap();
+    assert_eq!(m.services[&s].vars[&result].value, Value::Int { val: 35 });
+}
+
+/// A curried reducer's outer function calls `acc(0)`; the inner function it
+/// returns then makes `wrap`'s summary capture `fx`. The fold's accumulator
+/// keeps its function IDs, so only that growth makes the fold run its round
+/// again and find the read of `x` the next row's `acc(0)` makes
+#[tokio::test]
+async fn test_fold_curried_reducer_sees_growth_after_its_outer_call() {
+    let (mut m, _) = setup(
+        "service s {
+            var x = 10;
+            def one = fn(k: int) => 0 - 10;
+            def fx = fn(k: int) => x;
+            def wrap = fn(f: int -> int) => fn(k: int) => f(k) + 1;
+            table t { n: int, };
+            pub def folded = fold(t.n,
+                fn(acc: int -> int) =>
+                    if acc(0) > 0
+                    then (fn(item: int) => wrap(acc))
+                    else (fn(item: int) => wrap(if item > 0 then acc else fx)),
+                wrap(wrap(one)));
+            pub def observed = folded(0);
+        }",
+    )
+    .await;
+    let [s, x, folded, observed] = ["s", "x", "folded", "observed"].map(|n| m.interner.insert(n));
+    assert!(m.services[&s]
+        .graphs
+        .reactive_graph
+        .contains_edge(x, folded));
+
+    let seed = action(&mut m, "insert {-1} into t insert {1} into t");
+    m.execute_action(s, &seed).await.unwrap();
+    // Row -1 replaces acc with wrap(fx); row 1 reads x through acc(0)
+    assert_eq!(m.services[&s].vars[&observed].value, Value::Int { val: 12 });
+
+    let change = action(&mut m, "x = 20;");
+    m.execute_action(s, &change).await.unwrap();
+    assert_eq!(m.services[&s].vars[&observed].value, Value::Int { val: 22 });
+}
+
 /// A participant's read of a def locks, under the transaction, the def and
 /// the inputs it was computed from, and abort releases them. The reply pairs
 /// the value with the clock and Sources of those inputs.

@@ -644,7 +644,6 @@ impl<'a> Effects<'a> {
         else {
             return Ok(BTreeSet::from([UNKNOWN]));
         };
-        let generation = self.summary_generation;
         let application = (function, args.to_vec(), self.initializing);
         let cached = self.applied.get(&application).or_else(|| {
             // Calls whose captures do not depend on initialization order keep
@@ -688,20 +687,22 @@ impl<'a> Effects<'a> {
         let result = loop {
             // The function may be a summary that grows while its body is
             // analyzed: the locals are what it captures as this round starts
-            let env = self.lambdas[function].env.clone();
-            let mut locals = env.clone();
+            let mut locals = self.lambdas[function].env.clone();
             locals.extend(
                 params
                     .iter()
                     .map(|param| param.name)
                     .zip(args.iter().cloned()),
             );
+            let round = self.summary_generation;
             let result = self.visit(body, service, &locals, &mut own);
-            let widened = self.lambdas[function].env != env;
+            // Some summary, this function or one it applied, came to capture
+            // more during the round, perhaps after the round applied it
+            let widened = self.summary_generation != round;
             let current = self.applying.last_mut().expect("pushed above");
             match result {
-                // Reentered under too small an assumption, or the function
-                // came to capture more: what it returns must include what it
+                // Reentered under too small an assumption, or a summary came
+                // to capture more: what it returns must include what it
                 // returns here. Each round adds to the assumption, the
                 // captured functions or the reads, so the rounds end
                 Ok(result)
@@ -738,13 +739,9 @@ impl<'a> Effects<'a> {
                 if !shadowing {
                     application.2 = None;
                 }
-                // `summarize` clears completed applications, but an application
-                // already in progress can also have used the older captures.
-                // Do not put that stale result back into the cache.
-                if generation == self.summary_generation {
-                    self.applied
-                        .insert(application, (own, result.clone(), shadowing));
-                }
+                // No summary grew in its last round: its result is current
+                self.applied
+                    .insert(application, (own, result.clone(), shadowing));
             }
         }
         Ok(result)

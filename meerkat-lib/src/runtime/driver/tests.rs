@@ -1539,3 +1539,46 @@ async fn watch_reports_local_def_recomputed_by_peer_action() {
         Output::Line("[watch] s.twice: 0 => 2".into())
     );
 }
+
+#[tokio::test]
+async fn repl_and_watch_resolve_record_field_names() {
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    runtime
+        .execute(
+            0,
+            Command::Input(
+                concat!(
+                    "service b { table t { id: int, title: string, }; ",
+                    "pub def open = map (m in t where true) { id: m.id, title: m.title }; ",
+                    "pub def add = action { insert {1, \"fix lamp\"} into t }; }\n",
+                    "watch b.open;\n",
+                    "@test(b) { do add; }\n",
+                    "b.open;\n",
+                )
+                .into(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let mut lines = Vec::new();
+    while let Ok(output) = outputs.try_recv() {
+        if let Output::Line(line) = output {
+            lines.push(line);
+        }
+    }
+
+    assert!(
+        lines.contains(&"Watching: b.open (current value: [])".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"[watch] b.open: [] => [{id: 1, title: \"fix lamp\"}]".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"[{id: 1, title: \"fix lamp\"}]".to_string()),
+        "{lines:?}"
+    );
+}

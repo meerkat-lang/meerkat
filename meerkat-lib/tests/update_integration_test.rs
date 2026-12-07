@@ -912,16 +912,14 @@ async fn test_update_def_to_var_ignores_update_from_stale_subscription() {
     let a_id = manager.services[&a_sym].id.clone();
     let value =
         meerkat_lib::net::codec::encode_value(&Value::Int { val: 11 }, &manager.interner).unwrap();
-    manager
-        .handle_update(
-            a_id,
-            d_sym,
-            (b_sym, mm_sym),
-            value,
-            Default::default(),
-            None,
-        )
-        .await;
+    manager.handle_update(
+        a_id,
+        d_sym,
+        (b_sym, mm_sym),
+        value,
+        Default::default(),
+        None,
+    );
 
     assert!(
         !manager.services[&a_sym].dep_cache.contains_key(&d_sym),

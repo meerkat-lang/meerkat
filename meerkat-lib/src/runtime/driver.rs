@@ -6,7 +6,7 @@
 //! their executor.
 
 use super::ast::{ActionStmt, Decl, Expr, Stmt, Value};
-use super::interpreter::{eval, EvalContext, EvalError};
+use super::interpreter::{eval_now, EvalError, Snapshot};
 use super::limits::REPLY_TIMEOUT;
 use super::manager::{sleep_until, TimerInstant, REMOTE_WATCH_UNSUPPORTED};
 use super::parser::{parse_file, parse_repl, ReplParseResult};
@@ -257,7 +257,7 @@ impl Runtime {
                     .await;
                 // Deliveries and remote commits can change what is watched
                 if message {
-                    self.check_watches().await;
+                    self.check_watches();
                 }
             }
             other => self.manager.dispatch_runtime_event(other, true).await,
@@ -300,7 +300,7 @@ impl Runtime {
                         .execute_statement(service, &stmt, &mut state.env, &mut state.clock)
                         .await;
                     // Each statement commits separately: show each change it made
-                    self.check_watches().await;
+                    self.check_watches();
                     match outcome {
                         Ok(Some(value)) => values.push(value),
                         Ok(None) => {}
@@ -369,15 +369,15 @@ impl Runtime {
                 Ok(Vec::new())
             }
             Command::Watch(expr) => {
-                let line = self.watch(session, expr).await?;
+                let line = self.watch(session, expr)?;
                 self.show(session, Output::Line(line));
                 Ok(Vec::new())
             }
         };
         // Its commits can give held updates their first values, and change
         // what is watched
-        self.manager.complete_code_updates().await;
-        self.check_watches().await;
+        self.manager.complete_code_updates();
+        self.check_watches();
         if let Some(incomplete) = prompt {
             self.show(session, Output::Prompt { incomplete });
         }
@@ -406,7 +406,7 @@ impl Runtime {
                         }
                     }
                     // Each statement commits separately: show each change it made
-                    self.check_watches().await;
+                    self.check_watches();
                 }
                 false
             }
@@ -491,7 +491,6 @@ impl Runtime {
             }
             Stmt::Watch { expr } => self
                 .watch(session, expr)
-                .await
                 .map(Some)
                 .map_err(|e| e.to_string()),
             Stmt::Atomic { .. } | Stmt::Update { .. } => {
@@ -504,14 +503,22 @@ impl Runtime {
     /// Start watching `expr` for `session`, returning the line that says so.
     /// A watch that reads a remote service, directly or through a function
     /// it calls, is refused: it would see no change until #317
-    async fn watch(&mut self, session: u64, expr: Expr) -> Result<String, EvalError> {
+    fn watch(&mut self, session: u64, expr: Expr) -> Result<String, EvalError> {
         let state = self.sessions.entry(session).or_default();
-        let (last, read_remote) = evaluate_watch(&mut self.manager, &state.env, &expr).await;
-        if read_remote {
-            return Err(EvalError::RuntimeError(REMOTE_WATCH_UNSUPPORTED.into()));
-        }
+        let last = match eval_now(
+            &expr,
+            &state.env,
+            &self.manager,
+            Symbol::empty(),
+            Snapshot::Local,
+        ) {
+            Ok(value) => Some(value),
+            Err(EvalError::RuntimeError(msg)) if msg == REMOTE_WATCH_UNSUPPORTED => {
+                return Err(EvalError::RuntimeError(msg));
+            }
+            Err(_) => None,
+        };
         let label = format_expr(&expr, &self.manager.interner);
-        let last = last.ok();
         let line = match &last {
             Some(value) => format!(
                 "Watching: {} (current value: {})",
@@ -529,12 +536,18 @@ impl Runtime {
         Ok(line)
     }
 
-    /// Show each watch's new value or error. Watches read no remote service,
-    /// so checking them waits on no RPC and handles no other event meanwhile
-    async fn check_watches(&mut self) {
+    /// Show each watch's new value or error. Watches read only stored local
+    /// values without locks or RPCs
+    fn check_watches(&mut self) {
         for state in self.sessions.values_mut() {
             for watch in &mut state.watches {
-                let (result, _) = evaluate_watch(&mut self.manager, &state.env, &watch.expr).await;
+                let result = eval_now(
+                    &watch.expr,
+                    &state.env,
+                    &self.manager,
+                    Symbol::empty(),
+                    Snapshot::Local,
+                );
                 let output = match result {
                     Ok(value) if watch.error.is_none() && watch.last.as_ref() == Some(&value) => {
                         continue
@@ -606,7 +619,7 @@ impl Runtime {
                 other => self.manager.dispatch_runtime_event(other, true).await,
             }
         }
-        self.manager.finish_held_updates().await;
+        self.manager.finish_held_updates();
         self.manager.refuse_parked();
 
         // Dropping the actor lets the swarm finish its sends and close; its
@@ -637,29 +650,6 @@ impl Runtime {
             }
         }
     }
-}
-
-/// Evaluate a watch outside any transaction, leaving its session's clock
-/// alone. A remote read fails at once (#317); the flag says whether one was
-/// tried.
-async fn evaluate_watch(
-    manager: &mut Manager,
-    env: &[(Symbol, Value)],
-    expr: &Expr,
-) -> (Result<Value, EvalError>, bool) {
-    manager.watching = Some(false);
-    let result = eval(
-        expr,
-        env,
-        &mut EvalContext {
-            manager: &mut *manager,
-            service_name: Symbol::empty(),
-            txn: None,
-        },
-    )
-    .await;
-    let read_remote = manager.watching.take() == Some(true);
-    (result, read_remote)
 }
 
 /// Only ingress tasks are cancelled on drop, never transaction execution.

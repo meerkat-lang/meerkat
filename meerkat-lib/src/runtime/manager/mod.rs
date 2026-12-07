@@ -11,7 +11,8 @@ use super::graphs::{
     uninstallable, ServiceGraphs, Uninstallable,
 };
 use super::interpreter::{
-    eval, execute, execute_seq, EvalContext, EvalError, ExecuteEffect, WAIT_DIE_DISPLAY_PREFIX,
+    eval, eval_now, execute, execute_seq, EvalContext, EvalError, ExecuteEffect, Snapshot,
+    WAIT_DIE_DISPLAY_PREFIX,
 };
 use crate::net::ast::{NetActionStmt, NetValue};
 use crate::net::network_layer::NetworkLayer;
@@ -472,10 +473,6 @@ pub struct Manager {
     pub(crate) inbox: Option<Inbox>,
     keepalive_due: TimerInstant,
     pub(crate) network_closed: bool,
-    /// While a watch evaluates: whether it tried to read a remote service.
-    /// Watches cannot follow remote values yet (#317), so such a read fails
-    /// at once, before any RPC, and a watch never waits on the network
-    pub(crate) watching: Option<bool>,
     pub(crate) shutdown_deadline: Option<TimerInstant>,
     running: RunningTransactions,
     /// Deliveries of function code the graphs of the running services could
@@ -598,7 +595,6 @@ impl Manager {
             inbox: None,
             keepalive_due: TimerInstant::now() + KEEPALIVE_INTERVAL,
             network_closed: false,
-            watching: None,
             shutdown_deadline: None,
             running: RunningTransactions::default(),
             deferred_deliveries: Vec::new(),
@@ -1401,7 +1397,7 @@ impl Manager {
             self.services.get_mut(&svc_name).unwrap().initializing = None;
             self.release_all_locks(&txn);
             for member in deferred_members {
-                self.propagate(svc_name, member).await;
+                self.propagate(svc_name, member);
             }
         } else {
             // Initialization only reads participants. Abort releases their locks.
@@ -1542,10 +1538,6 @@ impl Manager {
         mut txn: Option<&mut Transaction>,
     ) -> Result<ReadEntry, EvalError> {
         let entry = if self.remote_services.contains_key(&service) {
-            if let Some(read_remote) = self.watching.as_mut() {
-                *read_remote = true;
-                return Err(EvalError::RuntimeError(REMOTE_WATCH_UNSUPPORTED.into()));
-            }
             self.remote_lookup(service, member, txn.as_deref_mut())
                 .await?
         } else {
@@ -1595,6 +1587,16 @@ impl Manager {
             return Ok(entry);
         }
         self.stored_entry(service, member)
+    }
+
+    /// Read a member's currently stored local value without locks or RPCs
+    /// (used by watch evaluation). Remote services are rejected at once (#317).
+    pub(crate) fn lookup_stored(&self, service: Symbol, member: Symbol) -> Result<Value, EvalError> {
+        if self.remote_services.contains_key(&service) {
+            return Err(EvalError::RuntimeError(REMOTE_WATCH_UNSUPPORTED.into()));
+        }
+        self.ensure_service_visible(service, None)?;
+        self.stored_entry(service, member).map(|(value, _, _)| value)
     }
 
     fn stored_entry(&self, service: Symbol, member: Symbol) -> Result<ReadEntry, EvalError> {
@@ -1821,7 +1823,7 @@ impl Manager {
         Err(EvalError::TypeError("insert target is not a table".into()))
     }
 
-    pub(crate) async fn propagate(&mut self, service_name: Symbol, changed_var: Symbol) {
+    pub(crate) fn propagate(&mut self, service_name: Symbol, changed_var: Symbol) {
         // #24: event-driven reactivity over the listener graph. A change to a
         // member notifies its listeners: a local one advances through the
         // batches its inputs allow and, if its pair changed, notifies its own
@@ -1839,7 +1841,7 @@ impl Manager {
             for (listener_id, listener_def) in listeners {
                 match self.service_name_for_net_id(&listener_id) {
                     Some(lsvc) => {
-                        if self.recompute_def(lsvc, listener_def).await {
+                        if self.recompute_def(lsvc, listener_def) {
                             worklist.push((lsvc, listener_def));
                         }
                     }
@@ -1997,7 +1999,7 @@ impl Manager {
     /// Returns:
     ///     Whether the installed pair changed; None while no acceptable batch
     ///     exists or an input has no pair yet
-    async fn advance_batch(
+    fn advance_batch(
         &mut self,
         (svc, def): (Symbol, Symbol),
         expr: &Expr,
@@ -2032,17 +2034,7 @@ impl Manager {
             .zip(&selection)
             .map(|(chain, &i)| (chain.input, chain.state.version(i).0.clone()))
             .collect();
-        let result = super::interpreter::evaluator::eval_with_inputs(
-            expr,
-            &[],
-            &mut EvalContext {
-                manager: self,
-                service_name: svc,
-                txn: None,
-            },
-            Some(&values),
-        )
-        .await;
+        let result = eval_now(expr, &[], self, svc, Snapshot::Inputs(&values));
         self.adopt_batch((svc, def), &chains, &selection);
         let value = result?;
         let (clock, sources) = join_receipts(selected(&chains, &selection));
@@ -2064,7 +2056,7 @@ impl Manager {
     ///
     /// Returns:
     ///     Whether the installed pair changed, and the first failure
-    async fn advance_def(
+    fn advance_def(
         &mut self,
         (svc, def): (Symbol, Symbol),
         delivered: bool,
@@ -2099,7 +2091,7 @@ impl Manager {
                         None => break,
                     }
                 };
-            match self.advance_batch((svc, def), &expr, root, &inputs).await {
+            match self.advance_batch((svc, def), &expr, root, &inputs) {
                 Ok(Some(differs)) => {
                     changed |= differs;
                     waited.clear();
@@ -2121,16 +2113,16 @@ impl Manager {
 
     /// Recompute `def` from the paired snapshots of its inputs: whether its
     /// value, clock or Sources changed
-    pub(crate) async fn recompute_def(&mut self, svc: Symbol, def: Symbol) -> bool {
-        self.recompute_from(svc, def, false).await
+    pub(crate) fn recompute_def(&mut self, svc: Symbol, def: Symbol) -> bool {
+        self.recompute_from(svc, def, false)
     }
 
     /// `recompute_def` after a delivery (`delivered`): the pending deliveries,
     /// not the base observation, are what can advance `def`. A failed
     /// evaluation is logged, as for any propagation; the batches installed
     /// before and after it are notified all the same
-    async fn recompute_from(&mut self, svc: Symbol, def: Symbol, delivered: bool) -> bool {
-        let (changed, failed) = self.advance_def((svc, def), delivered).await;
+    fn recompute_from(&mut self, svc: Symbol, def: Symbol, delivered: bool) -> bool {
+        let (changed, failed) = self.advance_def((svc, def), delivered);
         if let Some(e) = failed {
             log::warn!(
                 "propagation of def '{}' failed: {}",
@@ -2146,7 +2138,7 @@ impl Manager {
     /// would, so one whose inputs allow a batch installs its first value or
     /// reports why its evaluation fails; one that lacks an input keeps
     /// waiting for propagation to deliver it
-    pub async fn first_values(
+    pub fn first_values(
         &mut self,
         defs: &[(Symbol, Symbol)],
     ) -> Result<Option<(Symbol, Symbol)>, EvalError> {
@@ -2160,7 +2152,7 @@ impl Manager {
             if !service.defs.contains_key(&def) {
                 return Ok(Some((svc, def)));
             }
-            match self.advance_def((svc, def), false).await {
+            match self.advance_def((svc, def), false) {
                 (false, Some(e)) => {
                     return Err(EvalError::RuntimeError(format!(
                         "Update committed, but '{}.{}' cannot be initialized: {}",
@@ -2179,7 +2171,7 @@ impl Manager {
                 ),
                 (true, None) => {}
             }
-            self.propagate(svc, def).await;
+            self.propagate(svc, def);
         }
         Ok(None)
     }
@@ -2254,9 +2246,9 @@ impl Manager {
 
     /// Advance applied updates using paired inputs already available locally.
     /// This does not wait for a first value or enter another network dispatcher.
-    pub async fn complete_code_updates(&mut self) {
+    pub fn complete_code_updates(&mut self) {
         for held in std::mem::take(&mut self.completing_updates) {
-            let error = match self.first_values(&held.defs).await {
+            let error = match self.first_values(&held.defs) {
                 Ok(None) => None,
                 Ok(Some(_)) if TimerInstant::now() < held.deadline => {
                     self.completing_updates.push(held);
@@ -2297,12 +2289,12 @@ impl Manager {
     /// Answer every held code update now, as at its own deadline: success if
     /// its first values have arrived, else the error that it committed without
     /// them. A node shutting down cannot wait for them any longer.
-    pub(crate) async fn finish_held_updates(&mut self) {
+    pub(crate) fn finish_held_updates(&mut self) {
         let now = TimerInstant::now();
         for held in &mut self.completing_updates {
             held.deadline = held.deadline.min(now);
         }
-        self.complete_code_updates().await;
+        self.complete_code_updates();
     }
 
     /// Refuse every parked request: a node shutting down cannot wait for the
@@ -2413,14 +2405,14 @@ impl Manager {
         loop {
             // Applying the update may have released locks before this wait began.
             self.wake_freed().await;
-            if self.first_values(defs).await?.is_none() {
+            if self.first_values(defs)?.is_none() {
                 return Ok(());
             }
             if TimerInstant::now() >= deadline {
                 // A value queued by now still counts, as when this wait
                 // polled: serve the queue once (one bounded pass) and recheck
                 self.serve_network_events().await;
-                return match self.first_values(defs).await? {
+                return match self.first_values(defs)? {
                     None => Ok(()),
                     Some(waiting) => Err(self.uninitialized(waiting)),
                 };
@@ -2600,7 +2592,7 @@ impl Manager {
 
     /// #24 listener side: a remote member changed (or its initial value). Cache
     /// it, recompute the dependent def from cache, and cascade to its listeners.
-    pub async fn handle_update(
+    pub fn handle_update(
         &mut self,
         listener_id: ServiceNetId,
         listener_def_sym: Symbol,
@@ -2616,18 +2608,14 @@ impl Manager {
         let entry = (value, Some(clock), sources);
         // Function code changed the graphs: a delivery refused before may be
         // taken now. Data leaves them as they were
-        if self
-            .deliver(listener_id, listener_def_sym, source, entry)
-            .await
-            == Some(true)
-        {
-            self.retry_deferred_deliveries().await;
+        if self.deliver(listener_id, listener_def_sym, source, entry) == Some(true) {
+            self.retry_deferred_deliveries();
         }
     }
 
     /// `accept_delivery`, then the propagation a taken delivery starts: None
     /// when it was not taken, else whether it was new function code
-    async fn deliver(
+    fn deliver(
         &mut self,
         listener: ServiceNetId,
         def: Symbol,
@@ -2635,8 +2623,8 @@ impl Manager {
         entry: ReadEntry,
     ) -> Option<bool> {
         let (svc, new_code) = self.accept_delivery(listener, def, source, entry)?;
-        if self.recompute_from(svc, def, true).await {
-            self.propagate(svc, def).await;
+        if self.recompute_from(svc, def, true) {
+            self.propagate(svc, def);
         }
         Some(new_code)
     }
@@ -2739,7 +2727,7 @@ impl Manager {
     /// taken one changes the graphs. One refused again is deferred again by
     /// `accept_delivery`; one the def no longer reads, or whose pair its
     /// history has overtaken, is dropped there
-    pub(crate) async fn retry_deferred_deliveries(&mut self) {
+    pub(crate) fn retry_deferred_deliveries(&mut self) {
         loop {
             let deferred = std::mem::take(&mut self.deferred_deliveries);
             if deferred.is_empty() {
@@ -2749,7 +2737,6 @@ impl Manager {
             for d in deferred {
                 if self
                     .deliver(d.listener, d.def, d.source, d.entry)
-                    .await
                     .is_some()
                 {
                     taken = true;
@@ -2788,7 +2775,7 @@ impl Manager {
     /// Wire names are validated and interned through the codec, the sole
     /// interning authority for network data; a message with a bad identifier
     /// is dropped
-    async fn serve_reactive(&mut self, msg: MeerkatMessage) {
+    fn serve_reactive(&mut self, msg: MeerkatMessage) {
         match msg {
             MeerkatMessage::RequestUpdates {
                 service,
@@ -2841,8 +2828,7 @@ impl Manager {
                         value,
                         vclock,
                         sources,
-                    )
-                    .await;
+                    );
                 }
             }
             _ => {}
@@ -2945,7 +2931,7 @@ impl Manager {
         }
         // Deliveries, code updates and commits can give held updates their
         // first values, and maintenance includes their deadlines
-        self.complete_code_updates().await;
+        self.complete_code_updates();
     }
 
     async fn dispatch_events(&mut self, serve: bool) {
@@ -2974,7 +2960,7 @@ impl Manager {
         }
         // Callers without a runtime, such as the browser adapter's loop, wait on
         // no deadline, so held updates time out here
-        self.complete_code_updates().await;
+        self.complete_code_updates();
     }
 
     /// Handle one event, at a request boundary (`serve`) or while awaiting an
@@ -2983,9 +2969,9 @@ impl Manager {
         match event {
             NetworkEvent::MessageReceived { msg, peer } => match msg {
                 // #24: reactive messages are not replies; handle them inline
-                // here in async context rather than buffering them.
+                // without buffering.
                 msg @ (MeerkatMessage::RequestUpdates { .. } | MeerkatMessage::Update { .. }) => {
-                    self.serve_reactive(msg).await;
+                    self.serve_reactive(msg);
                 }
                 MeerkatMessage::UpdateServiceRequest {
                     request_id,
@@ -4449,7 +4435,7 @@ impl Manager {
         }
         let error = self.commit_participants(txn, clock).await;
         for (service, var) in changed {
-            self.propagate(service, var).await;
+            self.propagate(service, var);
         }
         error
     }
@@ -5274,16 +5260,14 @@ mod tests {
         let z_sym = tc.manager.interner.insert("z");
         let clock: VClock = HashMap::from([((tc.s1, tc.y), 1u64)]);
         let sources = tc.manager.services[&tc.s1].vars[&tc.y].sources.clone();
-        tc.manager
-            .handle_update(
-                ServiceNetId(s2_id),
-                z_sym,
-                (tc.s1, tc.y),
-                net_val,
-                clock,
-                sources,
-            )
-            .await;
+        tc.manager.handle_update(
+            ServiceNetId(s2_id),
+            z_sym,
+            (tc.s1, tc.y),
+            net_val,
+            clock,
+            sources,
+        );
 
         // recomputed from the cached 10 (not s1's local y of 2): 10 + 2 = 12
         assert_eq!(
@@ -5579,26 +5563,15 @@ mod tests {
             service_name: tc.s1,
             member_name: tc.w,
         };
-        let read = async |manager: &mut Manager| {
-            super::super::interpreter::evaluator::eval_with_inputs(
-                &read_w,
-                &[],
-                &mut EvalContext {
-                    manager,
-                    service_name: tc.foo,
-                    txn: None,
-                },
-                Some(&outer),
-            )
-            .await
-            .unwrap()
+        let read = |manager: &Manager| {
+            eval_now(&read_w, &[], manager, tc.foo, Snapshot::Inputs(&outer)).unwrap()
         };
-        let before = read(&mut tc.manager).await;
+        let before = read(&tc.manager);
 
-        tc.manager.recompute_def(tc.foo, tc.y).await;
+        tc.manager.recompute_def(tc.foo, tc.y);
 
         assert_eq!(
-            (before, read(&mut tc.manager).await),
+            (before, read(&tc.manager)),
             (Value::Int { val: 7 }, Value::Int { val: 7 }),
             "a nested recompute must leave the outer inputs untouched"
         );
@@ -5975,7 +5948,7 @@ mod tests {
         stage_node(&mut tc.manager, tc.foo, tc.x, vint(5), gen2.clone());
 
         // gate must DEFER: a (gen 1) lags x (gen 2) on dimension (foo, x).
-        let changed = tc.manager.recompute_def(tc.foo, q).await;
+        let changed = tc.manager.recompute_def(tc.foo, q);
         assert!(!changed, "gate should defer while a is stale relative to x");
         {
             let foo = tc.manager.services.get(&tc.foo).unwrap();
@@ -5993,7 +5966,7 @@ mod tests {
 
         // a catches up to generation 2; now the gate passes and q recomputes.
         stage_node(&mut tc.manager, tc.foo, a, vint(15), gen2.clone());
-        let changed = tc.manager.recompute_def(tc.foo, q).await;
+        let changed = tc.manager.recompute_def(tc.foo, q);
         assert!(changed, "gate should pass once a reaches generation 2");
         {
             let foo = tc.manager.services.get(&tc.foo).unwrap();
@@ -6016,7 +5989,7 @@ mod tests {
     // with the given value and clock, driving the same code path the network
     // dispatcher uses. Interning is already done (these are runtime `Symbol`s),
     // so this bypasses the wire codec and exercises `handle_update` directly.
-    async fn deliver_update(
+    fn deliver_update(
         mgr: &mut Manager,
         listener_net_id: &str,
         listener_def: Symbol,
@@ -6034,8 +6007,7 @@ mod tests {
             net_val,
             clock,
             sources,
-        )
-        .await;
+        );
     }
 
     // Build `s2` whose only def is the remote-diamond sink `z = s1.a + s1.b`,
@@ -6106,8 +6078,8 @@ mod tests {
         // cannot compute until both are cached, so it settles on the 2nd arrival.
         let clk_a1: VClock = HashMap::from([((tc.s1, tc.w), 1u64), ((tc.s1, a), 1u64)]);
         let clk_b1: VClock = HashMap::from([((tc.s1, tc.w), 1u64), ((tc.s1, b), 1u64)]);
-        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, a, vint(11), clk_a1).await;
-        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, b, vint(21), clk_b1).await;
+        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, a, vint(11), clk_a1);
+        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, b, vint(21), clk_b1);
 
         let z_gen1: VClock = HashMap::from([
             ((tc.s1, tc.w), 1u64),
@@ -6139,8 +6111,8 @@ mod tests {
         // is deferred by the gate; only once b@gen-2 lands does z advance.
         let clk_a2: VClock = HashMap::from([((tc.s1, tc.w), 2u64), ((tc.s1, a), 2u64)]);
         let clk_b2: VClock = HashMap::from([((tc.s1, tc.w), 2u64), ((tc.s1, b), 2u64)]);
-        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, a, vint(12), clk_a2).await;
-        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, b, vint(22), clk_b2).await;
+        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, a, vint(12), clk_a2);
+        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, b, vint(22), clk_b2);
 
         let z_gen2: VClock = HashMap::from([
             ((tc.s1, tc.w), 2u64),
@@ -6183,8 +6155,8 @@ mod tests {
         // settle a consistent generation-1 frontier: z = 11 + 21 = 32.
         let clk_a1: VClock = HashMap::from([((tc.s1, tc.w), 1u64), ((tc.s1, a), 1u64)]);
         let clk_b1: VClock = HashMap::from([((tc.s1, tc.w), 1u64), ((tc.s1, b), 1u64)]);
-        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, a, vint(11), clk_a1).await;
-        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, b, vint(21), clk_b1).await;
+        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, a, vint(11), clk_a1);
+        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, b, vint(21), clk_b1);
 
         let z_gen1: VClock = HashMap::from([
             ((tc.s1, tc.w), 1u64),
@@ -6206,7 +6178,7 @@ mod tests {
 
         // a runs ahead to generation 2 (new value + (s1,w):2), b stays at gen-1.
         let clk_a2: VClock = HashMap::from([((tc.s1, tc.w), 2u64), ((tc.s1, a), 2u64)]);
-        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, a, vint(12), clk_a2).await;
+        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, a, vint(12), clk_a2);
 
         // gate must DEFER: b (gen-1) lags a (gen-2) on dimension (s1,w). z keeps
         // its consistent value and clock rather than glitching to 12 + 21 = 33.
@@ -6232,7 +6204,7 @@ mod tests {
 
         // b catches up to generation 2; the gate now passes and z recomputes.
         let clk_b2: VClock = HashMap::from([((tc.s1, tc.w), 2u64), ((tc.s1, b), 2u64)]);
-        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, b, vint(22), clk_b2).await;
+        deliver_update(&mut tc.manager, &s2_id, z, tc.s1, b, vint(22), clk_b2);
 
         let z_gen2: VClock = HashMap::from([
             ((tc.s1, tc.w), 2u64),
@@ -6274,7 +6246,7 @@ mod tests {
         sources: Sources,
     }
 
-    async fn send_update_over_wire(
+    fn send_update_over_wire(
         src: &Manager,
         dst: &mut Manager,
         listener_net_id: &str,
@@ -6340,8 +6312,7 @@ mod tests {
             net_val,
             vclock,
             sources,
-        )
-        .await;
+        );
     }
 
     // Route B: two independent Managers with SEPARATE interners exchange the
@@ -6440,8 +6411,7 @@ mod tests {
                 sources: Sources::from([(a_s1, a_w)]),
                 clock: HashMap::from([((a_s1, a_w), 1u64), ((a_s1, a_a), 1u64)]),
             },
-        )
-        .await;
+        );
         send_update_over_wire(
             &node_a,
             &mut node_b,
@@ -6454,8 +6424,7 @@ mod tests {
                 sources: Sources::from([(a_s1, a_w)]),
                 clock: HashMap::from([((a_s1, a_w), 1u64), ((a_s1, a_b), 1u64)]),
             },
-        )
-        .await;
+        );
 
         // z recomputed to the consistent sum, and its clock is the join expressed
         // entirely in B's symbol space — proving the dimensions were re-interned,
@@ -8346,6 +8315,245 @@ mod tests {
         assert_eq!(manager.services[&s].vars[&a].vector_clock, clock);
         assert_eq!(manager.services[&s].vars[&b].value, Value::Int { val: 8 });
         assert_eq!(manager.services[&s].vars[&b].vector_clock, clock);
+    }
+
+    /// PR 2 evidence: dependency analysis covers closures, `fold` (2-arg and
+    /// curried reducers reading local/remote members, plus identity), `map`
+    /// predicates/bodies, and record/tuple/field accesses; propagation evaluates
+    /// synchronously from the selected paired inputs with the right value and
+    /// clock, sending no lookup RPC and acquiring no transaction lock.
+    #[tokio::test]
+    async fn propagation_uses_snapshot_inputs_for_closures_fold_map_and_tuples() {
+        let mut manager = start_local_manager(
+            "service remote {
+                var x_var = 1;
+                var init_var = 50;
+                pub def x = x_var;
+                pub def init = init_var;
+            }
+            service s {
+                table t { k: int, n: int, };
+                var base = 10;
+                var rec = { v: 3 };
+                def helper = fn (k: int) => k + base + remote.init;
+                def add2 = fn (acc: int, item: int) => acc + item + remote.x + base;
+                def add1 = fn (acc: int) => fn (item: int) => acc + item + remote.x + base;
+                pub def rec_def = { a: remote.x, b: base };
+                pub def tup_def = { remote.x, base };
+                pub def field_def = rec.v + remote.x;
+                pub def fold2_inline = fold(t.n, fn (acc: int, item: int) => acc + item + remote.x + base, remote.init);
+                pub def fold2_def = fold(t.n, add2, remote.init);
+                pub def fold1_inline = fold(t.n, fn (a: int) => fn (item: int) => a + item + remote.x + base, base);
+                pub def fold1_def = fold(t.n, add1, base);
+                pub def map_def = map (r in t where r.n > remote.x) (r.n + base);
+                pub def call_def = helper(remote.x);
+                pub def seed = action {
+                    insert { 1, 2 } into t
+                    insert { 2, 5 } into t
+                };
+            }",
+        )
+        .await;
+
+        let [remote, x, init, s, t, base, rec, helper, add2, add1, rec_def, tup_def, field_def, fold2_inline, fold2_def, fold1_inline, fold1_def, map_def, call_def, seed, a_key, b_key] =
+            [
+                "remote",
+                "x",
+                "init",
+                "s",
+                "t",
+                "base",
+                "rec",
+                "helper",
+                "add2",
+                "add1",
+                "rec_def",
+                "tup_def",
+                "field_def",
+                "fold2_inline",
+                "fold2_def",
+                "fold1_inline",
+                "fold1_def",
+                "map_def",
+                "call_def",
+                "seed",
+                "a",
+                "b",
+            ]
+            .map(|n| manager.interner.insert(n));
+
+        manager
+            .execute_action(s, &[ActionStmt::Do(Expr::Variable { name: seed })])
+            .await
+            .unwrap();
+
+        // Confirm effects.rs recorded every local and remote dependency.
+        let inputs_of = |mgr: &Manager, def: Symbol| -> HashSet<(Symbol, Symbol)> {
+            mgr.services[&s].graphs.inputs(s, def).collect()
+        };
+        assert_eq!(
+            inputs_of(&manager, rec_def),
+            HashSet::from([(remote, x), (s, base)])
+        );
+        assert_eq!(
+            inputs_of(&manager, tup_def),
+            HashSet::from([(remote, x), (s, base)])
+        );
+        assert_eq!(
+            inputs_of(&manager, field_def),
+            HashSet::from([(s, rec), (remote, x)])
+        );
+        assert_eq!(
+            inputs_of(&manager, fold2_inline),
+            HashSet::from([(s, t), (remote, x), (s, base), (remote, init)])
+        );
+        assert_eq!(
+            inputs_of(&manager, fold2_def),
+            HashSet::from([(s, t), (s, add2), (remote, x), (s, base), (remote, init)])
+        );
+        assert_eq!(
+            inputs_of(&manager, fold1_inline),
+            HashSet::from([(s, t), (remote, x), (s, base)])
+        );
+        assert_eq!(
+            inputs_of(&manager, fold1_def),
+            HashSet::from([(s, t), (s, add1), (remote, x), (s, base)])
+        );
+        assert_eq!(
+            inputs_of(&manager, map_def),
+            HashSet::from([(s, t), (remote, x), (s, base)])
+        );
+        assert_eq!(
+            inputs_of(&manager, call_def),
+            HashSet::from([(s, helper), (remote, x), (s, base), (remote, init)])
+        );
+
+        // Move `remote` out of local services into `remote_services` with no
+        // network attached: any live lookup RPC would fail immediately.
+        manager.services.remove(&remote);
+        manager
+            .remote_services
+            .insert(remote, Address::new("/ip4/127.0.0.1/tcp/1/remote"));
+        assert!(manager.network.is_none());
+
+        // Hold conflicting write locks from a foreign transaction on local
+        // inputs: any transactional lock acquisition would fail with wait-die.
+        let blocker = TxnId {
+            timestamp: 1,
+            node_id: 1,
+            iteration: 0,
+        };
+        for member in [base, t, rec] {
+            manager
+                .services
+                .get_mut(&s)
+                .unwrap()
+                .vars
+                .get_mut(&member)
+                .unwrap()
+                .lock = crate::runtime::txn::VarLock::WriteLocked(blocker.clone());
+        }
+
+        let s_id = manager.services[&s].id.clone();
+        let clk_x = HashMap::from([((remote, x), 2u64)]);
+        let clk_init = HashMap::from([((remote, init), 3u64)]);
+        let clk_both = HashMap::from([
+            ((remote, x), 2u64),
+            ((remote, init), 3u64),
+            ((s, t), 1u64),
+        ]);
+        let clk_x_with_t = HashMap::from([((remote, x), 2u64), ((s, t), 1u64)]);
+        let clk_call = HashMap::from([((remote, x), 2u64), ((remote, init), 3u64)]);
+
+        let deliver = |mgr: &mut Manager, def: Symbol, member: Symbol, val: i32, clk: &VClock| {
+            let net_val = codec::encode_value(&vint(val), &mgr.interner).unwrap();
+            let sources = Some(Sources::from([(remote, member)]));
+            mgr.handle_update(
+                s_id.clone(),
+                def,
+                (remote, member),
+                net_val,
+                clk.clone(),
+                sources,
+            );
+        };
+
+        // Deliver remote.x = 3 and remote.init = 100 to every dependent def.
+        for def in [
+            rec_def,
+            tup_def,
+            field_def,
+            fold2_inline,
+            fold2_def,
+            fold1_inline,
+            fold1_def,
+            map_def,
+            call_def,
+        ] {
+            deliver(&mut manager, def, x, 3, &clk_x);
+        }
+        for def in [fold2_inline, fold2_def, call_def] {
+            deliver(&mut manager, def, init, 100, &clk_init);
+        }
+
+        // Verify values and joined clocks from the delivered pairs.
+        // Rows are t = [{n: 2}, {n: 5}], base = 10, rec.v = 3, remote.x = 3, remote.init = 100.
+        // Per-row fold addition: (2 + 3 + 10) + (5 + 3 + 10) = 15 + 18 = 33.
+        let svc = &manager.services[&s];
+        assert_eq!(
+            svc.vars[&rec_def].value,
+            Value::Record {
+                fields: vec![(a_key, vint(3)), (b_key, vint(10))]
+            }
+        );
+        assert_eq!(svc.vars[&rec_def].vector_clock, clk_x);
+
+        assert_eq!(
+            svc.vars[&tup_def].value,
+            Value::List {
+                vals: vec![vint(3), vint(10)]
+            }
+        );
+        assert_eq!(svc.vars[&tup_def].vector_clock, clk_x);
+
+        assert_eq!(svc.vars[&field_def].value, vint(6));
+        assert_eq!(svc.vars[&field_def].vector_clock, clk_x);
+
+        assert_eq!(svc.vars[&fold2_inline].value, vint(133));
+        assert_eq!(svc.vars[&fold2_inline].vector_clock, clk_both);
+
+        assert_eq!(svc.vars[&fold2_def].value, vint(133));
+        assert_eq!(svc.vars[&fold2_def].vector_clock, clk_both);
+
+        assert_eq!(svc.vars[&fold1_inline].value, vint(43));
+        assert_eq!(svc.vars[&fold1_inline].vector_clock, clk_x_with_t);
+
+        assert_eq!(svc.vars[&fold1_def].value, vint(43));
+        assert_eq!(svc.vars[&fold1_def].vector_clock, clk_x_with_t);
+
+        // Only row n=5 satisfies r.n > 3; body yields 5 + 10 = 15.
+        assert_eq!(
+            svc.vars[&map_def].value,
+            Value::List {
+                vals: vec![vint(15)]
+            }
+        );
+        assert_eq!(svc.vars[&map_def].vector_clock, clk_x_with_t);
+
+        assert_eq!(svc.vars[&call_def].value, vint(113));
+        assert_eq!(svc.vars[&call_def].vector_clock, clk_call);
+
+        // No RPC was registered or sent, and the foreign write locks remain intact.
+        assert!(manager.pending_replies.is_empty());
+        for member in [base, t, rec] {
+            assert!(
+                matches!(
+                    &manager.services[&s].vars[&member].lock,
+                    crate::runtime::txn::VarLock::WriteLocked(owner) if owner == &blocker
+                ),
+                "propagation must not touch transaction locks"
+            );
+        }
     }
 }
 

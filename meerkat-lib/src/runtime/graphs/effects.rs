@@ -350,9 +350,43 @@ impl<'a> Effects<'a> {
                 if !locals.iter().any(|(local, _)| local == table_name) {
                     reads.direct.insert((service, *table_name));
                 }
-                self.visit(operation, service, locals, reads)?;
-                self.visit(identity, service, locals, reads)?;
-                Functions::new()
+                let ops = self.visit(operation, service, locals, reads)?;
+                let mut acc = self.visit(identity, service, locals, reads)?;
+                let mut rounds = 0;
+                loop {
+                    let mut next = acc.clone();
+                    for &function in &ops {
+                        match self.lambdas.get(function).map(|l| l.params.len()) {
+                            Some(2) => {
+                                next.extend(self.apply(
+                                    function,
+                                    &[acc.clone(), Functions::new()],
+                                    reads,
+                                )?);
+                            }
+                            Some(1) => {
+                                let inner = self.apply(function, &[acc.clone()], reads)?;
+                                for inner_fn in inner {
+                                    next.extend(self.apply(
+                                        inner_fn,
+                                        &[Functions::new()],
+                                        reads,
+                                    )?);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if next == acc {
+                        break;
+                    }
+                    rounds += 1;
+                    if rounds >= MAX_ANALYSIS_ROUNDS {
+                        return Err(DepthLimit);
+                    }
+                    acc = next;
+                }
+                acc
             }
             Expr::Func { params, body, .. } => {
                 // As in `eval`, a closure captures the locals free in its body,

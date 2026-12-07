@@ -4,7 +4,9 @@ use crate::net::{Address, ServiceNetId};
 use crate::runtime::ast::Value;
 use crate::runtime::interner::Symbol;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Mutex;
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -420,7 +422,7 @@ pub struct TxnEntry {
     pub state: TxnState,
     /// Number of active executions currently operating on this transaction on
     /// this node (including nested `LockRequest`s and abort forwarding).
-    pub active_execs: usize,
+    active_execs: Rc<Cell<usize>>,
 }
 
 impl TxnEntry {
@@ -428,8 +430,43 @@ impl TxnEntry {
         Self {
             txn,
             state: TxnState::Active,
-            active_execs: 0,
+            active_execs: Rc::default(),
         }
+    }
+
+    /// Number of executions still alive on this node, including abort forwarding.
+    pub fn active_execs(&self) -> usize {
+        self.active_execs.get()
+    }
+
+    pub(crate) fn enter(&self) -> TxnExecution {
+        let nested = self.active_execs() > 0;
+        self.active_execs.set(self.active_execs() + 1);
+        TxnExecution {
+            active_execs: self.active_execs.clone(),
+            nested,
+        }
+    }
+}
+
+/// Registers an execution until completion or cancellation. The guard owns
+/// no transaction data and never borrows the manager on drop.
+/// Locks and participants remain in the table for explicit cleanup.
+#[must_use = "keep the execution guard alive until the operation finishes"]
+pub(crate) struct TxnExecution {
+    active_execs: Rc<Cell<usize>>,
+    nested: bool,
+}
+
+impl TxnExecution {
+    pub(crate) fn is_nested(&self) -> bool {
+        self.nested
+    }
+}
+
+impl Drop for TxnExecution {
+    fn drop(&mut self) {
+        self.active_execs.set(self.active_execs.get() - 1);
     }
 }
 

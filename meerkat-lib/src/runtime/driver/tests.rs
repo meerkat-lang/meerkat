@@ -753,7 +753,7 @@ async fn first_value_wait_wakes_released_lock_before_sleeping() {
     let sid = manager.service_net_id_for_name(s);
     let waiter = TxnId::new(manager.node_id);
     let holder = TxnId::new(manager.node_id);
-    manager.enter_txn(&holder);
+    let execution = manager.enter_txn(&holder);
     manager.acquire_service_lock(s, &holder).unwrap();
     manager.txn_mut(&holder).service_locked.insert(sid.clone());
     manager.park_request_key(
@@ -767,7 +767,7 @@ async fn first_value_wait_wakes_released_lock_before_sleeping() {
         },
     );
     manager.release_all_locks(&holder);
-    manager.leave_and_remove_txn(&holder);
+    manager.leave_and_remove_txn(&holder, execution);
     let mut runtime = Runtime::new(manager);
     let defs = [(s, missing)];
     let mut wait = Box::pin(runtime.manager.await_first_values(&defs));
@@ -793,7 +793,7 @@ async fn waiter_woken_after_the_shutdown_deadline_is_refused() {
     let sid = manager.service_net_id_for_name(s);
     let waiter = TxnId::new(manager.node_id);
     let holder = TxnId::new(manager.node_id);
-    manager.enter_txn(&holder);
+    let execution = manager.enter_txn(&holder);
     manager.acquire_service_lock(s, &holder).unwrap();
     manager.txn_mut(&holder).service_locked.insert(sid.clone());
     manager.park_request_key(
@@ -807,7 +807,7 @@ async fn waiter_woken_after_the_shutdown_deadline_is_refused() {
         },
     );
     manager.release_all_locks(&holder);
-    manager.leave_and_remove_txn(&holder);
+    manager.leave_and_remove_txn(&holder, execution);
     manager.shutdown_deadline = Some(TimerInstant::now());
     manager.wake_freed().await;
     assert!(

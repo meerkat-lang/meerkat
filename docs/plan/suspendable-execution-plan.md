@@ -267,6 +267,13 @@ No behaviour change.
   read-back rejection working through PR 4c. Preserve existing dispatch policy
   in this preparatory PR; making a transaction reachable does not yet authorize
   concurrent commits or read-backs.
+- Keep cancellation-safe execution counting: a small scope guard decrements
+  the entry's counter when a future is dropped, without borrowing `Manager`
+  or releasing locks. Nested requests track only their own acquisitions;
+  nested updates leave finalization to the outer transaction owner. Refuse new
+  lock requests and code updates once the entry is committing or aborted.
+  PR #350 also pulls forward the lock-release routing below so an update cannot
+  unlock its outer execution's reservations.
 
 Evidence: `registration_lifecycle`,
 `failed_nested_lock_request_preserves_outer_reservations`,
@@ -311,10 +318,10 @@ scaffolding.
   other. Re-patch/merge into the current `manager.unified_ast()` and re-run
   `check_program` / `check_graphs` synchronously at commit time, and do not
   mutate `unified_ast` before `create_service`'s awaits.
-- **Lock releases in `update.rs`.** Remove direct
-  `var_state.lock = VarLock::Unlocked` and `service.service_lock = None` in
-  `update.rs`; route all lock releases through `release_locks` at the proper
-  point.
+- **Lock releases in `update.rs` (pulled forward to PR 3, #350).** Direct
+  member/service lock resets are removed; releases go through `release_locks`
+  when the transaction owner finishes. Preserve this routing when changing
+  update execution.
 - **Keyed update admissions.** Replace `applying_updates: Vec<UpdateRequest>`
   and `completing_updates: Vec<Completing>` with an admission map keyed by
   `(peer, request_id)` (`Applying` or `Completing`), inserted on admission and

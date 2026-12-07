@@ -275,9 +275,12 @@ No behaviour change.
   sends one, and it would install values read from uncommitted writes. Refuse
   new reads, actions and code updates once the entry is committing or
   aborted. Refuse lock requests once it is aborted, or committing with no
-  execution left (a participant's commit decided elsewhere): while an update
-  forwards its code, the owner of the updated service locks the inputs of the
+  execution left (a participant's commit decided elsewhere), or once the
+  owner freezes its commit recipients. While an update forwards its code, the
+  owner of the updated service locks the inputs of the
   def it replaces again, under the update's ID, at the committing originator.
+  Close lock admission before copying those recipients, without yielding; an
+  execution guard held during commit acknowledgements does not keep it open.
   PR #350 also pulls forward the lock-release routing below.
 
 Evidence: `registration_lifecycle`,
@@ -381,6 +384,11 @@ interleaving tests.
     it replaces at the originator, so it commits the originator as a
     participant. Today the RPC pump defers that `Commit` until the forwarding
     returns, so both wait out the owner's reply timeout.
+  - Lock requests for `Committing` are admitted only while its owner still
+    forwards work under that ID. After forwarding returns, close lock admission
+    and copy the participant list without yielding, before sending participant
+    commits. Holding the owner's execution guard while awaiting acknowledgements
+    does not admit more locks or participants (implemented in PR 3, #350).
   - `Commit` for `Aborted` returns `CommitResponse { success: false }` without
     forwarding. The entry stays `Aborted` until its `ForwardAbort` completes
     *and* `active_execs == 0`, then is removed. Both are needed: with no

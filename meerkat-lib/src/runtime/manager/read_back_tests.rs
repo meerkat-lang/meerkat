@@ -3274,11 +3274,14 @@ async fn non_active_participant_refuses_reads_and_actions() {
 /// The owner of `r`, whose `y` reads `s.x`, locks `s.x` at the updating node
 /// when locking `r.y`: once for the update's lock group and again, under the
 /// same ID, when applying the forwarded code. By then the updating node is
-/// committing and must grant the lock it already holds, as before #350
+/// committing and must grant the lock it already holds, as before #350. Once
+/// commit recipients are fixed, neither reuse nor new reservations may join.
 #[tokio::test]
-async fn forwarded_update_relocks_inputs_at_the_committing_originator() {
+async fn forwarded_update_closes_lock_admission_before_committing_participants() {
     let (mut manager, address) = node_with("service s { var x = 0; }").await;
     let (mut peer, peer_addr) = listening().await;
+    let (mut late, late_addr) = node("late").await;
+    import(&mut manager, "late", &late_addr);
     let s = manager.interner.insert("s");
     let x = manager.interner.insert("x");
     import(&mut manager, "r", &peer_addr);
@@ -3288,19 +3291,20 @@ async fn forwarded_update_relocks_inputs_at_the_committing_originator() {
     manager.unified_ast = declared;
     let update = parse_string("update r { pub def y = 1; }", &mut manager.interner).unwrap();
     let mut update = crate::runtime::update::Transaction::new(update);
-    let lock_input = |request_id, txn_id: &TxnId| MeerkatMessage::LockRequest {
-        request_id,
-        txn_id: txn_id.clone(),
-        services: HashMap::from([(
-            "s".into(),
-            LockGroup {
-                service_level_lock: false,
-                reads: HashSet::from(["x".into()]),
-                writes: HashSet::new(),
-            },
-        )]),
-        reply_to: peer_addr.0.clone(),
-    };
+    let lock_input =
+        |request_id, txn_id: &TxnId, service: &str, member: &str| MeerkatMessage::LockRequest {
+            request_id,
+            txn_id: txn_id.clone(),
+            services: HashMap::from([(
+                service.into(),
+                LockGroup {
+                    service_level_lock: false,
+                    reads: HashSet::from([member.into()]),
+                    writes: HashSet::new(),
+                },
+            )]),
+            reply_to: peer_addr.0.clone(),
+        };
     let script = async {
         let MeerkatMessage::LockRequest {
             request_id, txn_id, ..
@@ -3308,7 +3312,7 @@ async fn forwarded_update_relocks_inputs_at_the_committing_originator() {
         else {
             panic!("expected the lock group's request for `r`");
         };
-        send(&mut peer, &address.0, lock_input(9910, &txn_id)).await;
+        send(&mut peer, &address.0, lock_input(9910, &txn_id, "s", "x")).await;
         assert!(matches!(
             receive(&mut peer).await,
             MeerkatMessage::LockResponse {
@@ -3332,7 +3336,7 @@ async fn forwarded_update_relocks_inputs_at_the_committing_originator() {
         else {
             panic!("expected the forwarded update");
         };
-        send(&mut peer, &address.0, lock_input(9911, &txn_id)).await;
+        send(&mut peer, &address.0, lock_input(9911, &txn_id, "s", "x")).await;
         let reply = receive(&mut peer).await;
         assert!(
             matches!(
@@ -3357,6 +3361,16 @@ async fn forwarded_update_relocks_inputs_at_the_committing_originator() {
         let MeerkatMessage::Commit { request_id, .. } = receive(&mut peer).await else {
             panic!("expected the participant commit");
         };
+        // The originator still holds its execution guard here. It must
+        // refuse both reuse and a new peer that would miss the commit list.
+        for (id, service) in [(9912, "late"), (9913, "s")] {
+            send(&mut peer, &address.0, lock_input(id, &txn_id, service, "x")).await;
+            assert!(matches!(
+                receive(&mut peer).await,
+                MeerkatMessage::LockResponse { request_id, success: false, .. }
+                    if request_id == id
+            ));
+        }
         send(
             &mut peer,
             &address.0,
@@ -3373,12 +3387,20 @@ async fn forwarded_update_relocks_inputs_at_the_committing_originator() {
         tokio::select! {
             result = update.apply(&mut manager) => result,
             _ = script => unreachable!(),
+            _ = serve(&mut late) => unreachable!(),
         }
     })
     .await
     .unwrap();
     assert!(result.is_ok(), "{result:?}");
     assert!(manager.txns.is_empty());
+    assert!(late.txns.is_empty());
+    let late_service = late.interner.insert("late");
+    let late_x = late.interner.insert("x");
+    assert!(matches!(
+        late.services[&late_service].vars[&late_x].lock,
+        VarLock::Unlocked
+    ));
     assert!(matches!(
         manager.services[&s].vars[&x].lock,
         VarLock::Unlocked

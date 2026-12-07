@@ -4480,7 +4480,15 @@ impl Manager {
         tid: &TxnId,
         clock: &VClock,
     ) -> Option<EvalError> {
-        let participants: Vec<_> = self.txn(tid).participants.iter().cloned().collect();
+        // Forwarded updates may have added reservations while their owner
+        // awaited replies. Close admission and snapshot their recipients
+        // without yielding, before sending any commit requests.
+        let entry = self
+            .txns
+            .get_mut(tid)
+            .expect("transaction entry must exist");
+        entry.participants_frozen = true;
+        let participants: Vec<_> = entry.txn.participants.iter().cloned().collect();
         let mut first_error = None;
         for addr in participants {
             if let Err(e) = self.send_commit(addr.clone(), tid, clock).await {

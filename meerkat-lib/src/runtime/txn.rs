@@ -427,6 +427,10 @@ pub struct TxnEntry {
     /// as granted. A request still waiting may have acquired one of them;
     /// if it then fails, it must leave them for the transaction's owner.
     pub(crate) adopted: HashSet<WaitKey>,
+    /// Set before copying the commit recipients. No lock callback may add
+    /// reservations or participants after that boundary, even if its owner
+    /// is still executing while it waits for commit acknowledgements.
+    pub(crate) participants_frozen: bool,
 }
 
 impl TxnEntry {
@@ -436,6 +440,7 @@ impl TxnEntry {
             state: TxnState::Active,
             active_execs: Rc::default(),
             adopted: HashSet::new(),
+            participants_frozen: false,
         }
     }
 
@@ -450,11 +455,14 @@ impl TxnEntry {
     }
 
     /// Whether a lock request may join: while active, or while its owner
-    /// still runs the commit, during which an update forwards its code under
-    /// this ID and the owners lock what they already reserved. Not once a
-    /// participant's commit was decided elsewhere, or after an abort.
+    /// still forwards work under this ID, before freezing the commit recipients.
+    /// Forwarded updates can re-lock their inputs during that phase. An idle
+    /// participant's commit and an aborted transaction admit no lock requests.
     pub fn accepts_locks(&self) -> bool {
-        self.accepts_work() || (self.state == TxnState::Committing && self.active_execs() > 0)
+        self.accepts_work()
+            || (self.state == TxnState::Committing
+                && !self.participants_frozen
+                && self.active_execs() > 0)
     }
 
     /// Whether an execution is running before commit, or forwarding aborts.

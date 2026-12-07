@@ -62,11 +62,18 @@ an older transaction no longer gives up under contention.
   per event, so a slow server action does not freeze unrelated controls while
   wait-die serializes conflicting state. Sessionful commands (`Statements`,
   `Input`, `Watch`, `Declaration`, `Imports`) serialize per session FIFO.
+- Each transaction has one sequential execution chain, including nested remote
+  calls and callbacks. Independent commands, including concurrent browser
+  actions, start distinct transactions; parallel branches sharing a `TxnId` are
+  outside #213. Audit the supported entry points and test this invariant before
+  enabling read-backs; do not infer it just from the transaction table.
 - Cyclic commits (#302) use immediate acknowledgement on already-`Committing`
   transactions (Option A): when `Commit` arrives for a transaction already in
   `Committing` (or already completed/absent), reply
   `CommitResponse { success: true }` immediately without re-forwarding; never
-  commit or early-ack an `Active` execution. This is required in PR 4c because
+  commit or early-ack an `Active` entry with `active_execs > 0`. An idle
+  `Active` participant (`active_execs == 0`) starts its normal commit. This is
+  required in PR 4c because
   PR 5's read-backs (`A -> B -> A`) create 2-node participant cycles.
 - A `Commit` for an `Aborted` transaction is refused with
   `CommitResponse { success: false }`, and an `Aborted` entry is kept until its
@@ -122,7 +129,9 @@ each shaped as `with`, then await, then `with` again: `rpc`, `read`,
   await, happen outside any borrow.
 
 **One transaction table**, `Manager.txns: HashMap<TxnId, TxnEntry>`, with
-`state: Active | Committing | Aborted`. Executions hold only a `TxnId` and
+`state: Active | Committing | Aborted`. `Active` includes both executing work
+and an idle participant holding its writes and locks for the decision;
+`active_execs` distinguishes them. Executions hold only a `TxnId` and
 re-check the entry through `txn_mut(tid)` after every await. It replaces
 `pending_txns`, `RunningTransactions`, `Registration`, `RunningTransaction` and
 the rest of `running.rs`. The entry retains the transaction's shared writes,
@@ -134,8 +143,15 @@ that entry; PR 5 also enables read-backs. Computation frames have explicit
 execution ownership: each execution accumulates its own def read receipts on
 `EvalContext::Txn` (so concurrent or nested executions of the same `TxnId`
 cannot record reads into or pop another execution's frame), while `TxnEntry`
-tracks only a keyed set of in-progress defs for same-transaction cycle
-detection, removed on every exit.
+tracks a keyed set of in-progress defs, removed on every exit. This set is
+valid under the single-chain invariant: re-entering an unfinished def from a
+nested dependency is a cycle, not an independent overlapping computation.
+Different transactions have separate sets. Audit interpreter calls, network
+request dispatch and embedding entry points before PR 5 relies on this rule.
+Do not add general same-transaction parallelism or make a recursive read wait
+for its own unfinished computation. If an existing supported entry point can
+fork independent branches under one ID, resolve that mismatch before enabling
+read-backs; a keyed set alone would then be insufficient.
 
 **The runtime loop** owns the handle and the inbox, which moves out of
 `Manager`. On native targets, `Runtime` splits its `LocalSet` from its inner
@@ -346,13 +362,22 @@ interleaving tests.
   - `Commit` for `Aborted` returns `CommitResponse { success: false }` without
     forwarding. The entry stays `Aborted` until its `ForwardAbort` completes,
     then is removed.
-  - `Commit` for `Active` (an execution is still running/suspended) is
-    rejected; never install a partial execution.
+  - `Commit` for `Active` with `active_execs == 0` starts the normal participant
+    commit: this is the first decision for a participant whose work finished
+    and whose writes and locks remain held. Enter `Committing` and install
+    validated local writes without yielding before forwarding the commit.
+  - `Commit` for `Active` with `active_execs > 0` is rejected; never install
+    a partial execution. An originator's own commit boundary must likewise
+    establish that its execution work is finished before entering `Committing`.
   - `Abort` for `Active` marks `Aborted`, wakes RPC and lock waits, releases
     local locks synchronously, takes `participants` for runtime-owned
     `ForwardAbort`, and acknowledges immediately (breaking abort cycles and
     preserving `abort_ack_precedes_cleanup_while_child_is_parked`). `Abort` for
     `Aborted` or absent acknowledges immediately without duplicate forwarding.
+  - `Abort` for `Committing` acknowledges receipt without changing the state,
+    releasing locks, cancelling the commit owner or starting abort forwarding.
+    The commit decision cannot be undone; its owner finishes the existing
+    commit/cleanup path. This acknowledgement is not a promise of rollback.
 - **RPCs** await `ReplyWait::reply()` with the `Manager` released and with a
   transaction-abort notification able to wake the wait. Keep read-back rejection
   until PR 5 removes replay: rollback of an outer participant could otherwise
@@ -367,7 +392,14 @@ interleaving tests.
   per-statement output, updates `Session.env`, and runs `check_watches` using
   the session's committed `env`. This keeps per-statement watch output and
   closes the gap in which deliveries handled inside the RPC pump triggered no
-  watch check. A local update's first-value wait awaits a oneshot that
+  watch check. A sessionful command awaits a driver acknowledgement of each
+  statement-boundary notification before starting its next statement. The
+  driver updates bindings, publishes output and checks watches before sending
+  that acknowledgement, including after a failed statement. Merely enqueueing
+  notifications lets a task execute `x = 1; x = 2` before either check runs,
+  losing the first observation. This orders the command's own statements; it
+  does not lock watches or promise a complete trace of concurrent transactions.
+  A local update's first-value wait awaits a oneshot that
   `complete_code_updates` completes.
 - **Admission cancellation cleanup.** Wire PR 4b's `(peer, request_id)`
   admissions into spawned update tasks with a `Drop` guard (run outside any
@@ -442,10 +474,14 @@ interleaving tests.
     now blocks on a *different* key `B`, move the waiter from `waiters[A]` to
     `waiters[B]` so releasing `B` wakes it, and continue processing `waiters[A]`
     in oldest-first order.
-  - When an older waiter remains blocked on the *same* key `A`, stop granting
-    to younger waiters on `A` so no one jumps ahead — but do **not** let that
-    stop suppress the Wait-Die `Die` sweep for younger waiters that are now
-    younger than a holder of `A`.
+  - If an older waiter remains blocked on the same key, continue examining
+    the remaining waiters in age order. Grant oldest first among requests that
+    can currently acquire their lock; do not introduce a FIFO dependency on a
+    queued request. In particular, a holder's now-grantable read-to-write
+    upgrade must proceed even when an older writer is waiting for that holder
+    to release. The older writer still waits only on a younger holder, as
+    wait-die permits. Continue the `Die` checks against actual holders as well.
+    Writer-starvation policy remains #345's work.
   - Abort, doom and shutdown remove a waiter and send it an error.
 - Originators, participants and lock groups, including updates, wait with their
   locks held. The die retry is wait-die itself and stays, with its existing cap.
@@ -499,14 +535,16 @@ These apply from PR 4c on, and reviewers should check each await against them.
    back installed writes; the runtime drives commit and its cleanup to an outcome.
    Existing commit-phase failure limitations remain #191's responsibility.
 6. Define the transaction-state/message transition table in PR 4c before
-   enabling concurrent commit handlers: an `Active` execution must not be
-   committed out from under its outstanding work; repeated commit/abort
-   messages must not start duplicate forwarding or resurrect a finished
+   enabling concurrent commit handlers: an idle `Active` participant starts
+   commit, but one with outstanding executions must not be committed out from
+   under its work; repeated commit/abort messages must not start duplicate
+   forwarding or resurrect a finished
    execution. Resolve #302's cyclic participant graph in PR 4c with Option A:
    `Commit` on an already `Committing` (or absent) transaction replies
    `CommitResponse { success: true }` immediately without re-forwarding,
    accepting existing `#191` cross-branch commit-failure limitations. `Commit`
-   on an `Aborted` transaction is refused.
+   on an `Aborted` transaction is refused. `Abort` on `Committing` acknowledges
+   receipt while leaving the commit owner and decision intact.
 7. Preserve task 07's downward-commit ordering and locks for transactional reads
    through propagation/release. Reactive evaluation consumes compatible pairs
    without reacquiring locks; watches may observe intermediate stored values.
@@ -530,14 +568,20 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
   then waiting on a lock: the callback's write survives and the composed effect
   occurs exactly once. Also cover a failed callback preserving the outer
   execution's entry until the outer execution cleans up, plus nested def
-  computation and per-execution frame cleanup.
+  computation and per-execution frame cleanup. Establish the single-chain
+  invariant at supported entry points: independent commands use distinct IDs;
+  an acyclic nested callback succeeds; a same-chain def dependency cycle reports
+  an error without waiting on itself; independent transactions computing the
+  same def do not interfere.
 - **Abort of a suspended participant.** Acknowledged at once; local locks
   release immediately; the task wakes with an error; cleanup and `ForwardAbort`
   happen exactly once; no reply is sent afterwards.
 - **Commit while an execution for the same id is still running or suspended.**
   Assert the transition policy above, including duplicate messages, rejection
-  of `Commit` on `Active`, refusal of `Commit` on `Aborted`, a diamond whose
-  second `Commit` reaches an already-committed participant, and #302's cyclic
+  of `Commit` on `Active` with outstanding executions, successful first commit
+  of an idle `Active` participant, refusal of `Commit` on `Aborted`, `Abort`
+  during `Committing` preserving installed writes and completing cleanup, a
+  diamond whose second `Commit` reaches an already-committed participant, and #302's cyclic
   forwarding reproduction (`A <-> B` and 3-node cycles) succeeding under
   Option A; never install a partial active execution.
 - **Lock grants.** A release and a registration in the same turn; three waiters
@@ -545,7 +589,10 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
   waiters queued behind it; a newly arriving older reader on a `ReadLocked` key
   sends `Die` to a younger queued writer; a `Service` waiter blocked on a
   second member key moves to that key's queue and wakes when it releases; a
-  doomed waiter is removed from the queue.
+  doomed waiter is removed from the queue. Include the upgrade schedule with
+  ages `T1 < T2 < T3`: T2 and T3 hold reads, T1 queues for a write, T2 queues
+  an upgrade, then T3 releases. T2 upgrades and completes; T1 then progresses.
+  This must not deadlock behind the older queued writer.
 - **Concurrent updates and service creation.** Two concurrent updates to
   disjoint services (and an update interleaved with `create_service`) preserve
   both services' `unified_ast` entries and `defs`, and release locks only via
@@ -557,8 +604,10 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
 - **Watches and browser concurrency.** A delivery arriving while a session's
   command is suspended evaluates watches using the session's committed `env`
   (not empty); per-statement commits publish output and check watches at
-  statement boundaries; two concurrent `Command::Action` submissions proceed
-  without head-of-line blocking each other.
+  statement boundaries. Two immediately completing local statements setting
+  `x = 1` then `x = 2` produce both watch observations before the final prompt,
+  even when neither statement waits on a network request. Two concurrent
+  `Command::Action` submissions proceed without head-of-line blocking each other.
 - **Between local install and propagation**, across `commit_participants`,
   another task runs. Transactional readers respect the held locks; propagation
   still consumes compatible pairs without RPCs or lock acquisition. A watch
@@ -574,12 +623,13 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
 
 ## Verification
 
-For every PR, the checks in `.github/workflows/ci.yml`: formatting, Clippy
-with `-D warnings`, the wasm check of `meerkat-lib` (and
-`cargo check -p meerkat-wasm --target wasm32-unknown-unknown`), all workspace
-tests with the `multiple_message` exclusion, and CLI `--help`; then
-`cargo build -p meerkat` and `python3 scripts/test_mkn.py`. Check #244 and
-#313 before attributing a flaky failure to the change.
+For every PR, run the checks in `.github/workflows/ci.yml`: formatting, Clippy
+with `-D warnings`, the wasm check of `meerkat-lib`, all workspace tests with
+the `multiple_message` exclusion, and CLI `--help`; then
+`cargo build -p meerkat` and `python3 scripts/test_mkn.py`.
+Separately, run `cargo check -p meerkat-wasm --target wasm32-unknown-unknown`:
+CI does not currently check that crate. Check #244 and #313 before attributing
+a flaky failure to the change.
 
 For PRs 4c and 5, also the interleaving tests above, the CLI test
 `interactive_server_serves_peers_while_a_line_is_incomplete`, and #320's

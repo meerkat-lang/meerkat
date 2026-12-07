@@ -260,10 +260,15 @@ boundary in [code-updates.md](code-updates.md)); tracking and cleaning up
 suspended executions is part of step 4. Code updates wait on contention like
 actions. Browser UI actions (`Command::Action`) run concurrently per event so a
 slow server action does not freeze unrelated controls, while sessionful commands
-serialize per session. Successful read-backs land with removal of participant
-replay, so an outer rollback cannot erase a callback's writes and then skip the
-call that produced them. Explicit command cancellation (#344) and wait-die
-writer-starvation fairness (#345) are tracked as follow-ons. The
+serialize per session. Each transaction retains one sequential execution chain
+with nested callbacks; independent commands use distinct transaction IDs.
+General parallel branches under one transaction ID are outside step 4. Verify
+this invariant before relying on a transaction's keyed def-cycle markers.
+Successful read-backs land with removal of participant replay, so an outer
+rollback cannot erase a callback's writes and then skip the call that produced
+them. Lock waiters are examined oldest first among grantable requests; a queued
+writer must not prevent its blocking reader from completing a grantable upgrade.
+Explicit command cancellation (#344) and wait-die writer-starvation fairness (#345) are tracked as follow-ons. The
 [implementation plan](../plan/suspendable-execution-plan.md) gives the PR
 boundaries and required interleaving tests.
 

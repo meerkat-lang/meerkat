@@ -283,7 +283,7 @@ impl Transaction {
         // The staged values and declarations were installed without
         // yielding; their checked graphs are still the ones to install
         manager.install_graphs(graphs);
-        manager.retry_deferred_deliveries().await;
+        manager.retry_deferred_deliveries();
         // The service lock guarded the structural change: with the
         // declarations and graphs installed it is released here,
         // before the remote owners are told, so a reader of another
@@ -302,13 +302,13 @@ impl Transaction {
                         Decl::VarDecl {
                             name: decl_name, ..
                         } => {
-                            manager.propagate(*svc_name, *decl_name).await;
+                            manager.propagate(*svc_name, *decl_name);
                         }
                         Decl::DefDecl {
                             name: decl_name, ..
                         } => {
-                            if manager.recompute_def(*svc_name, *decl_name).await {
-                                manager.propagate(*svc_name, *decl_name).await;
+                            if manager.recompute_def(*svc_name, *decl_name) {
+                                manager.propagate(*svc_name, *decl_name);
                             }
                         }
                         Decl::TableDecl { .. } => {}

@@ -1383,9 +1383,9 @@ async fn watch_recovery_reports_the_same_value_and_later_errors() {
             .vars
             .remove(&x)
             .unwrap();
-        runtime.check_watches().await;
+        runtime.check_watches();
         assert!(matches!(outputs.try_recv().unwrap(), Output::Error(_)));
-        runtime.check_watches().await;
+        runtime.check_watches();
         assert!(
             outputs.try_recv().is_err(),
             "unchanged errors are suppressed"
@@ -1397,12 +1397,12 @@ async fn watch_recovery_reports_the_same_value_and_later_errors() {
             .unwrap()
             .vars
             .insert(x, value);
-        runtime.check_watches().await;
+        runtime.check_watches();
         assert!(
             matches!(outputs.try_recv().unwrap(), Output::Line(_)),
             "same value recovered"
         );
-        runtime.check_watches().await;
+        runtime.check_watches();
         assert!(outputs.try_recv().is_err());
     }
 }
@@ -1445,9 +1445,7 @@ async fn direct_remote_watch_is_rejected_before_lookup() {
         func: Box::new(Expr::Variable { name: f }),
         args: vec![],
     };
-    let refused = tokio::time::timeout(Duration::from_secs(1), runtime.watch(0, call))
-        .await
-        .expect("a remote read in a watch must fail before any lookup");
+    let refused = runtime.watch(0, call);
     assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
     assert!(runtime.sessions[&0].watches.is_empty());
     // A lexical record with the same name is not a remote service read.
@@ -1465,7 +1463,6 @@ async fn direct_remote_watch_is_rejected_before_lookup() {
                 member_name: x,
             }
         )
-        .await
         .unwrap()
         .contains("current value: 7"));
 }
@@ -1581,4 +1578,66 @@ async fn repl_and_watch_resolve_record_field_names() {
         lines.contains(&"[{id: 1, title: \"fix lamp\"}]".to_string()),
         "{lines:?}"
     );
+}
+
+#[tokio::test]
+async fn watch_is_nonblocking_local_and_rejects_remote_in_helpers() {
+    let mut runtime = Runtime::new(Manager::default()).with_import_urls(HashMap::from([(
+        "remote".into(),
+        "/ip4/127.0.0.1/tcp/1/remote".into(),
+    )]));
+    let _outputs = runtime.attach(0);
+    runtime
+        .execute(
+            0,
+            Command::Input("import remote\nservice s { var x = 42; }\n".into()),
+        )
+        .await
+        .unwrap();
+
+    // Hold a foreign write lock on s.x: watches observe stored local values
+    // without acquiring locks.
+    let s = runtime.manager.interner.insert("s");
+    let x = runtime.manager.interner.insert("x");
+    let remote = runtime.manager.interner.insert("remote");
+    let k = runtime.manager.interner.insert("k");
+    let blocker = crate::runtime::txn::TxnId {
+        timestamp: 1,
+        node_id: 1,
+        iteration: 0,
+    };
+    runtime
+        .manager
+        .services
+        .get_mut(&s)
+        .unwrap()
+        .vars
+        .get_mut(&x)
+        .unwrap()
+        .lock = crate::runtime::txn::VarLock::WriteLocked(blocker);
+
+    let line = runtime
+        .watch(
+            0,
+            Expr::ServiceAccess {
+                service: s,
+                member: x,
+            },
+        )
+        .unwrap();
+    assert!(line.contains("current value: 42"), "{line}");
+
+    // A remote read nested inside a record tuple is rejected synchronously (#317).
+    let remote_in_tuple = Expr::Tuple {
+        val: vec![Expr::KeyVal {
+            name: k,
+            value: Box::new(Expr::ServiceAccess {
+                service: remote,
+                member: x,
+            }),
+        }],
+    };
+    let refused = runtime.watch(0, remote_in_tuple);
+    assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
+    assert_eq!(runtime.sessions[&0].watches.len(), 1);
 }

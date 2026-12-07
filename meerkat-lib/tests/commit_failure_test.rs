@@ -19,7 +19,9 @@ use meerkat_lib::net::{
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Stmt, Value};
 use meerkat_lib::runtime::manager::ParkedRequest;
 use meerkat_lib::runtime::parser::parse_string;
-use meerkat_lib::runtime::txn::{BufferedWrite, Transaction, TxnId, VClock, VarLock, WaitKey};
+use meerkat_lib::runtime::txn::{
+    BufferedWrite, Transaction, TxnEntry, TxnId, VClock, VarLock, WaitKey,
+};
 use meerkat_lib::runtime::{Interner, Manager, Node, Symbol};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -253,7 +255,7 @@ fn hold_participant_txn(
         .insert(key.clone(), BufferedWrite::Set(Value::Int { val: 1 }));
     txn.participants
         .extend(participants.iter().map(|a| (*a).clone()));
-    m.pending_txns.insert(tid.clone(), txn);
+    m.txns.insert(tid.clone(), TxnEntry::new(txn));
     (tid, key)
 }
 

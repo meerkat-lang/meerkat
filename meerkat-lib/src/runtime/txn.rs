@@ -306,13 +306,11 @@ impl BufferedWrite {
     }
 }
 
-/// Per-transaction state represented by `Transaction`
+/// Per-transaction state held inside a `TxnEntry` in `Manager::txns`.
 ///
-/// Owned by the code executing a transaction and passed around
-/// during execution rather than stored on the `Manager`
-///
-/// A single `Manager` may eventually run multiple transactions
-/// concurrently, so transaction state must not live on the `Manager`
+/// Multiple transactions may live concurrently in `Manager::txns`, keyed by
+/// `TxnId`, and executions reference their transaction by `TxnId` rather than
+/// taking it out of the table.
 #[derive(Debug)]
 pub struct Transaction {
     /// Globally unique transaction identifier
@@ -397,6 +395,54 @@ impl Transaction {
             composed_seq: 0,
             computing: Vec::new(),
         }
+    }
+}
+
+/// Lifecycle state of an entry in `Manager::txns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnState {
+    /// Active: either executing (`active_execs > 0`) or an idle participant
+    /// holding its writes and locks until `Commit` or `Abort` (`active_execs == 0`).
+    Active,
+    /// Committing: local writes are being installed and participants committed.
+    /// Late `Abort`s do not doom or roll back a committing transaction.
+    Committing,
+    /// Aborted: doomed while running, or actively forwarding aborts.
+    /// Rejects new lock requests and prevents commit or parking.
+    Aborted,
+}
+
+/// One entry in `Manager::txns`, combining the transaction's state, buffered
+/// work, and active-execution counter.
+#[derive(Debug)]
+pub struct TxnEntry {
+    pub txn: Transaction,
+    pub state: TxnState,
+    /// Number of active executions currently operating on this transaction on
+    /// this node (including nested `LockRequest`s and abort forwarding).
+    pub active_execs: usize,
+}
+
+impl TxnEntry {
+    pub fn new(txn: Transaction) -> Self {
+        Self {
+            txn,
+            state: TxnState::Active,
+            active_execs: 0,
+        }
+    }
+}
+
+impl std::ops::Deref for TxnEntry {
+    type Target = Transaction;
+    fn deref(&self) -> &Transaction {
+        &self.txn
+    }
+}
+
+impl std::ops::DerefMut for TxnEntry {
+    fn deref_mut(&mut self) -> &mut Transaction {
+        &mut self.txn
     }
 }
 

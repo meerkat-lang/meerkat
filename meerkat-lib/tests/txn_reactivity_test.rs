@@ -10,7 +10,7 @@ use meerkat_lib::runtime::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use meerkat_lib::runtime::interpreter::EvalError;
 use meerkat_lib::runtime::manager::InputState;
 use meerkat_lib::runtime::parser::parse_string;
-use meerkat_lib::runtime::txn::{Transaction, TxnId, VClock, VarLock};
+use meerkat_lib::runtime::txn::{Transaction, TxnEntry, TxnId, VClock, VarLock};
 use meerkat_lib::runtime::{Interner, Manager, Node};
 use std::collections::{HashMap, HashSet};
 
@@ -658,7 +658,7 @@ async fn test_recompute_in_txn_read_locks_same_service_dependencies() {
     .expect("the write, and the read of `y` that recomputes it, must succeed");
 
     assert!(
-        m.pending_txns
+        m.txns
             .get(&older)
             .expect("the participant transaction is held until commit")
             .locked
@@ -937,7 +937,7 @@ async fn test_participant_read_of_a_def_locks_its_inputs() {
     assert_eq!(sources, Some(HashSet::from([(s, x), (s, b)])));
     let sid = m.service_net_id_for_name(s);
     for member in [x, b, y] {
-        assert!(m.pending_txns[&tid].locked.contains(&(sid.clone(), member)));
+        assert!(m.txns[&tid].locked.contains(&(sid.clone(), member)));
     }
     m.abort_participant(&tid).await;
     for member in [x, b, y] {
@@ -1136,13 +1136,15 @@ async fn test_memoised_def_is_not_computed_again() {
     )
     .await;
     let [rmt, q, z] = ["rmt", "q", "z"].map(|n| m.interner.insert(n));
-    let mut txn = Transaction::new(TxnId::new(m.node_id));
-    let first = m.lookup(z, q, Some(&mut txn)).await.unwrap();
+    let tid = TxnId::new(m.node_id);
+    m.txns
+        .insert(tid.clone(), TxnEntry::new(Transaction::new(tid.clone())));
+    let first = m.lookup(z, q, Some(&tid)).await.unwrap();
     m.remote_services.insert(
         rmt,
         meerkat_lib::net::Address::new("/ip4/127.0.0.1/tcp/1/p2p/12D3KooWTest"),
     );
-    let second = m.lookup(z, q, Some(&mut txn)).await.unwrap();
+    let second = m.lookup(z, q, Some(&tid)).await.unwrap();
     assert_eq!(
         (first, second),
         (Value::Int { val: 101 }, Value::Int { val: 101 })

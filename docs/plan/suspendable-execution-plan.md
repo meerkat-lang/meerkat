@@ -1,8 +1,8 @@
 # Implementation plan: suspendable execution (#213)
 
-Status: PR 1 (#346) merged; PR 2 (synchronous reactive path) implemented;
-PRs 3, 4a–4c and 5 remain. Originally drafted 2026-12-06 after #28 completed
-with slice F (#335).
+Status: PR 1 (#346) and PR 2 (#347) merged; PR 3 (one transaction table)
+implemented; PRs 4a–4c and 5 remain. Originally drafted 2026-12-06 after #28
+completed with slice F (#335).
 
 The design is [Suspendable execution](../design/suspendable-execution.md),
 step 4. This plan records the target architecture, the order of work as seven

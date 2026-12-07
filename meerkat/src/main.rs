@@ -1299,7 +1299,7 @@ mod tests {
     /// read of `foo.x` that killed it.
     #[tokio::test]
     async fn test_terminal_participant_lookup_wakes_parked_requests() {
-        use meerkat_lib::runtime::txn::{Transaction, VarLock};
+        use meerkat_lib::runtime::txn::{Transaction, TxnEntry, VarLock};
 
         let mut manager = manager_from("service foo { var x = 0; var y = 0; }").await;
         let foo = manager.interner.insert("foo");
@@ -1321,7 +1321,7 @@ mod tests {
         vars.get_mut(&y).unwrap().lock = VarLock::WriteLocked(mine.clone());
         let mut txn = Transaction::new(mine.clone());
         txn.locked.insert((foo_sid.clone(), y));
-        manager.pending_txns.insert(mine.clone(), txn);
+        manager.txns.insert(mine.clone(), TxnEntry::new(txn));
 
         let key = WaitKey::Member(foo_sid, y);
         let parked = parked_lookup(&manager, foo, y);

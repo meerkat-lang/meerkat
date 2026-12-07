@@ -375,7 +375,12 @@ interleaving tests.
   handlers:
   - `Commit` for `Committing` or absent/already-committed returns
     `CommitResponse { success: true }` immediately without re-forwarding,
-    breaking cycles (`A <-> B`, `A -> B -> C -> A`, diamonds).
+    breaking cycles (`A <-> B`, `A -> B -> C -> A`, diamonds). One such cycle
+    exists before PR 4c: an update's forwarded code reaches back to its
+    originator. The owner of the updated service locks the inputs of the def
+    it replaces at the originator, so it commits the originator as a
+    participant. Today the RPC pump defers that `Commit` until the forwarding
+    returns, so both wait out the owner's reply timeout.
   - `Commit` for `Aborted` returns `CommitResponse { success: false }` without
     forwarding. The entry stays `Aborted` until its `ForwardAbort` completes
     *and* `active_execs == 0`, then is removed. Both are needed: with no
@@ -387,11 +392,6 @@ interleaving tests.
     commit: this is the first decision for a participant whose work finished
     and whose writes and locks remain held. Enter `Committing` and install
     validated local writes without yielding before forwarding the commit.
-  - `Commit` for `Committing` from a node the transaction's own forwarded work
-    reached: the owner of a service an update changes locked its inputs at the
-    originator, so it commits the originator as a participant. Today the RPC
-    pump defers that `Commit` until the forwarding returns, and both wait for
-    the owner's reply timeout. Answer it without a second commit.
   - `Commit` for `Active` with `active_execs > 0` is rejected; never install
     a partial execution. An originator's own commit boundary must likewise
     establish that its execution work is finished before entering `Committing`.
@@ -625,7 +625,9 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
   during `Committing` preserving installed writes and completing cleanup, a
   diamond whose second `Commit` reaches an already-committed participant, and #302's cyclic
   forwarding reproduction (`A <-> B` and 3-node cycles) succeeding under
-  Option A; never install a partial active execution.
+  Option A; never install a partial active execution. Include the update
+  cycle with two real nodes: B's `r.y` reads A's `s.x`, and A updates `r`.
+  The update completes well within the reply timeout.
 - **Lock grants.** A release and a registration in the same turn; three waiters
   woken oldest first; an older waiter granted a key sends `Die` to younger
   waiters queued behind it; a newly arriving older reader on a `ReadLocked` key

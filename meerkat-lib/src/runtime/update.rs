@@ -290,11 +290,12 @@ impl Transaction {
             .collect();
         let graphs = manager.graphs_of(&self.ast, services, &staged);
         manager.check_graphs(&graphs)?;
+        // `commit` is synchronous and only errors before mutating local state,
+        // so entering `Committing` afterwards lets `apply` abort participants
+        // once on pre-commit failure without sending duplicate `Abort`s.
+        manager.check_txn(tid)?;
+        self.commit(manager, tid)?;
         manager.begin_commit_txn(tid)?;
-        if let Err(e) = self.commit(manager, tid) {
-            manager.abort_participants(tid).await;
-            return Err(e);
-        }
 
         let updated_services: Vec<_> = declared(&self.updates).collect();
         // The staged values and declarations were installed without

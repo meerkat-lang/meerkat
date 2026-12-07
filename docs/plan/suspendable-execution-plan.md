@@ -29,7 +29,9 @@ but kept scaffolding that exists only because execution cannot suspend:
 
 The goals are those of the design: a node stays responsive while its actions
 wait for replies, a park becomes a wait on a lock grant with the locks kept, and
-an older transaction no longer gives up under contention.
+an older transaction waits under contention instead of giving up. Waiting is
+not yet bounded: a steady stream of younger readers can keep an older writer
+waiting, and fairness that bounds it is #345.
 
 ## Maintainer decisions
 
@@ -77,8 +79,8 @@ an older transaction no longer gives up under contention.
   PR 5's read-backs (`A -> B -> A`) create 2-node participant cycles.
 - A `Commit` for an `Aborted` transaction is refused with
   `CommitResponse { success: false }`, and an `Aborted` entry is kept until its
-  abort forwarding finishes, so a commit racing an abort is reported rather than
-  acknowledged. An absent transaction still answers success, as today: a
+  abort forwarding finishes and no execution of it remains (`active_execs ==
+  0`), so a commit racing an abort is reported rather than acknowledged. An absent transaction still answers success, as today: a
   diamond (`A -> B -> D`, `A -> C -> D`) delivers a second `Commit` to `D` after
   `D` has committed and removed its entry. Absent therefore cannot distinguish
   "already committed" from "aborted and removed" or "lost in a restart";
@@ -360,8 +362,12 @@ interleaving tests.
     `CommitResponse { success: true }` immediately without re-forwarding,
     breaking cycles (`A <-> B`, `A -> B -> C -> A`, diamonds).
   - `Commit` for `Aborted` returns `CommitResponse { success: false }` without
-    forwarding. The entry stays `Aborted` until its `ForwardAbort` completes,
-    then is removed.
+    forwarding. The entry stays `Aborted` until its `ForwardAbort` completes
+    *and* `active_execs == 0`, then is removed. Both are needed: with no
+    participants, forwarding finishes at once, and removing the entry while a
+    local task is still unwinding from its wait would let that task find no
+    entry rather than `Aborted`, and would turn a racing `Commit` into
+    "absent", answered with success.
   - `Commit` for `Active` with `active_execs == 0` starts the normal participant
     commit: this is the first decision for a participant whose work finished
     and whose writes and locks remain held. Enter `Committing` and install
@@ -377,7 +383,11 @@ interleaving tests.
   - `Abort` for `Committing` acknowledges receipt without changing the state,
     releasing locks, cancelling the commit owner or starting abort forwarding.
     The commit decision cannot be undone; its owner finishes the existing
-    commit/cleanup path. This acknowledgement is not a promise of rollback.
+    commit/cleanup path. This acknowledgement is not a promise of rollback,
+    but the sender cannot tell: `AbortResponse` has no way to report a failed
+    or refused abort (#54). Only lost messages or bugs send an abort to a
+    committing participant, so the plan accepts this until #54 changes the
+    wire format.
 - **RPCs** await `ReplyWait::reply()` with the `Manager` released and with a
   transaction-abort notification able to wake the wait. Keep read-back rejection
   until PR 5 removes replay: rollback of an outer participant could otherwise
@@ -543,8 +553,10 @@ These apply from PR 4c on, and reviewers should check each await against them.
    `Commit` on an already `Committing` (or absent) transaction replies
    `CommitResponse { success: true }` immediately without re-forwarding,
    accepting existing `#191` cross-branch commit-failure limitations. `Commit`
-   on an `Aborted` transaction is refused. `Abort` on `Committing` acknowledges
-   receipt while leaving the commit owner and decision intact.
+   on an `Aborted` transaction is refused, and an `Aborted` entry lives until
+   its forwarding finishes and its last execution has unwound. `Abort` on
+   `Committing` acknowledges receipt while leaving the commit owner and
+   decision intact (the acknowledgement cannot say so until #54).
 7. Preserve task 07's downward-commit ordering and locks for transactional reads
    through propagation/release. Reactive evaluation consumes compatible pairs
    without reacquiring locks; watches may observe intermediate stored values.
@@ -575,7 +587,9 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
   same def do not interfere.
 - **Abort of a suspended participant.** Acknowledged at once; local locks
   release immediately; the task wakes with an error; cleanup and `ForwardAbort`
-  happen exactly once; no reply is sent afterwards.
+  happen exactly once; no reply is sent afterwards. With no participants to
+  forward to, a `Commit` arriving while the woken task is still unwinding is
+  refused (the entry is still `Aborted`), not answered as absent.
 - **Commit while an execution for the same id is still running or suspended.**
   Assert the transition policy above, including duplicate messages, rejection
   of `Commit` on `Active` with outstanding executions, successful first commit

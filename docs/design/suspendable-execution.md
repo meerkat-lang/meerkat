@@ -268,7 +268,9 @@ Successful read-backs land with removal of participant replay, so an outer
 rollback cannot erase a callback's writes and then skip the call that produced
 them. Lock waiters are examined oldest first among grantable requests; a queued
 writer must not prevent its blocking reader from completing a grantable upgrade.
-Explicit command cancellation (#344) and wait-die writer-starvation fairness (#345) are tracked as follow-ons. The
+Explicit command cancellation (#344) and wait-die writer-starvation fairness
+(#345) are tracked as follow-ons; until #345, an older transaction waits rather
+than gives up, but its wait is not bounded. The
 [implementation plan](../plan/suspendable-execution-plan.md) gives the PR
 boundaries and required interleaving tests.
 

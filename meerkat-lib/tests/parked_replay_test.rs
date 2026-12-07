@@ -152,7 +152,7 @@ impl Setup {
             .child
             .txns
             .get(tid)
-            .and_then(|t| t.written.get(&(sid, cv)));
+            .and_then(|entry| entry.txn.written.get(&(sid, cv)));
         let value = buffered.map_or_else(|| committed.clone(), |write| write.read(committed));
         match value {
             Value::Int { val } => val,
@@ -241,7 +241,7 @@ async fn child_peer(net: &mut NetworkActor, child: &mut Manager, served: &mut Ve
                     .execute_action_participant(svc, &local, &[], tid.clone())
                     .await;
                 let (history, writes) = if outcome.is_ok() {
-                    let (history, writes) = child.transaction_history(&child.txns[&tid]);
+                    let (history, writes) = child.transaction_history(&child.txns[&tid].txn);
                     (
                         codec::encode_clock(&history, &child.interner),
                         codec::encode_sources(&writes, &child.interner),

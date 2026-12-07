@@ -661,6 +661,7 @@ async fn test_recompute_in_txn_read_locks_same_service_dependencies() {
         m.txns
             .get(&older)
             .expect("the participant transaction is held until commit")
+            .txn
             .locked
             .contains(&(m.service_net_id_for_name(s), b)),
         "`b` was read to recompute `y`, so the transaction must hold a read lock on it"
@@ -937,7 +938,7 @@ async fn test_participant_read_of_a_def_locks_its_inputs() {
     assert_eq!(sources, Some(HashSet::from([(s, x), (s, b)])));
     let sid = m.service_net_id_for_name(s);
     for member in [x, b, y] {
-        assert!(m.txns[&tid].locked.contains(&(sid.clone(), member)));
+        assert!(m.txns[&tid].txn.locked.contains(&(sid.clone(), member)));
     }
     m.abort_participant(&tid).await;
     for member in [x, b, y] {

@@ -269,11 +269,13 @@ No behaviour change.
   concurrent commits or read-backs.
 - Keep cancellation-safe execution counting: a small scope guard decrements
   the entry's counter when a future is dropped, without borrowing `Manager`
-  or releasing locks. Nested requests track only their own acquisitions;
-  nested updates leave finalization to the outer transaction owner. Refuse new
-  lock requests and code updates once the entry is committing or aborted.
-  PR #350 also pulls forward the lock-release routing below so an update cannot
-  unlock its outer execution's reservations.
+  or releasing locks. A nested lock request rolls back only its own
+  acquisitions, keeping locks a completed callback reused. A code update under
+  the ID of a transaction executing here is refused: no current message flow
+  sends one, and it would install values read from uncommitted writes. Refuse
+  new lock requests, reads, actions and code updates once the entry is
+  committing or aborted. PR #350 also pulls forward the lock-release routing
+  below.
 
 Evidence: `registration_lifecycle`,
 `failed_nested_lock_request_preserves_outer_reservations`,
@@ -320,8 +322,8 @@ scaffolding.
   mutate `unified_ast` before `create_service`'s awaits.
 - **Lock releases in `update.rs` (pulled forward to PR 3, #350).** Direct
   member/service lock resets are removed; releases go through `release_locks`
-  when the transaction owner finishes. Preserve this routing when changing
-  update execution.
+  when the update finishes forwarding, so parked requests are woken. Preserve
+  this routing when changing update execution.
 - **Keyed update admissions.** Replace `applying_updates: Vec<UpdateRequest>`
   and `completing_updates: Vec<Completing>` with an admission map keyed by
   `(peer, request_id)` (`Applying` or `Completing`), inserted on admission and
@@ -517,6 +519,11 @@ interleaving tests.
   `execute_action_participant`); `WAIT_ON_RETRY_BACKOFF_MS` and the wait arm of
   `execute_transaction`'s retry; and `handle_lock_request`'s rollback of a
   partial acquisition.
+- **Nested lock-request failure at peers.** A failed nested `LockRequest`
+  still sends a transaction-wide `Abort` to the peers it added. At a peer that
+  also holds another request's reservations or buffered work under the same
+  ID, that abort discards them too (raised on #350). Replace it with a
+  release scoped to the request, or fail the whole transaction.
 - **Tests:** remove tests of deleted replay bookkeeping, but port behavioral
   coverage from `parked_replay_test.rs` and the tests listed on #213: composed
   effects happen exactly once, successive calls retain earlier writes, and
@@ -541,7 +548,10 @@ These apply from PR 4c on, and reviewers should check each await against them.
    only after an unrelated reply arrives is insufficient. A terminal outcome
    retires task, RPC, waiter and admission registrations exactly once. A task
    failure or cancellation must transfer cleanup to the runtime, not depend on
-   that future continuing or on sending its normal reply.
+   that future continuing or on sending its normal reply. Since PR 3, dropping
+   an execution only decrements `active_execs`: its entry, locks and
+   participants stay in `txns`, and `owes_peers` stays true, until that
+   cleanup runs.
 3. No ambient `Manager` state is pushed before an await and popped after it.
    Computation frames and cycle markers have explicit owners and are removed
    on every exit. In PR 5, callbacks retain task 12's actual-read clock semantics

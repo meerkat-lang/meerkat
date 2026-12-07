@@ -423,6 +423,10 @@ pub struct TxnEntry {
     /// Number of active executions currently operating on this transaction on
     /// this node (including nested `LockRequest`s and abort forwarding).
     active_execs: Rc<Cell<usize>>,
+    /// Locks that a completed lock request found already held and reported
+    /// as granted. A request still waiting may have acquired one of them;
+    /// if it then fails, it must leave them for the transaction's owner.
+    pub(crate) adopted: HashSet<WaitKey>,
 }
 
 impl TxnEntry {
@@ -431,12 +435,36 @@ impl TxnEntry {
             txn,
             state: TxnState::Active,
             active_execs: Rc::default(),
+            adopted: HashSet::new(),
         }
     }
 
     /// Number of executions still alive on this node, including abort forwarding.
     pub fn active_execs(&self) -> usize {
         self.active_execs.get()
+    }
+
+    /// Whether new work (reads, actions, lock requests, updates) may join.
+    pub fn accepts_work(&self) -> bool {
+        self.state == TxnState::Active
+    }
+
+    /// Whether an execution is running before commit, or forwarding aborts.
+    /// Read-backs into it are rejected until #213 PR 4c.
+    pub fn is_executing(&self) -> bool {
+        self.active_execs() > 0 && self.state != TxnState::Committing
+    }
+
+    /// Whether a peer's `Abort` can discard it now: nothing executes on it
+    /// and its commit has not started.
+    pub fn can_abort(&self) -> bool {
+        self.active_execs() == 0 && self.state != TxnState::Committing
+    }
+
+    /// Whether a peer's `Commit` can apply it now: nothing executes on it
+    /// and no decision has been made.
+    pub fn can_commit(&self) -> bool {
+        self.active_execs() == 0 && self.state == TxnState::Active
     }
 
     pub(crate) fn enter(&self) -> TxnExecution {
@@ -467,19 +495,6 @@ impl TxnExecution {
 impl Drop for TxnExecution {
     fn drop(&mut self) {
         self.active_execs.set(self.active_execs.get() - 1);
-    }
-}
-
-impl std::ops::Deref for TxnEntry {
-    type Target = Transaction;
-    fn deref(&self) -> &Transaction {
-        &self.txn
-    }
-}
-
-impl std::ops::DerefMut for TxnEntry {
-    fn deref_mut(&mut self) -> &mut Transaction {
-        &mut self.txn
     }
 }
 

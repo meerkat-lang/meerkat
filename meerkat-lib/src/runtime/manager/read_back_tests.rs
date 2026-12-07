@@ -1055,7 +1055,7 @@ async fn nested_wait_allows_later_network_lock_request() {
         manager.handle_lock_request(tid.clone(), group("x")).await,
         Err(EvalError::WaitOn(_))
     ));
-    assert!(!manager.rejects_locks(&tid));
+    assert!(!manager.refuses_work(&tid));
 
     // Exercise the dispatcher, whose abort guard is bypassed by direct calls
     // to handle_lock_request (including parked-request retries).
@@ -1096,7 +1096,8 @@ async fn nested_wait_allows_later_network_lock_request() {
     );
     assert!(manager.services[&s].vars[&y].lock.is_held_by(&tid));
     assert_eq!(manager.txns[&tid].active_execs(), 1);
-    assert!(manager.txns[&tid]
+    assert!(manager
+        .txn(&tid)
         .locked
         .contains(&(manager.service_net_id_for_name(s), y)));
     manager.finish_txn(&tid, Ok(())).unwrap();
@@ -1154,7 +1155,7 @@ async fn idle_participant_wait_preserves_prior_work() {
         .unwrap();
     manager.acquire_service_lock(held, &tid).unwrap();
     let held_id = manager.service_net_id_for_name(held);
-    let pending = manager.txns.get_mut(&tid).unwrap();
+    let pending = manager.txn_mut(&tid);
     pending.service_locked.insert(held_id);
     // A previous composed operation owns these participants; waiting locally
     // must not abort them or discard their buffered work.
@@ -1197,7 +1198,7 @@ async fn idle_participant_wait_preserves_prior_work() {
         VarLock::Unlocked
     ));
     assert!(manager.services[&s].vars[&y].lock.is_held_by(&foreign));
-    let pending = &manager.txns[&tid];
+    let pending = manager.txn(&tid);
     assert_eq!(pending.locked, prior_locked);
     assert_eq!(pending.service_locked, prior_service_locked);
     assert_eq!(pending.participants, prior_participants);
@@ -2876,6 +2877,102 @@ async fn failed_nested_request_preserves_callback_acquisitions() {
     assert!(manager.services[&held].service_lock.is_none());
 }
 
+/// A callback can be granted a lock that the request it interrupted acquired.
+/// If that request then fails, the lock stays for the transaction's owner
+#[tokio::test]
+async fn failed_request_keeps_a_lock_a_callback_reused() {
+    let (mut manager, address) = node_with("service s { var z = 0; }").await;
+    let (mut peer, peer_addr) = listening().await;
+    let s = manager.interner.insert("s");
+    let z = manager.interner.insert("z");
+    let r = manager.interner.insert("r");
+    manager
+        .remote_services
+        .insert(r, Address::new(format!("{}/r", peer_addr.0)));
+    let tid = TxnId::new(manager.node_id);
+    let execution = manager.enter_txn(&tid);
+    let group = |service: &str, member: &str| {
+        HashMap::from([(
+            service.into(),
+            LockGroup {
+                service_level_lock: false,
+                reads: HashSet::from([member.into()]),
+                writes: HashSet::new(),
+            },
+        )])
+    };
+    let mut request = group("r", "x");
+    request.extend(group("s", "z"));
+    let script = async {
+        let MeerkatMessage::LockRequest {
+            request_id, txn_id, ..
+        } = receive(&mut peer).await
+        else {
+            panic!("expected remote lock request");
+        };
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LockRequest {
+                request_id: 9905,
+                txn_id: txn_id.clone(),
+                services: group("s", "z"),
+                reply_to: peer_addr.0.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::LockResponse {
+                request_id: 9905,
+                success: true,
+                ..
+            }
+        ));
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LockResponse {
+                request_id,
+                txn_id,
+                success: false,
+                error: Some("scripted rejection".into()),
+            },
+        )
+        .await;
+        let MeerkatMessage::Abort { request_id, .. } = receive(&mut peer).await else {
+            panic!("expected cleanup");
+        };
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::AbortResponse { request_id },
+        )
+        .await;
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = manager.handle_lock_request(tid.clone(), request) => result,
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(
+        manager.services[&s].vars[&z].lock.is_held_by(&tid),
+        "the callback was granted `s.z`, but the failed request released it"
+    );
+    manager.release_all_locks(&tid);
+    manager.leave_and_remove_txn(&tid, execution);
+    assert!(manager.txns.is_empty());
+    assert!(matches!(
+        manager.services[&s].vars[&z].lock,
+        VarLock::Unlocked
+    ));
+}
+
 #[tokio::test]
 async fn dropped_lock_request_leaves_no_active_execution() {
     let (mut manager, _) = node("s").await;
@@ -2902,11 +2999,13 @@ async fn dropped_lock_request_leaves_no_active_execution() {
     );
 }
 
+/// An update under the ID of a transaction executing here is refused before
+/// it reads or installs anything, so the outer execution keeps its locks and
+/// buffered writes, and no value read from those writes is installed
 #[tokio::test]
-async fn nested_update_preserves_outer_locks_and_state() {
-    // Include both direct lock-reset paths in update.rs: an existing member
-    // and a structural update under an outer service lock.
+async fn nested_update_is_refused_and_preserves_outer_state() {
     for source in [
+        "service t { var y = s.x; }",
         "service t { var y = 1; }",
         "service s { var x = 2; }",
         "service s { var fresh = 3; }",
@@ -2915,6 +3014,8 @@ async fn nested_update_preserves_outer_locks_and_state() {
         let (mut manager, _) = node_with("service s { var x = 0; } service t { var y = 0; }").await;
         let s = manager.interner.insert("s");
         let x = manager.interner.insert("x");
+        let t = manager.interner.insert("t");
+        let y = manager.interner.insert("y");
         let tid = TxnId::new(manager.node_id);
         let execution = manager.enter_txn(&tid);
         manager.assign(s, x, Value::Int { val: 1 }, &tid).unwrap();
@@ -2925,7 +3026,14 @@ async fn nested_update_preserves_outer_locks_and_state() {
         let result = crate::runtime::update::Transaction::new_with_id(tid.clone(), update)
             .apply(&mut manager)
             .await;
-        assert_eq!(result.is_err(), source.contains("1 / 0"), "{result:?}");
+        assert!(
+            matches!(result, Err(EvalError::RunningTransaction(_))),
+            "{source}: {result:?}"
+        );
+        assert_eq!(manager.services[&t].vars[&y].value, Value::Int { val: 0 });
+        assert!(!manager.services[&s]
+            .vars
+            .contains_key(&manager.interner.insert("fresh")));
         assert!(manager.services[&s].vars[&x].lock.is_held_by(&tid));
         assert_eq!(manager.services[&s].service_lock.as_ref(), Some(&tid));
         assert_eq!(manager.txns[&tid].state, TxnState::Active);
@@ -2943,7 +3051,7 @@ async fn nested_update_preserves_outer_locks_and_state() {
 /// A commit has already selected its participants. Requests arriving in its
 /// RPC pump must not add work that will miss that decision.
 #[tokio::test]
-async fn committing_transaction_refuses_lock_and_update_callbacks() {
+async fn committing_transaction_refuses_callbacks() {
     let (mut manager, address) = node("s").await;
     let (mut peer, peer_addr) = listening().await;
     let s = manager.interner.insert("s");
@@ -2992,7 +3100,7 @@ async fn committing_transaction_refuses_lock_and_update_callbacks() {
             &address.0,
             MeerkatMessage::UpdateServiceRequest {
                 request_id: 9902,
-                txn_id: Some(txn_id),
+                txn_id: Some(txn_id.clone()),
                 service_name: "s".into(),
                 source: "service s { var y = 2; }".into(),
                 reply_to: peer_addr.0.clone(),
@@ -3004,6 +3112,48 @@ async fn committing_transaction_refuses_lock_and_update_callbacks() {
             MeerkatMessage::UpdateServiceResponse {
                 request_id: 9902,
                 error: Some(_),
+                ..
+            }
+        ));
+        // Deferred until after the commit, these would start a new
+        // participant under the committed ID
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LookupRequest {
+                request_id: 9903,
+                service: "s".into(),
+                member: "y".into(),
+                reply_to: peer_addr.0.clone(),
+                txn_id: Some(txn_id.clone()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::LookupError {
+                request_id: 9903,
+                ..
+            }
+        ));
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::ActionRequest {
+                request_id: 9904,
+                service: "s".into(),
+                stmts: Vec::new(),
+                env: Vec::new(),
+                reply_to: peer_addr.0.clone(),
+                txn_id: Some(txn_id),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::ActionResponse {
+                request_id: 9904,
+                success: false,
                 ..
             }
         ));

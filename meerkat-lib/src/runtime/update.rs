@@ -97,19 +97,25 @@ impl Transaction {
             .unwrap_or_else(|| TxnId::new(manager.node_id));
         manager.check_txn_active(&tid)?;
         let mut execution = manager.enter_txn(&tid);
+        if execution.is_nested() {
+            // Only a peer reusing the ID of a transaction executing here
+            // sends this: updates are not action statements, and a forwarded
+            // update carries its own ID. Applying it would install values
+            // read from that transaction's uncommitted writes
+            return Err(EvalError::RunningTransaction(format!(
+                "cannot apply a code update inside executing transaction {tid:?}"
+            )));
+        }
         let result = self.try_apply(manager, &mut tid, &mut execution).await;
         let result = manager.finish_txn(&tid, result);
         // Before installation, every failure discards this attempt, including
         // remote locks acquired by initializers and cascading lock requests.
         // After installation, failures cannot roll back the local update.
-        // A callback joins the outer transaction; only its owner finalizes it.
-        if !execution.is_nested() {
-            if result.is_err() && manager.is_txn_pre_commit(&tid) {
-                manager.abort_participants(&tid).await;
-            }
-            manager.release_all_locks(&tid);
-            manager.leave_and_remove_txn(&tid, execution);
+        if result.is_err() && manager.is_txn_pre_commit(&tid) {
+            manager.abort_participants(&tid).await;
         }
+        manager.release_all_locks(&tid);
+        manager.leave_and_remove_txn(&tid, execution);
         // Updates do not park. Render contention at this public boundary,
         // after the doomed check, without exposing node-local wait keys.
         result.map_err(|error| match error {
@@ -182,8 +188,7 @@ impl Transaction {
                 .acquire_lock_group_internal(tid, &lock_groups, &mut Default::default())
                 .await;
             if let Err(e) = manager.finish_txn(tid, lock_res) {
-                if !execution.is_nested()
-                    && matches!(e, EvalError::WaitDieAbort(_))
+                if matches!(e, EvalError::WaitDieAbort(_))
                     && tid.iteration < crate::runtime::manager::MAX_WAIT_DIE_RETRIES
                 {
                     manager.release_all_locks(tid);
@@ -285,10 +290,10 @@ impl Transaction {
             .collect();
         let graphs = manager.graphs_of(&self.ast, services, &staged);
         manager.check_graphs(&graphs)?;
-        manager.check_txn(tid)?;
-        self.commit(manager, tid)?;
-        if !execution.is_nested() {
-            manager.begin_commit_txn(tid)?;
+        manager.begin_commit_txn(tid)?;
+        if let Err(e) = self.commit(manager, tid) {
+            manager.abort_participants(tid).await;
+            return Err(e);
         }
 
         let updated_services: Vec<_> = declared(&self.updates).collect();
@@ -296,7 +301,8 @@ impl Transaction {
         // yielding; their checked graphs are still the ones to install
         manager.install_graphs(graphs);
         manager.retry_deferred_deliveries();
-        // Locks remain held until the transaction owner finishes forwarding.
+        // Locks are released through `release_locks` in `apply`, after the
+        // forwarding, so the parked requests waiting on them are woken
         let mut remote_failure = None;
 
         for (svc_name, decls) in updated_services {
@@ -367,9 +373,7 @@ impl Transaction {
         // Only releases the participants' locks: they buffered no
         // writes to stamp, and the vars this update changed were
         // stamped in `commit`
-        if !execution.is_nested() {
-            let _ = manager.commit_participants(tid, &VClock::new()).await;
-        }
+        let _ = manager.commit_participants(tid, &VClock::new()).await;
 
         remote_failure.map_or(Ok(introduced), Err)
     }

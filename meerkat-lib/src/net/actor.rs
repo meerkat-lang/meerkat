@@ -288,7 +288,23 @@ impl NetworkActor {
 
         spawn_event_loop(Self::event_loop(swarm, command_rx, event_tx));
 
-        Ok(Self {
+        Ok(Self::from_channels(
+            node_type,
+            local_peer_id,
+            command_tx,
+            event_rx,
+        ))
+    }
+
+    /// An actor that sends commands to, and receives events from, an event
+    /// loop through the given channels
+    fn from_channels(
+        node_type: NodeType,
+        local_peer_id: PeerId,
+        command_tx: mpsc::UnboundedSender<SwarmCommand>,
+        event_rx: mpsc::UnboundedReceiver<NetworkEvent>,
+    ) -> Self {
+        Self {
             next_message_id: AtomicU64::new(1),
             local_peer_id,
             local_addrs: Vec::new(),
@@ -296,7 +312,7 @@ impl NetworkActor {
             command_tx,
             event_rx,
             requeued: VecDeque::new(),
-        })
+        }
     }
 
     /// Transfer reception to the library runtime, including events returned by
@@ -1051,15 +1067,8 @@ mod tests {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (_event_tx, event_rx) = mpsc::unbounded_channel();
         drop(command_rx);
-        let mut actor = NetworkActor {
-            next_message_id: AtomicU64::new(1),
-            local_peer_id: PeerId::random(),
-            local_addrs: Vec::new(),
-            node_type: NodeType::Server,
-            command_tx,
-            event_rx,
-            requeued: VecDeque::new(),
-        };
+        let mut actor =
+            NetworkActor::from_channels(NodeType::Server, PeerId::random(), command_tx, event_rx);
         let addr = Address::new("/ip4/127.0.0.1/tcp/9000");
         let msg = MeerkatMessage::Ping {
             content: "hi".into(),

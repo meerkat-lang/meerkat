@@ -27,12 +27,12 @@ pub struct TestNode {
 
 impl TestNode {
     /// A node running `source` on `network`, if any, after the static checks
-    /// the CLI runs
+    /// the CLI runs, and from the program they resolve, as the CLI starts
     pub async fn start(source: &str, network: Option<NetworkActor>) -> Result<Self, String> {
         let mut node = Node::new();
         node.unified_ast = parse_string(source, &mut node.interner).map_err(|e| e.to_string())?;
         node.static_checks().map_err(|e| e.to_string())?;
-        let ast = node.unified_ast.clone();
+        let ast = node.resolved_local_program();
         let manager = node
             .on_manager_startup(true, network, HashMap::new(), &ast)
             .await
@@ -82,14 +82,16 @@ impl TestNode {
     }
 
     /// A sender for events the node receives as if from the network. See
-    /// [`inbox`]. Call it before [`attach_runtime`](Self::attach_runtime)
+    /// [`inbox`]. In this crate's tests, call it before `attach_runtime`
     pub fn inbox(&mut self) -> mpsc::UnboundedSender<NetworkEvent> {
         inbox(&mut self.manager)
     }
 
     /// Serve peers' requests, never returning: for a node a test does not
-    /// drive, raced against one it does. Dropping it stops serving and loses
-    /// nothing a later call or `serve` would pick up
+    /// drive, raced against one it does. Dropping it while a handler awaits,
+    /// such as on an RPC, drops that handler and its reply: drop it only once
+    /// what it serves has been answered. PR 4c's version must not lose
+    /// suspended work when dropped
     pub async fn serve(&mut self) {
         loop {
             self.manager.serve_network_events().await;
@@ -275,4 +277,23 @@ pub async fn listening() -> (NetworkActor, Address) {
     };
     let addr = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
     (net, addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With an `update` in the source, static checks leave `unified_ast`
+    /// unresolved, so a node must start from the resolved program, as the
+    /// CLI does: unresolved, `r.v` reads a service `r`
+    #[tokio::test]
+    async fn start_runs_the_resolved_program() {
+        let mut node = TestNode::new(
+            "service s { var r = { v: 3 }; pub def x = r.v; } update s { var n = 4; }",
+        )
+        .await;
+        let [s, x, n] = node.syms(["s", "x", "n"]);
+        assert_eq!(node.stored_value(s, x), Value::Int { val: 3 });
+        assert_eq!(node.stored_value(s, n), Value::Int { val: 4 });
+    }
 }

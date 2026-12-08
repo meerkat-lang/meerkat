@@ -5266,7 +5266,7 @@ mod tests {
     // referenced via MemberAccess, and nothing for a purely local expression.
     #[test]
     fn test_cross_service_deps_extraction() {
-        let tc = TestContext::new();
+        let tc = TestContext::bare();
         // z = s1.y + 2  ->  {(s1, y)}
         let z_expr = Expr::Binop {
             op: crate::ast::BinOp::Add,

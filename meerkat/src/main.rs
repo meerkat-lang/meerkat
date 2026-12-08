@@ -865,6 +865,60 @@ mod tests {
     use meerkat_lib::runtime::manager::ParkedRequest;
     use meerkat_lib::runtime::txn::{TxnId, WaitKey};
 
+    #[cfg(debug_assertions)]
+    /// `LockClient::lock` against events the test injects, at paused time:
+    /// a `WaitParked` keepalive with `keepalive_for` as its request at 10s,
+    /// then the response at 20s, after the first 15s deadline
+    async fn lock_with_late_reply(keepalive_for: u64) -> Result<(), String> {
+        let mut client = LockClient::new(&[]).await.unwrap();
+        // The request goes to the client itself, so no peer is needed
+        let own = client.reply_to.clone();
+        client.urls.insert("A".into(), format!("{own}/A"));
+        let (events, received) = mpsc::unbounded_channel();
+        let _network = std::mem::replace(&mut client.net.event_rx, received);
+        let txn_id = TxnId::new(1);
+        let script = {
+            let txn_id = txn_id.clone();
+            async move {
+                for msg in [
+                    MeerkatMessage::WaitParked {
+                        request_id: keepalive_for,
+                    },
+                    MeerkatMessage::LockResponse {
+                        request_id: 1,
+                        txn_id,
+                        success: true,
+                        error: None,
+                    },
+                ] {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    let event = NetworkEvent::MessageReceived {
+                        peer: "A".into(),
+                        msg,
+                    };
+                    if events.send(event).is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(client.lock(&txn_id, "A", "x", false), script);
+        result.map_err(|e| e.to_string())?
+    }
+
+    #[cfg(debug_assertions)]
+    /// A keepalive for the request moves its deadline, so a reply after the
+    /// first deadline still arrives; one for another request does not
+    #[tokio::test(start_paused = true)]
+    async fn lock_client_waits_while_its_request_is_kept_alive() {
+        assert_eq!(lock_with_late_reply(1).await, Ok(()));
+        let error = lock_with_late_reply(2).await.unwrap_err();
+        assert!(
+            error.contains("Timeout waiting for lock response"),
+            "{error}"
+        );
+    }
+
     #[test]
     fn listen_success_addr_returns_bound_address() {
         let addr = Address::new("/ip4/127.0.0.1/tcp/1234");

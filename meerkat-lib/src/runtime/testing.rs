@@ -1,16 +1,24 @@
 //! A node for tests: a `Manager` reached only through `with` and the
-//! operations below, never by reference. #213's PR 4c moves the `Manager`
-//! behind a handle owned by a persistent runtime; then only this module
-//! changes, not the tests that use it.
+//! operations below, never by reference, so tests already have the shape
+//! #213's PR 4c needs when it moves the `Manager` behind a handle owned by a
+//! persistent runtime. Then this module drives that runtime while an
+//! operation is awaited, keeps tasks an operation leaves suspended alive
+//! across calls, tears them down when the node is dropped, and still lets a
+//! test inject inbox events in a fixed order. Tests that poll and drop an
+//! operation's future to check its cleanup test the pre-4c mechanism and stay
+//! on a bare `Manager`: after 4c, dropping a result does not cancel the work.
 
 use crate::ast::{ActionStmt, Decl, Value};
-use crate::net::{Address, NetworkActor, NetworkCommand, NetworkReply, NodeType};
+use crate::net::{Address, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType};
+use crate::runtime::driver::Runtime;
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::EvalError;
 use crate::runtime::parser::parse_string;
 use crate::runtime::txn::{ReadEntry, TxnId, VClock};
 use crate::runtime::{Manager, Node};
 use std::collections::HashMap;
+use std::time::Duration;
+use tokio::sync::mpsc;
 
 pub struct TestNode {
     manager: Manager,
@@ -49,6 +57,33 @@ impl TestNode {
         f(&mut self.manager)
     }
 
+    /// Hand network reception to a `Runtime`, as the CLI does
+    pub fn attach_runtime(&mut self) {
+        self.manager = Runtime::new(std::mem::take(&mut self.manager)).manager;
+    }
+
+    /// Reach `service` at the node listening on `address`
+    pub fn import(&mut self, service: &str, address: &Address) {
+        let symbol = self.sym(service);
+        let address = Address::new(format!("{}/{service}", address.0));
+        self.manager.remote_services.insert(symbol, address);
+    }
+
+    /// A sender for events the node receives as if from the network. See
+    /// [`inbox`]
+    pub fn inbox(&mut self) -> mpsc::UnboundedSender<NetworkEvent> {
+        inbox(&mut self.manager)
+    }
+
+    /// Serve peers' requests, never returning: for a node a test does not
+    /// drive, raced against one it does
+    pub async fn serve(&mut self) {
+        loop {
+            self.manager.serve_network_events().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
     /// The symbol for `name`
     pub fn sym(&mut self, name: &str) -> Symbol {
         self.manager.interner.insert(name)
@@ -59,8 +94,9 @@ impl TestNode {
         names.map(|name| self.manager.interner.insert(name))
     }
 
-    /// The value stored for `service.member`, as propagation left it
-    pub fn value(&mut self, service: Symbol, member: Symbol) -> Value {
+    /// The value stored for `service.member`, as propagation left it,
+    /// without evaluating anything (unlike `lookup`)
+    pub fn stored_value(&mut self, service: Symbol, member: Symbol) -> Value {
         self.manager.services[&service].vars[&member].value.clone()
     }
 
@@ -135,6 +171,25 @@ impl TestNode {
     pub async fn abort_participant(&mut self, tid: &TxnId) {
         self.manager.abort_participant(tid).await
     }
+}
+
+/// Put a channel the test writes to in front of `manager`'s network inbox,
+/// still forwarding everything the network receives. Each network message
+/// travels on its own stream, so two messages can arrive in either order; a
+/// test that needs a delivery enqueued before a reply injects it here first
+pub(crate) fn inbox(manager: &mut Manager) -> mpsc::UnboundedSender<NetworkEvent> {
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let net = manager.network.as_mut().unwrap();
+    let mut received = std::mem::replace(&mut net.event_rx, receiver);
+    let forward = sender.clone();
+    tokio::spawn(async move {
+        while let Some(event) = received.recv().await {
+            if forward.send(event).is_err() {
+                break;
+            }
+        }
+    });
+    sender
 }
 
 /// A network layer listening on an ephemeral port, with its dialable address

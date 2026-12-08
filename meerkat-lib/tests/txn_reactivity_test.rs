@@ -828,7 +828,7 @@ async fn test_fold_summary_growth_preserves_snapshot_reads() {
         m.execute_action(s, &seed).await.unwrap();
         // Inspect stored values: a transactional read could recompute a def
         // and hide a failure in propagation.
-        assert_eq!(m.value(s, observed), Value::Int { val: 12 });
+        assert_eq!(m.stored_value(s, observed), Value::Int { val: 12 });
 
         let change = action(&mut m, "x = 20;");
         m.execute_action(s, &change).await.unwrap();
@@ -871,11 +871,11 @@ async fn test_closure_chain_summary_growth_preserves_reads() {
         .reactive_graph
         .contains_edge(x, result)));
     // -8 from wrap(wrap(one)), then x + 1 and x + 2 from the wrapped fx
-    assert_eq!(m.value(s, result), Value::Int { val: 15 });
+    assert_eq!(m.stored_value(s, result), Value::Int { val: 15 });
 
     let change = action(&mut m, "x = 20;");
     m.execute_action(s, &change).await.unwrap();
-    assert_eq!(m.value(s, result), Value::Int { val: 35 });
+    assert_eq!(m.stored_value(s, result), Value::Int { val: 35 });
 }
 
 /// A curried reducer's outer function calls `acc(0)`; the inner function it
@@ -910,11 +910,11 @@ async fn test_fold_curried_reducer_sees_growth_after_its_outer_call() {
     let seed = action(&mut m, "insert {-1} into t insert {1} into t");
     m.execute_action(s, &seed).await.unwrap();
     // Row -1 replaces acc with wrap(fx); row 1 reads x through acc(0)
-    assert_eq!(m.value(s, observed), Value::Int { val: 12 });
+    assert_eq!(m.stored_value(s, observed), Value::Int { val: 12 });
 
     let change = action(&mut m, "x = 20;");
     m.execute_action(s, &change).await.unwrap();
-    assert_eq!(m.value(s, observed), Value::Int { val: 22 });
+    assert_eq!(m.stored_value(s, observed), Value::Int { val: 22 });
 }
 
 /// A participant's read of a def locks, under the transaction, the def and
@@ -1122,7 +1122,7 @@ async fn test_initialization_pairs_a_computed_def_with_its_own_clock() {
         .await
         .unwrap();
     let n2 = m.sym("n2");
-    assert_eq!(m.value(n2, a), Value::Int { val: 11 });
+    assert_eq!(m.stored_value(n2, a), Value::Int { val: 11 });
 }
 
 /// A `for` loop is one transaction: each write invalidates the defs computed

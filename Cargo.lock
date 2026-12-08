@@ -2374,6 +2374,7 @@ dependencies = [
  "libp2p-stream",
  "log",
  "logos",
+ "meerkat-lib",
  "petgraph",
  "serde",
  "serde_json",

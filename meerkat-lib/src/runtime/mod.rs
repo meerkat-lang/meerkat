@@ -16,7 +16,7 @@ pub mod manager;
 pub mod nameres;
 pub mod node;
 pub mod parser;
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub mod testing;
 pub mod tt;
 pub mod txn;

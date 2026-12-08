@@ -21,7 +21,9 @@ use meerkat_lib::net::types::LockGroup;
 #[cfg(debug_assertions)]
 use meerkat_lib::net::MeerkatMessage;
 #[cfg(debug_assertions)]
-use meerkat_lib::runtime::interner::Interner;
+use meerkat_lib::net::NetworkEvent;
+#[cfg(debug_assertions)]
+use meerkat_lib::runtime::limits::REPLY_TIMEOUT;
 #[cfg(debug_assertions)]
 use meerkat_lib::runtime::txn::TxnId;
 
@@ -659,6 +661,107 @@ fn watched(prog: &[Stmt], manager: &Manager) -> Vec<Expr> {
     watched
 }
 
+/// Sends the lock-group cascade suite's lock requests and awaits each
+/// response (debug builds only). It holds no `Manager`: only a network that
+/// peers can answer, and the import URLs naming the cluster's services.
+#[cfg(debug_assertions)]
+struct LockClient {
+    net: NetworkActor,
+    reply_to: String,
+    urls: HashMap<String, String>,
+    next_request: u64,
+}
+
+#[cfg(debug_assertions)]
+impl LockClient {
+    async fn new(import_urls: &[String]) -> Result<Self, Box<dyn Error>> {
+        let mut net = NetworkActor::new(NodeType::Server).await?;
+        let reply_to = listen(&mut net, "/ip4/127.0.0.1/tcp/0".into(), "127.0.0.1").await?;
+        Ok(Self {
+            net,
+            reply_to,
+            urls: remote_url_map(import_urls),
+            next_request: 0,
+        })
+    }
+
+    /// The address of the node serving `service`
+    fn node(&self, service: &str) -> Result<Address, Box<dyn Error>> {
+        let url = self
+            .urls
+            .get(service)
+            .ok_or_else(|| format!("Remote service '{service}' not found"))?;
+        Ok(Address::new(url.as_str()).node_address(service))
+    }
+
+    /// Ask the node serving `service` to lock `member` for `txn_id`, for
+    /// writing if `write`, and return the error of a refusal. A parked
+    /// request's keepalives (`WaitParked`) need no answer
+    async fn lock(
+        &mut self,
+        txn_id: &TxnId,
+        service: &str,
+        member: &str,
+        write: bool,
+    ) -> Result<Result<(), String>, Box<dyn Error>> {
+        self.next_request += 1;
+        let request_id = self.next_request;
+        let member = HashSet::from([member.to_string()]);
+        let (reads, writes) = if write {
+            (HashSet::new(), member)
+        } else {
+            (member, HashSet::new())
+        };
+        let services = HashMap::from([(
+            service.to_string(),
+            LockGroup {
+                service_level_lock: false,
+                reads,
+                writes,
+            },
+        )]);
+        println!("Sending LockRequest for {txn_id:?} to {service}: {services:?}");
+        let msg = MeerkatMessage::LockRequest {
+            request_id,
+            txn_id: txn_id.clone(),
+            services,
+            reply_to: self.reply_to.clone(),
+        };
+        self.net.send_message(self.node(service)?, msg)?;
+        let response = async {
+            loop {
+                match self.net.recv_event().await {
+                    Some(NetworkEvent::MessageReceived {
+                        msg:
+                            MeerkatMessage::LockResponse {
+                                request_id: id,
+                                success,
+                                error,
+                                ..
+                            },
+                        ..
+                    }) if id == request_id => {
+                        return Ok(if success {
+                            Ok(())
+                        } else {
+                            Err(error.unwrap_or_default())
+                        });
+                    }
+                    Some(NetworkEvent::SendFailed { error, .. }) => {
+                        return Err(format!("LockRequest to {service} failed: {error:?}"))
+                    }
+                    Some(_) => {}
+                    None => return Err("network closed".to_string()),
+                }
+            }
+        };
+        let timeout = format!("Timeout waiting for lock response from Node {service}");
+        Ok(tokio::time::timeout(REPLY_TIMEOUT, response)
+            .await
+            .map_err(|_| timeout)??)
+    }
+}
+
 /// Lock group cascade integration test client (debug builds only).
 ///
 /// Drives the distributed transitive locking test suite from a
@@ -678,312 +781,68 @@ async fn run_lock_test_client(
     import_urls: &[String],
 ) -> Result<(), Box<dyn Error>> {
     println!("Starting lock test client for case: {}", test_case);
-
-    let mut net = NetworkActor::new(NodeType::Server).await?;
-    let mut manager = Manager::new(Interner::new());
-    manager.local = true;
-
-    // Listen on an ephemeral port so we have a valid reply address.
-    let listen_addr = Address::new("/ip4/127.0.0.1/tcp/0");
-    let reply = net
-        .handle_command(NetworkCommand::Listen { addr: listen_addr })
-        .await;
-    let actual_addr = listen_success_addr(reply)?;
-    let peer_id = net.local_peer_id();
-    let full_addr = format!("{}/p2p/{}", actual_addr.0, peer_id);
-    manager.set_local_address(full_addr);
-
-    manager.network = Some(net);
-
-    // Register all remote service urls from the -i flags so the
-    // manager can resolve service names to network addresses. This client
-    // runs no program of its own, so no slug can collide with a local
-    // declaration.
-    manager.register_remote_services(&remote_url_map(import_urls), &HashSet::new());
+    let mut client = LockClient::new(import_urls).await?;
+    // A's `read_bc` reads B and C, which cascade through D and E down to F
+    let txn = |timestamp| TxnId {
+        timestamp,
+        node_id: 1,
+        iteration: 0,
+    };
 
     match test_case {
-        // Test: cascade_lock_success
-        // Verifies that a LockRequest arriving at Node A cascades
-        // transitively through B/C, D/E, and down to F, and that
-        // all transitive members are successfully read-locked.
+        // A LockRequest arriving at Node A cascades transitively through
+        // B/C, D/E, and down to F, read-locking every transitive member.
         "cascade_lock_success" => {
-            let svc_a_sym = manager.interner.insert("A");
-            let addr_a = manager.remote_addr(svc_a_sym)?;
-
-            let txn_id = TxnId::new(manager.node_id);
-            let mut services = HashMap::new();
-            services.insert(
-                "A".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::from(["read_bc".to_string()]),
-                    writes: HashSet::new(),
-                },
-            );
-
-            println!("Sending LockRequest to Node A: {:?}", services);
-            let reply_to = manager.local_reply_addr();
-            let reply = manager
-                .send_and_await_reply(
-                    addr_a,
-                    MeerkatMessage::LockRequest {
-                        request_id: 1,
-                        txn_id: txn_id.clone(),
-                        services,
-                        reply_to,
-                    },
-                    1,
-                    "Timeout waiting for lock response from Node A".to_string(),
-                )
-                .await?;
-
-            // Defensive post-condition: assert LockResponse was
-            // received and indicates successful lock acquisition.
-            match reply {
-                MeerkatMessage::LockResponse { success, error, .. } => {
-                    assert!(success, "Lock request failed: {:?}", error);
-                    println!("PASS: lock cascaded successfully!");
-                }
-                other => panic!("Unexpected reply: {:?}", other),
-            }
+            let response = client.lock(&txn(1000), "A", "read_bc", false).await?;
+            assert!(response.is_ok(), "Lock request failed: {response:?}");
+            println!("PASS: lock cascaded successfully!");
         }
 
-        // Test: cascade_abort_wait_die
-        // Verifies that a younger transaction starting a cascading
-        // LockRequest immediately aborts (dies) when an older
-        // transaction already holds a conflicting write lock on
+        // A younger transaction's cascading LockRequest dies at once when
+        // an older transaction already holds a conflicting write lock on
         // Node F, per the wait-die deadlock prevention protocol.
         "cascade_abort_wait_die" => {
-            let svc_f_sym = manager.interner.insert("F");
-            let addr_f = manager.remote_addr(svc_f_sym)?;
-
-            // Phase 1: Establish a high-priority (old) conflicting
-            // write lock on Node F.
-            let conflict_txn_id = TxnId {
-                timestamp: 1,
-                node_id: 999,
-                iteration: 0,
-            };
-            let mut services_f = HashMap::new();
-            services_f.insert(
-                "F".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::new(),
-                    writes: HashSet::from(["val_f".to_string()]),
-                },
-            );
-
-            println!("Acquiring conflict write-lock on F...");
-            let reply_to = manager.local_reply_addr();
-            let reply = manager
-                .send_and_await_reply(
-                    addr_f.clone(),
-                    MeerkatMessage::LockRequest {
-                        request_id: 1,
-                        txn_id: conflict_txn_id.clone(),
-                        services: services_f,
-                        reply_to,
-                    },
-                    1,
-                    "Timeout write-locking val_f on F".to_string(),
-                )
-                .await?;
-            // Defensive pre-condition: conflict lock must succeed
-            // before testing that wait-die correctly aborts the
-            // younger conflicting transaction.
-            assert!(matches!(
-                reply,
-                MeerkatMessage::LockResponse { success: true, .. }
-            ));
-
-            // Phase 2: Start a low-priority (young) transaction on
-            // Node A. It should cascade to F and abort immediately.
-            let txn_id = TxnId {
-                timestamp: 1000,
-                node_id: 1,
-                iteration: 0,
-            };
-            let svc_a_sym = manager.interner.insert("A");
-            let addr_a = manager.remote_addr(svc_a_sym)?;
-
-            let mut services_a = HashMap::new();
-            services_a.insert(
-                "A".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::from(["read_bc".to_string()]),
-                    writes: HashSet::new(),
-                },
-            );
-
-            println!(
-                "Sending LockRequest to A (should conflict and \
-                 wait-die)..."
-            );
-            let reply_to = manager.local_reply_addr();
-            let reply = manager
-                .send_and_await_reply(
-                    addr_a,
-                    MeerkatMessage::LockRequest {
-                        request_id: 2,
-                        txn_id: txn_id.clone(),
-                        services: services_a,
-                        reply_to,
-                    },
-                    2,
-                    "Timeout waiting for lock response from Node A".to_string(),
-                )
-                .await?;
-
-            // Defensive post-condition: assert the younger txn
-            // was rejected with a wait-die abort error string.
-            match reply {
-                MeerkatMessage::LockResponse { success, error, .. } => {
-                    assert!(
-                        !success,
-                        "Lock request should have failed due to \
-                         wait-die"
-                    );
-                    let err_str = error.unwrap();
-                    println!("Lock response failed as expected: {}", err_str);
-                    assert!(err_str.contains("died contending"));
-                    println!(
-                        "PASS: lock cascaded and aborted \
-                         successfully via wait-die!"
-                    );
-                }
-                other => panic!("Unexpected reply: {:?}", other),
-            }
+            println!("Acquiring older conflicting write-lock on F...");
+            assert_eq!(client.lock(&txn(1), "F", "val_f", true).await?, Ok(()));
+            println!("Sending LockRequest to A (should conflict and wait-die)...");
+            let error = client
+                .lock(&txn(1000), "A", "read_bc", false)
+                .await?
+                .expect_err("Lock request should have failed due to wait-die");
+            println!("Lock response failed as expected: {}", error);
+            assert!(error.contains("died contending"));
+            println!("PASS: lock cascaded and aborted successfully via wait-die!");
         }
 
-        // Test: cascade_lock_wait
-        // Verifies that an older transaction that blocks on a
-        // younger transaction's lock correctly parks and is woken
-        // when the younger transaction commits.
+        // An older transaction blocking on a younger transaction's lock
+        // parks, and is woken when the younger transaction commits.
         "cascade_lock_wait" => {
-            let svc_f_sym = manager.interner.insert("F");
-            let addr_f = manager.remote_addr(svc_f_sym)?;
-
-            // Phase 1: Establish a low-priority (young) write lock
-            // on Node F to create the blocking condition.
-            let conflict_txn_id = TxnId {
-                timestamp: 10000,
-                node_id: 1,
-                iteration: 0,
-            };
-            let mut services_f = HashMap::new();
-            services_f.insert(
-                "F".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::new(),
-                    writes: HashSet::from(["val_f".to_string()]),
-                },
-            );
-
             println!("Acquiring younger write-lock on F...");
-            let reply_to = manager.local_reply_addr();
-            let reply = manager
-                .send_and_await_reply(
-                    addr_f.clone(),
-                    MeerkatMessage::LockRequest {
-                        request_id: 1,
-                        txn_id: conflict_txn_id.clone(),
-                        services: services_f,
-                        reply_to,
-                    },
-                    1,
-                    "Timeout write-locking val_f on F".to_string(),
-                )
-                .await?;
-            // Defensive pre-condition: conflict lock must be held
-            // before the older transaction attempts to cascade.
-            assert!(matches!(
-                reply,
-                MeerkatMessage::LockResponse { success: true, .. }
-            ));
+            let younger = txn(10000);
+            assert_eq!(client.lock(&younger, "F", "val_f", true).await?, Ok(()));
 
-            // Phase 2: Start a high-priority (old) transaction on
-            // Node A that cascades to F and parks waiting.
-            let txn_id = TxnId {
-                timestamp: 5,
-                node_id: 1,
-                iteration: 0,
+            // Commit the younger transaction after a delay, releasing the
+            // lock and waking the parked older one. It only holds a lock,
+            // so there is nothing to stamp
+            let commit = MeerkatMessage::Commit {
+                request_id: 99,
+                txn_id: younger,
+                reply_to: client.reply_to.clone(),
+                clock: Vec::new(),
             };
-            let svc_a_sym = manager.interner.insert("A");
-            let addr_a = manager.remote_addr(svc_a_sym)?;
-
-            let mut services_a = HashMap::new();
-            services_a.insert(
-                "A".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::from(["read_bc".to_string()]),
-                    writes: HashSet::new(),
-                },
-            );
-
-            // Phase 3: Spawn a background task that commits the
-            // conflict transaction on F after a delay, releasing
-            // the lock and waking the parked older transaction.
-            let addr_f_clone = addr_f.clone();
-            let conflict_txn_id_clone = conflict_txn_id.clone();
-            let reply_to_addr = manager.local_reply_addr();
+            let addr_f = client.node("F")?;
             tokio::spawn(async move {
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                println!(
-                    "Background task: committing conflict \
-                     transaction on F to wake older lock request..."
-                );
-                if let Ok(mut temp_net) = NetworkActor::new(NodeType::Server).await {
-                    // The conflict transaction only holds a lock: nothing to stamp
-                    let msg = MeerkatMessage::Commit {
-                        request_id: 99,
-                        txn_id: conflict_txn_id_clone,
-                        reply_to: reply_to_addr,
-                        clock: Vec::new(),
-                    };
-                    let _ = temp_net
-                        .handle_command(NetworkCommand::SendMessage {
-                            addr: addr_f_clone,
-                            msg,
-                        })
-                        .await;
+                println!("Background task: committing the younger transaction on F...");
+                if let Ok(temp_net) = NetworkActor::new(NodeType::Server).await {
+                    let _ = temp_net.send_message(addr_f, commit);
                 }
             });
 
-            println!(
-                "Sending LockRequest to A (should block on F, \
-                 then get woken up and succeed)..."
-            );
-            let reply_to = manager.local_reply_addr();
-            let reply = manager
-                .send_and_await_reply(
-                    addr_a,
-                    MeerkatMessage::LockRequest {
-                        request_id: 2,
-                        txn_id: txn_id.clone(),
-                        services: services_a,
-                        reply_to,
-                    },
-                    2,
-                    "Timeout waiting for lock response from Node A".to_string(),
-                )
-                .await?;
-
-            // Defensive post-condition: the older transaction must
-            // have been woken successfully and its lock acquired.
-            match reply {
-                MeerkatMessage::LockResponse { success, error, .. } => {
-                    assert!(success, "Lock request failed: {:?}", error);
-                    println!(
-                        "PASS: lock cascaded and succeeded after \
-                         wait/wake!"
-                    );
-                }
-                other => panic!("Unexpected reply: {:?}", other),
-            }
+            println!("Sending LockRequest to A (should block on F, then be woken)...");
+            let response = client.lock(&txn(5), "A", "read_bc", false).await?;
+            assert!(response.is_ok(), "Lock request failed: {response:?}");
+            println!("PASS: lock cascaded and succeeded after wait/wake!");
         }
 
         _ => return Err(format!("Unknown lock test case: {}", test_case).into()),

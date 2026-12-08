@@ -16,6 +16,8 @@ pub mod manager;
 pub mod nameres;
 pub mod node;
 pub mod parser;
+#[doc(hidden)]
+pub mod testing;
 pub mod tt;
 pub mod txn;
 pub mod update;

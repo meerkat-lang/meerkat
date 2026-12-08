@@ -19,40 +19,20 @@
 
 use meerkat_lib::net::ast::NetValue;
 use meerkat_lib::net::{
-    Address, ClockEntry, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply,
-    NodeType, ServiceNetId,
+    Address, ClockEntry, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, ServiceNetId,
 };
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Value};
 use meerkat_lib::runtime::manager::InputState;
-use meerkat_lib::runtime::parser::parse_string;
+use meerkat_lib::runtime::testing::{listening, TestNode};
 use meerkat_lib::runtime::txn::{BufferedWrite, Transaction, TxnEntry, TxnId};
-use meerkat_lib::runtime::{Interner, Manager, Node};
+use meerkat_lib::runtime::Manager;
 use std::collections::{HashMap, HashSet};
-
-/// Bring a `NetworkActor` up on an ephemeral loopback port and return it with
-/// its dialable address.
-async fn listening_node() -> (NetworkActor, Address) {
-    let mut net = NetworkActor::new(NodeType::Server)
-        .await
-        .expect("network actor");
-    let reply = net
-        .handle_command(NetworkCommand::Listen {
-            addr: Address::new("/ip4/127.0.0.1/tcp/0"),
-        })
-        .await;
-    let addr = match reply {
-        NetworkReply::ListenSuccess { addr } => addr,
-        other => panic!("expected ListenSuccess, got {:?}", other),
-    };
-    let full = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
-    (net, full)
-}
 
 /// The middle node, with a real network layer so it can talk to the node
 /// below, and with `rc` redirected to the peer at `rc_addr` so `rc.gc` comes
 /// over the wire and its timing relative to `Commit` is observable. `mid`
 /// subscribes to `rc.gc` and holds its first `Update` before the test goes on.
-async fn middle_node(net: NetworkActor, rc_net: &mut NetworkActor, rc_addr: &Address) -> Manager {
+async fn middle_node(rc_net: &mut NetworkActor, rc_addr: &Address) -> TestNode {
     let code = "
         service rc {
             var cv = 1;
@@ -63,50 +43,38 @@ async fn middle_node(net: NetworkActor, rc_net: &mut NetworkActor, rc_addr: &Add
             pub def mid_view = mv + rc.gc;
         }
     ";
-    let mut interner = Interner::new();
-    let ast = parse_string(code, &mut interner).expect("valid syntax");
-    let mut node = Node::new();
-    node.interner = interner;
-    node.unified_ast = ast.clone();
-    node.static_checks().expect("static checks must pass");
-    let local_ast = node.unified_ast.clone();
-    let mut m = node
-        .on_manager_startup(true, Some(net), HashMap::new(), &local_ast)
-        .await
-        .expect("service init must succeed");
+    let (mut m, _) = TestNode::listening(code).await;
+    m.import("rc", rc_addr);
 
-    let rc = m.interner.insert("rc");
-    m.remote_services
-        .insert(rc, Address::new(format!("{}/rc", rc_addr.0)));
-
-    let mid = m.interner.insert("mid");
-    let mid_view = m.interner.insert("mid_view");
-    let gc = m.interner.insert("gc");
-    let cv = m.interner.insert("cv");
-    let mid_id = m.services[&mid].id.clone();
-    m.subscribe_remote(rc, gc, mid_id, mid_view);
+    let [rc, mid, mid_view, gc, cv] = m.syms(["rc", "mid", "mid_view", "gc", "cv"]);
+    m.with(|m| {
+        let mid_id = m.services[&mid].id.clone();
+        m.subscribe_remote(rc, gc, mid_id, mid_view);
+    });
     tokio::select! {
         biased;
         _ = await_gc_update(&mut m, 1) => {}
         _ = serve_rc(rc_net) => unreachable!("the stand-in for rc runs forever"),
     }
-    assert_eq!(
-        m.services[&mid].vars[&mid_view].value,
-        Value::Int { val: 1 },
-        "before the transaction, mid_view is 0 + 1"
-    );
-    assert_eq!(
-        m.services[&mid].dep_cache[&mid_view][&(rc, gc)]
-            .retained
-            .clone()
-            .unwrap(),
-        (
+    m.with(|m| {
+        assert_eq!(
+            m.services[&mid].vars[&mid_view].value,
             Value::Int { val: 1 },
-            Some(HashMap::new()),
-            Some(HashSet::from([(rc, cv)]))
-        ),
-        "the initial subscription carries gc's initial value and zero clock"
-    );
+            "before the transaction, mid_view is 0 + 1"
+        );
+        assert_eq!(
+            m.services[&mid].dep_cache[&mid_view][&(rc, gc)]
+                .retained
+                .clone()
+                .unwrap(),
+            (
+                Value::Int { val: 1 },
+                Some(HashMap::new()),
+                Some(HashSet::from([(rc, cv)]))
+            ),
+            "the initial subscription carries gc's initial value and zero clock"
+        );
+    });
     m
 }
 
@@ -233,19 +201,13 @@ async fn serve_rc(rc_net: &mut NetworkActor) {
 
 /// Handle incoming messages until `mid` holds an `Update` of `rc.gc` with
 /// value `val`. The one it held before stays until then
-async fn await_gc_update(m: &mut Manager, val: i32) {
-    let [mid, mid_view, rc, gc] = ["mid", "mid_view", "rc", "gc"].map(|n| m.interner.insert(n));
-    let cached = |m: &Manager| {
+async fn await_gc_update(m: &mut TestNode, val: i32) {
+    let [mid, mid_view, rc, gc] = m.syms(["mid", "mid_view", "rc", "gc"]);
+    let pump = m.wait_until(|m| {
         let deps = m.services[&mid].dep_cache.get(&mid_view);
         deps.and_then(|deps| deps.get(&(rc, gc))?.newest())
             .is_some_and(|entry| entry.0 == Value::Int { val } && entry.1.is_some())
-    };
-    let pump = async {
-        while !cached(m) {
-            m.dispatch_network_events().await;
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    };
+    });
     tokio::time::timeout(std::time::Duration::from_secs(10), pump)
         .await
         .expect("rc must answer mid's subscription");
@@ -297,36 +259,34 @@ fn assert_committed_and_recomputed(m: &mut Manager) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_participant_commits_sub_participants_before_propagating() {
-    let (mid_net, _mid_addr) = listening_node().await;
-    let (mut rc_net, rc_addr) = listening_node().await;
-    let mut m = middle_node(mid_net, &mut rc_net, &rc_addr).await;
+    let (mut rc_net, rc_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
 
     // A transaction this node is holding as a participant: it wrote `mv`, and
     // it composed an action onto `rc`, which is therefore holding a write of
     // its own until we tell it to commit.
     commit_as_participant(&mut m, &mut rc_net, &rc_addr).await;
-    assert_committed_and_recomputed(&mut m);
+    m.with(assert_committed_and_recomputed);
 }
 
 /// Commit, as a participant, a transaction that wrote `mid.mv` and has `rc` as
 /// a sub-participant
-async fn commit_as_participant(m: &mut Manager, rc_net: &mut NetworkActor, rc_addr: &Address) {
-    let mid = m.interner.insert("mid");
-    let mv = m.interner.insert("mv");
-    let rc = m.interner.insert("rc");
-    let cv = m.interner.insert("cv");
+async fn commit_as_participant(m: &mut TestNode, rc_net: &mut NetworkActor, rc_addr: &Address) {
+    let [mid, mv, rc, cv] = m.syms(["mid", "mv", "rc", "cv"]);
     let tid = TxnId {
         timestamp: 1,
         node_id: 7,
         iteration: 0,
     };
-    let mut txn = Transaction::new(tid.clone());
-    txn.written.insert(
-        (m.service_net_id_for_name(mid), mv),
-        BufferedWrite::Set(Value::Int { val: 1 }),
-    );
-    txn.participants.insert(rc_addr.clone());
-    m.txns.insert(tid.clone(), TxnEntry::new(txn));
+    m.with(|m| {
+        let mut txn = Transaction::new(tid.clone());
+        txn.written.insert(
+            (m.service_net_id_for_name(mid), mv),
+            BufferedWrite::Set(Value::Int { val: 1 }),
+        );
+        txn.participants.insert(rc_addr.clone());
+        m.txns.insert(tid.clone(), TxnEntry::new(txn));
+    });
     // What the originator commits with: both writes, neither with any history
     let clock = HashMap::from([((mid, mv), 1), ((rc, cv), 1)]);
 
@@ -353,45 +313,39 @@ async fn commit_as_participant(m: &mut Manager, rc_net: &mut NetworkActor, rc_ad
 /// `Update`, only answers subscriptions, which pins exactly that ordering.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_propagation_does_not_use_cached_participant_values() {
-    let (mid_net, _mid_addr) = listening_node().await;
-    let (mut rc_net, rc_addr) = listening_node().await;
-    let mut m = middle_node(mid_net, &mut rc_net, &rc_addr).await;
+    let (mut rc_net, rc_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
 
-    let mid = m.interner.insert("mid");
-    let mid_view = m.interner.insert("mid_view");
-    let rc = m.interner.insert("rc");
-    let gc = m.interner.insert("gc");
-    let cv = m.interner.insert("cv");
-    m.services
-        .get_mut(&mid)
-        .unwrap()
-        .dep_cache
-        .entry(mid_view)
-        .or_default()
-        .insert(
-            (rc, gc),
-            InputState::seeded((
-                Value::Int { val: 1 },
-                Some(HashMap::new()),
-                Some(HashSet::from([(rc, cv)])),
-            )),
-        );
+    let [mid, mid_view, rc, gc, cv] = m.syms(["mid", "mid_view", "rc", "gc", "cv"]);
+    m.with(|m| {
+        m.services
+            .get_mut(&mid)
+            .unwrap()
+            .dep_cache
+            .entry(mid_view)
+            .or_default()
+            .insert(
+                (rc, gc),
+                InputState::seeded((
+                    Value::Int { val: 1 },
+                    Some(HashMap::new()),
+                    Some(HashSet::from([(rc, cv)])),
+                )),
+            )
+    });
 
     commit_as_participant(&mut m, &mut rc_net, &rc_addr).await;
-    assert_committed_and_recomputed(&mut m);
+    m.with(assert_committed_and_recomputed);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_originator_commits_participants_before_propagating() {
-    let (mid_net, _mid_addr) = listening_node().await;
-    let (mut rc_net, rc_addr) = listening_node().await;
-    let mut m = middle_node(mid_net, &mut rc_net, &rc_addr).await;
+    let (mut rc_net, rc_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
 
     // `mid` originates `mv = 1; do <action on rc>`, so `rc` joins as a
     // participant holding its write until the originator commits.
-    let mid = m.interner.insert("mid");
-    let mv = m.interner.insert("mv");
-    let cv = m.interner.insert("cv");
+    let [mid, mv, cv] = m.syms(["mid", "mv", "cv"]);
     let on_rc = Value::ActionClosure {
         stmts: vec![ActionStmt::Assign {
             name: cv,
@@ -422,5 +376,5 @@ async fn test_originator_commits_participants_before_propagating() {
         _ = serve_rc(&mut rc_net) => unreachable!("the stand-in for rc runs forever"),
     };
     assert!(result.is_ok(), "the action must commit: {:?}", result);
-    assert_committed_and_recomputed(&mut m);
+    m.with(assert_committed_and_recomputed);
 }

@@ -7,6 +7,7 @@ use meerkat_lib::runtime::ast::Stmt;
 use meerkat_lib::runtime::imports::Imports;
 use meerkat_lib::runtime::interner::Interner;
 use meerkat_lib::runtime::parser;
+use meerkat_lib::runtime::testing::TestNode;
 use meerkat_lib::runtime::update::Transaction as CodeUpdate;
 
 /// Test that local imports resolve transitively and circular
@@ -944,11 +945,11 @@ async fn test_imports_fold_a_peers_startup_updates_into_its_declarations() {
         meerkat_lib::net::Address::new("/ip4/127.0.0.1/tcp/9000"),
     );
     manager.install_unified_ast(all.clone());
+    let mut node = TestNode::from_manager(manager);
     for stmt in &all {
         if let Stmt::Service { name, decls } = stmt {
-            if !manager.remote_services.contains_key(name) {
-                manager
-                    .create_service(*name, decls.clone())
+            if !node.with(|m| m.remote_services.contains_key(name)) {
+                node.create_service(*name, decls.clone())
                     .await
                     .expect("local services start");
             }
@@ -959,8 +960,7 @@ async fn test_imports_fold_a_peers_startup_updates_into_its_declarations() {
         .find(|s| matches!(s, Stmt::Update { service_name, .. } if *service_name != helper))
         .cloned()
         .expect("the program's update");
-    CodeUpdate::new(vec![update])
-        .apply(&mut manager)
+    node.apply_update(&mut CodeUpdate::new(vec![update]))
         .await
         .expect("the update resolves dep.y, which the peer declares");
     let _ = std::fs::remove_dir_all(&dir);

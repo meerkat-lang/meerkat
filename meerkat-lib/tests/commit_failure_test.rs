@@ -13,46 +13,27 @@
 use meerkat_lib::net::ast::NetValue;
 use meerkat_lib::net::types::ClockEntry;
 use meerkat_lib::net::{
-    Address, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType,
-    ServiceNetId,
+    Address, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, ServiceNetId,
 };
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Stmt, Value};
 use meerkat_lib::runtime::manager::ParkedRequest;
 use meerkat_lib::runtime::parser::parse_string;
+use meerkat_lib::runtime::testing::{listening, TestNode};
 use meerkat_lib::runtime::txn::{
     BufferedWrite, Transaction, TxnEntry, TxnId, VClock, VarLock, WaitKey,
 };
-use meerkat_lib::runtime::{Interner, Manager, Node, Symbol};
+use meerkat_lib::runtime::{Manager, Symbol};
 use std::cell::Cell;
 use std::collections::HashMap;
 
 const REASON: &str = "node below never acknowledged";
-
-/// Bring a `NetworkActor` up on an ephemeral loopback port and return it with
-/// its dialable address.
-async fn listening_node() -> (NetworkActor, Address) {
-    let mut net = NetworkActor::new(NodeType::Server)
-        .await
-        .expect("network actor");
-    let reply = net
-        .handle_command(NetworkCommand::Listen {
-            addr: Address::new("/ip4/127.0.0.1/tcp/0"),
-        })
-        .await;
-    let addr = match reply {
-        NetworkReply::ListenSuccess { addr } => addr,
-        other => panic!("expected ListenSuccess, got {:?}", other),
-    };
-    let full = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
-    (net, full)
-}
 
 /// The node under test, with `rc` redirected to the peer at `rc_addr`.
 /// `mid_view` derives from both its own `mv` and `rc.gc`; `mid_own` derives
 /// from `mv` alone. What each holds after a commit says which state the
 /// recompute actually saw. `mid` subscribes to `rc.gc` and holds its first
 /// `Update` before the test goes on.
-async fn middle_node(net: NetworkActor, rc_net: &mut NetworkActor, rc_addr: &Address) -> Manager {
+async fn middle_node(rc_net: &mut NetworkActor, rc_addr: &Address) -> TestNode {
     let code = "
         service rc {
             var cv = 1;
@@ -64,23 +45,13 @@ async fn middle_node(net: NetworkActor, rc_net: &mut NetworkActor, rc_addr: &Add
             pub def mid_own = mv * 2;
         }
     ";
-    let mut interner = Interner::new();
-    let ast = parse_string(code, &mut interner).expect("valid syntax");
-    let mut node = Node::new();
-    node.interner = interner;
-    node.unified_ast = ast.clone();
-    node.static_checks().expect("static checks must pass");
-    let local_ast = node.unified_ast.clone();
-    let mut m = node
-        .on_manager_startup(true, Some(net), HashMap::new(), &local_ast)
-        .await
-        .expect("service init must succeed");
-    let rc = m.interner.insert("rc");
-    m.remote_services
-        .insert(rc, Address::new(format!("{}/rc", rc_addr.0)));
-    let [mid, mid_view, gc] = ["mid", "mid_view", "gc"].map(|n| m.interner.insert(n));
-    let mid_id = m.services[&mid].id.clone();
-    m.subscribe_remote(rc, gc, mid_id, mid_view);
+    let (mut m, _) = TestNode::listening(code).await;
+    m.import("rc", rc_addr);
+    let [rc, mid, mid_view, gc] = m.syms(["rc", "mid", "mid_view", "gc"]);
+    m.with(|m| {
+        let mid_id = m.services[&mid].id.clone();
+        m.subscribe_remote(rc, gc, mid_id, mid_view);
+    });
     await_gc_update(&mut m, rc_net).await;
     m
 }
@@ -175,19 +146,13 @@ async fn refuse_commits(
 }
 
 /// Run the stand-in for `rc` until `mid` holds an `Update` of `rc.gc`
-async fn await_gc_update(m: &mut Manager, rc_net: &mut NetworkActor) {
-    let [mid, mid_view, rc, gc] = ["mid", "mid_view", "rc", "gc"].map(|n| m.interner.insert(n));
-    let cached = |m: &Manager| {
+async fn await_gc_update(m: &mut TestNode, rc_net: &mut NetworkActor) {
+    let [mid, mid_view, rc, gc] = m.syms(["mid", "mid_view", "rc", "gc"]);
+    let pump = m.wait_until(|m| {
         let deps = m.services[&mid].dep_cache.get(&mid_view);
         deps.and_then(|deps| deps.get(&(rc, gc))?.newest())
             .is_some_and(|entry| entry.1.is_some())
-    };
-    let pump = async {
-        while !cached(m) {
-            m.dispatch_network_events().await;
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
-        }
-    };
+    });
     let got_commit = Cell::new(false);
     tokio::select! {
         biased;
@@ -262,14 +227,12 @@ fn hold_participant_txn(
 /// The originator must not report success when a participant refused to commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_originator_surfaces_a_participant_commit_failure() {
-    let (mid_net, _mid_addr) = listening_node().await;
-    let (mut rc_net, rc_addr) = listening_node().await;
-    let mut m = middle_node(mid_net, &mut rc_net, &rc_addr).await;
+    let (mut rc_net, rc_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
 
     // `mid` originates `mv = 1; do <action on rc>`, so `rc` joins as a
     // participant.
-    let mid = m.interner.insert("mid");
-    let mv = m.interner.insert("mv");
+    let [mid, mv] = m.syms(["mid", "mv"]);
     let stmts = vec![
         ActionStmt::Assign {
             name: mv,
@@ -304,17 +267,15 @@ async fn test_originator_surfaces_a_participant_commit_failure() {
         "the participant's reason must reach the caller, got: {err}"
     );
     await_gc_update(&mut m, &mut rc_net).await;
-    assert_committed_locally(&mut m);
+    m.with(assert_committed_locally);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_read_only_commit_keeps_the_previous_binding_and_history() {
-    let (mid_net, _) = listening_node().await;
-    let (mut rc_net, rc_addr) = listening_node().await;
-    let mut m = middle_node(mid_net, &mut rc_net, &rc_addr).await;
-    let mid = m.interner.insert("mid");
-    let t = m.interner.insert("t");
-    let program = parse_string("let t = rc.gc;", &mut m.interner).unwrap();
+    let (mut rc_net, rc_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
+    let [mid, t] = m.syms(["mid", "t"]);
+    let program = m.with(|m| parse_string("let t = rc.gc;", &mut m.interner).unwrap());
     let [Stmt::ActionStmt(binding)] = program.as_slice() else {
         panic!("expected one let statement");
     };
@@ -346,21 +307,23 @@ async fn failed_read_only_commit_keeps_the_previous_binding_and_history() {
 /// queue rather than in the error path's return value.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_participant_reports_a_failed_commit_forward_and_still_propagates() {
-    let (mid_net, _mid_addr) = listening_node().await;
-    let (mut rc_net, rc_addr) = listening_node().await;
-    let mut m = middle_node(mid_net, &mut rc_net, &rc_addr).await;
+    let (mut rc_net, rc_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
 
-    let (tid, (sid, mv)) = hold_participant_txn(&mut m, &[&rc_addr]);
-    let key = WaitKey::Member(sid, mv);
-    let mid = m.interner.insert("mid");
-    let waiter = ParkedRequest::Lookup {
-        request_id: 1,
-        reply_to: String::new(),
-        service: mid,
-        member: mv,
-        tid: TxnId::new(m.node_id),
-    };
-    m.park_request_key(key.clone(), waiter);
+    let mid = m.sym("mid");
+    let (tid, key, mv) = m.with(|m| {
+        let (tid, (sid, mv)) = hold_participant_txn(m, &[&rc_addr]);
+        let key = WaitKey::Member(sid, mv);
+        let waiter = ParkedRequest::Lookup {
+            request_id: 1,
+            reply_to: String::new(),
+            service: mid,
+            member: mv,
+            tid: TxnId::new(m.node_id),
+        };
+        m.park_request_key(key.clone(), waiter);
+        (tid, key, mv)
+    });
 
     let clock = HashMap::from([((mid, mv), 1)]);
     let got_commit = Cell::new(false);
@@ -377,24 +340,25 @@ async fn test_participant_reports_a_failed_commit_forward_and_still_propagates()
         err.to_string().contains(REASON),
         "the reason must survive the hop, got: {err}"
     );
+    // Before `await_gc_update`: serving wakes what is parked on the freed
+    // keys, and takes them
     assert!(
-        m.take_freed_awaiting_wake().contains(&key),
+        m.with(|m| m.take_freed_awaiting_wake()).contains(&key),
         "the freed lock must be reported so what is parked on it gets woken"
     );
     await_gc_update(&mut m, &mut rc_net).await;
-    assert_committed_locally(&mut m);
+    m.with(assert_committed_locally);
 }
 
 /// A refused commit must not stop the commit loop: every later participant
 /// still needs its `Commit`, or it is left prepared and holding locks.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_every_participant_is_committed_after_one_refuses() {
-    let (mid_net, _mid_addr) = listening_node().await;
-    let (mut rc_net, rc_addr) = listening_node().await;
-    let (mut other_net, other_addr) = listening_node().await;
-    let mut m = middle_node(mid_net, &mut rc_net, &rc_addr).await;
-    let (tid, (_, mv)) = hold_participant_txn(&mut m, &[&rc_addr, &other_addr]);
-    let clock = HashMap::from([((m.interner.insert("mid"), mv), 1)]);
+    let (mut rc_net, rc_addr) = listening().await;
+    let (mut other_net, other_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
+    let (tid, (_, mv)) = m.with(|m| hold_participant_txn(m, &[&rc_addr, &other_addr]));
+    let clock = HashMap::from([((m.sym("mid"), mv), 1)]);
 
     // Both refuse, so whichever is sent `Commit` first, the other is only
     // reached if the loop keeps going after a failure.
@@ -426,5 +390,5 @@ async fn test_every_participant_is_committed_after_one_refuses() {
         "the error must be one of the participants' reasons, got: {err}"
     );
     await_gc_update(&mut m, &mut rc_net).await;
-    assert_committed_locally(&mut m);
+    m.with(assert_committed_locally);
 }

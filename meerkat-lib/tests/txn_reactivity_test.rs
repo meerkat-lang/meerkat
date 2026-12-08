@@ -6,44 +6,35 @@
 //! after commit. Inside one it is computed on read from the transaction's
 //! view (task 12), so it reflects the transaction's own buffered writes.
 
+use meerkat_lib::net::Address;
 use meerkat_lib::runtime::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use meerkat_lib::runtime::interpreter::EvalError;
 use meerkat_lib::runtime::manager::InputState;
 use meerkat_lib::runtime::parser::parse_string;
+use meerkat_lib::runtime::testing::TestNode;
 use meerkat_lib::runtime::txn::{Transaction, TxnEntry, TxnId, VClock, VarLock};
-use meerkat_lib::runtime::{Interner, Manager, Node};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-/// Build a `Manager` from Meerkat source, running the same static checks the
-/// CLI runs. Returns the manager and the program's `@test` blocks.
-async fn setup(code: &str) -> (Manager, Vec<(String, Vec<ActionStmt>)>) {
-    let mut interner = Interner::new();
-    let ast = parse_string(code, &mut interner).expect("valid syntax");
-    let mut node = Node::new();
-    node.interner = interner;
-    node.unified_ast = ast.clone();
-    node.static_checks().expect("static checks must pass");
+/// The address of a node that is not there
+const UNREACHABLE: &str = "/ip4/127.0.0.1/tcp/1/p2p/12D3KooWTest";
 
-    let local_ast = node.unified_ast.clone();
-    let manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .expect("service init must succeed");
-
-    let tests = ast
-        .iter()
-        .filter_map(|s| match s {
-            Stmt::Test {
-                service_name,
-                stmts,
-            } => Some((
-                manager.interner.get(*service_name).to_string(),
-                stmts.clone(),
-            )),
-            _ => None,
-        })
-        .collect();
-    (manager, tests)
+/// A node running Meerkat source, after the static checks the CLI runs, and
+/// the program's `@test` blocks
+async fn setup(code: &str) -> (TestNode, Vec<(String, Vec<ActionStmt>)>) {
+    let mut node = TestNode::new(code).await;
+    let tests = node.with(|m| {
+        let ast = parse_string(code, &mut m.interner).expect("valid syntax");
+        ast.into_iter()
+            .filter_map(|s| match s {
+                Stmt::Test {
+                    service_name,
+                    stmts,
+                } => Some((m.interner.get(service_name).to_string(), stmts)),
+                _ => None,
+            })
+            .collect()
+    });
+    (node, tests)
 }
 
 /// Run one `@test` block's statements as a single transaction.
@@ -52,22 +43,19 @@ async fn setup(code: &str) -> (Manager, Vec<(String, Vec<ActionStmt>)>) {
 /// its own transaction. Running the block as one action is what puts a write
 /// and the reads that depend on it in the same transaction.
 async fn run_test_block(
-    manager: &mut Manager,
+    m: &mut TestNode,
     service: &str,
     stmts: &[ActionStmt],
 ) -> Result<(), EvalError> {
-    let svc = manager.interner.insert(service);
-    manager.execute_action(svc, stmts).await
+    let svc = m.sym(service);
+    m.execute_action(svc, stmts).await
 }
 
 /// The statements of `action { <body> }`, resolved in the service that runs
 /// them
-fn action(m: &mut Manager, body: &str) -> Vec<ActionStmt> {
-    let ast = parse_string(
-        &format!("service tmp {{ pub def a = action {{ {body} }}; }}"),
-        &mut m.interner,
-    )
-    .unwrap();
+fn action(m: &mut TestNode, body: &str) -> Vec<ActionStmt> {
+    let source = format!("service tmp {{ pub def a = action {{ {body} }}; }}");
+    let ast = m.with(|m| parse_string(&source, &mut m.interner).unwrap());
     match &ast[0] {
         Stmt::Service { decls, .. } => match &decls[0] {
             Decl::DefDecl {
@@ -81,8 +69,8 @@ fn action(m: &mut Manager, body: &str) -> Vec<ActionStmt> {
 }
 
 /// Create a service from source after startup, as a code update would
-async fn create(m: &mut Manager, source: &str) -> Result<(), EvalError> {
-    let ast = parse_string(source, &mut m.interner).unwrap();
+async fn create(m: &mut TestNode, source: &str) -> Result<(), EvalError> {
+    let ast = m.with(|m| parse_string(source, &mut m.interner).unwrap());
     let Stmt::Service { name, decls } = ast[0].clone() else {
         panic!("expected a service")
     };
@@ -101,28 +89,30 @@ async fn test_block_carries_committed_history_between_statements() {
     )
     .await;
     for (service, stmts) in blocks {
-        let svc = m.interner.insert(&service);
+        let svc = m.sym(&service);
         m.execute_test_block(svc, &stmts).await.unwrap();
     }
 
     let [s, u, c, direct, x, next, separate] =
-        ["s", "u", "c", "direct", "x", "next", "separate"].map(|n| m.interner.insert(n));
-    let vars = &m.services[&c].vars;
-    for dest in [direct, x] {
-        assert_eq!(vars[&dest].value, Value::Int { val: 8 });
+        m.syms(["s", "u", "c", "direct", "x", "next", "separate"]);
+    m.with(|m| {
+        let vars = &m.services[&c].vars;
+        for dest in [direct, x] {
+            assert_eq!(vars[&dest].value, Value::Int { val: 8 });
+            assert_eq!(
+                vars[&dest].vector_clock,
+                VClock::from([((s, u), 1), ((c, dest), 1)])
+            );
+        }
         assert_eq!(
-            vars[&dest].vector_clock,
-            VClock::from([((s, u), 1), ((c, dest), 1)])
+            vars[&next].vector_clock,
+            VClock::from([((s, u), 1), ((c, x), 1), ((c, direct), 1), ((c, next), 1)])
         );
-    }
-    assert_eq!(
-        vars[&next].vector_clock,
-        VClock::from([((s, u), 1), ((c, x), 1), ((c, direct), 1), ((c, next), 1)])
-    );
-    assert_eq!(
-        vars[&separate].vector_clock,
-        VClock::from([((c, separate), 1)])
-    );
+        assert_eq!(
+            vars[&separate].vector_clock,
+            VClock::from([((c, separate), 1)])
+        );
+    });
 }
 
 #[tokio::test(start_paused = true)]
@@ -134,8 +124,8 @@ async fn test_block_read_and_write_respect_a_participants_write_lock() {
          @test(s) { x = 42; }",
     )
     .await;
-    let [s, x] = ["s", "x"].map(|n| m.interner.insert(n));
-    let tid = TxnId::new(m.node_id);
+    let [s, x] = m.syms(["s", "x"]);
+    let tid = m.with(|m| TxnId::new(m.node_id));
     m.execute_action_participant(s, &blocks[0].1, &[], tid.clone())
         .await
         .unwrap();
@@ -143,12 +133,15 @@ async fn test_block_read_and_write_respect_a_participants_write_lock() {
         let error = m.execute_test_block(s, stmts).await.unwrap_err();
         assert!(matches!(error, EvalError::WaitDieAbort(_)));
     }
-    let state = &m.services[&s].vars[&x];
-    assert_eq!(state.value, Value::Int { val: 0 });
-    assert!(matches!(&state.lock, VarLock::WriteLocked(holder) if holder == &tid));
+    m.with(|m| {
+        let state = &m.services[&s].vars[&x];
+        assert_eq!(state.value, Value::Int { val: 0 });
+        assert!(matches!(&state.lock, VarLock::WriteLocked(holder) if holder == &tid));
+    });
     m.abort_participant(&tid).await;
     m.execute_test_block(s, &blocks[2].1).await.unwrap();
-    assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 42 });
+    let x = m.with(|m| m.services[&s].vars[&x].value.clone());
+    assert_eq!(x, Value::Int { val: 42 });
 }
 
 #[tokio::test]
@@ -167,7 +160,7 @@ async fn failed_statement_keeps_the_previous_bindings_writes_and_clock() {
          }",
     )
     .await;
-    let [s, x, y, saved] = ["s", "x", "y", "saved"].map(|n| m.interner.insert(n));
+    let [s, x, y, saved] = m.syms(["s", "x", "y", "saved"]);
     m.execute_test_block(s, &blocks[0].1).await.unwrap();
     let stmts = &blocks[1].1;
     let mut env = Vec::new();
@@ -184,11 +177,13 @@ async fn failed_statement_keeps_the_previous_bindings_writes_and_clock() {
     assert!(matches!(error, EvalError::AssertionError(_)));
     assert_eq!(env, vec![(saved, Value::Int { val: 5 })]);
     assert_eq!(clock, VClock::from([((s, x), 1)]));
-    let vars = &m.services[&s].vars;
-    assert_eq!(vars[&x].value, Value::Int { val: 5 });
-    assert_eq!(vars[&x].vector_clock, clock);
-    assert!(matches!(vars[&x].lock, VarLock::Unlocked));
-    assert!(matches!(vars[&y].lock, VarLock::Unlocked));
+    m.with(|m| {
+        let vars = &m.services[&s].vars;
+        assert_eq!(vars[&x].value, Value::Int { val: 5 });
+        assert_eq!(vars[&x].vector_clock, clock);
+        assert!(matches!(vars[&x].lock, VarLock::Unlocked));
+        assert!(matches!(vars[&y].lock, VarLock::Unlocked));
+    });
 }
 
 /// A transaction that writes `x` must see `def y = x + 1` refreshed, including
@@ -260,9 +255,9 @@ async fn test_aborted_txn_leaves_def_unchanged() {
         "the transaction must fail at its last assertion, after refreshing `y`, got: {err}"
     );
 
-    let s = m.interner.insert("s");
-    let x = m.interner.insert("x");
-    let y = m.interner.insert("y");
+    let s = m.sym("s");
+    let x = m.sym("x");
+    let y = m.sym("y");
     assert_eq!(m.lookup(x, s, None).await.unwrap(), Value::Int { val: 0 });
     assert_eq!(m.lookup(y, s, None).await.unwrap(), Value::Int { val: 1 });
 }
@@ -305,10 +300,8 @@ async fn test_var_initialized_from_another_service_is_not_reactive() {
     }
 
     // The var must not be wired into the listener graph at all.
-    let p = m.interner.insert("p");
-    let get_n = m.interner.insert("get_n");
-    let w = m.interner.insert("w");
-    let listeners = m.services.get(&p).unwrap().listeners.get(&get_n).cloned();
+    let [p, get_n, w] = m.syms(["p", "get_n", "w"]);
+    let listeners = m.with(|m| m.services[&p].listeners.get(&get_n).cloned());
     let names: Vec<_> = listeners
         .unwrap_or_default()
         .iter()
@@ -365,9 +358,9 @@ async fn test_participant_transactional_read_sees_buffered_def() {
         ",
     )
     .await;
-    let svc = m.interner.insert("s");
-    let x = m.interner.insert("x");
-    let y = m.interner.insert("y");
+    let svc = m.sym("s");
+    let x = m.sym("x");
+    let y = m.sym("y");
 
     let tid = TxnId {
         timestamp: 1,
@@ -439,9 +432,9 @@ async fn test_failed_recompute_aborts_the_transaction() {
 
     // Aborted, so nothing was committed: `d` keeps its old value and `y` still
     // follows from it.
-    let d = m.interner.insert("d");
-    let y = m.interner.insert("y");
-    let s = m.interner.insert("s");
+    let d = m.sym("d");
+    let y = m.sym("y");
+    let s = m.sym("s");
     assert_eq!(m.lookup(d, s, None).await.unwrap(), Value::Int { val: 1 });
     assert_eq!(m.lookup(y, s, None).await.unwrap(), Value::Int { val: 100 });
 }
@@ -486,30 +479,29 @@ async fn test_remote_dependency_is_never_served_from_dep_cache() {
     )
     .await;
 
-    let rmt = m.interner.insert("rmt");
-    let gb = m.interner.insert("gb");
-    let q = m.interner.insert("q");
-    let z = m.interner.insert("z");
+    let rmt = m.sym("rmt");
+    let gb = m.sym("gb");
+    let q = m.sym("q");
+    let z = m.sym("z");
 
     // A cache entry the old behaviour would have reused instead of reading:
     // a retained pair with a clock, which the batch gate would accept.
-    m.services
-        .get_mut(&q)
-        .unwrap()
-        .dep_cache
-        .entry(z)
-        .or_default()
-        .insert(
-            (rmt, gb),
-            InputState::seeded((Value::Int { val: 100 }, Some(VClock::new()), None)),
-        );
+    m.with(|m| {
+        m.services
+            .get_mut(&q)
+            .unwrap()
+            .dep_cache
+            .entry(z)
+            .or_default()
+            .insert(
+                (rmt, gb),
+                InputState::seeded((Value::Int { val: 100 }, Some(VClock::new()), None)),
+            );
 
-    // Re-point `rmt` at another node. `lookup` consults `remote_services`
-    // first, so reads must now go over a network that is not there.
-    m.remote_services.insert(
-        rmt,
-        meerkat_lib::net::Address::new("/ip4/127.0.0.1/tcp/1/p2p/12D3KooWTest"),
-    );
+        // Re-point `rmt` at another node. `lookup` consults `remote_services`
+        // first, so reads must now go over a network that is not there.
+        m.remote_services.insert(rmt, Address::new(UNREACHABLE));
+    });
 
     let (svc, stmts) = &tests[0];
     let err = run_test_block(&mut m, svc, stmts)
@@ -521,7 +513,7 @@ async fn test_remote_dependency_is_never_served_from_dep_cache() {
     );
 
     // The write was rolled back with the rest of the transaction.
-    let p = m.interner.insert("p");
+    let p = m.sym("p");
     assert_eq!(m.lookup(p, q, None).await.unwrap(), Value::Int { val: 1 });
 }
 
@@ -557,9 +549,9 @@ async fn test_uncached_cross_service_dependency_is_read_under_the_transaction() 
     )
     .await;
 
-    let p = m.interner.insert("p");
-    let get_n = m.interner.insert("get_n");
-    let q = m.interner.insert("q");
+    let p = m.sym("p");
+    let get_n = m.sym("get_n");
+    let q = m.sym("q");
 
     // An older transaction holds `p.get_n` exclusively. Ours is younger, so
     // wait-die says it must die rather than read through.
@@ -568,13 +560,15 @@ async fn test_uncached_cross_service_dependency_is_read_under_the_transaction() 
         node_id: 1,
         iteration: 0,
     };
-    m.services
-        .get_mut(&p)
-        .unwrap()
-        .vars
-        .get_mut(&get_n)
-        .unwrap()
-        .lock = meerkat_lib::runtime::txn::VarLock::WriteLocked(holder);
+    m.with(|m| {
+        m.services
+            .get_mut(&p)
+            .unwrap()
+            .vars
+            .get_mut(&get_n)
+            .unwrap()
+            .lock = VarLock::WriteLocked(holder)
+    });
 
     let (svc, stmts) = &tests[0];
     let err = run_test_block(&mut m, svc, stmts)
@@ -586,7 +580,7 @@ async fn test_uncached_cross_service_dependency_is_read_under_the_transaction() 
     );
 
     // Nothing committed.
-    let w = m.interner.insert("w");
+    let w = m.sym("w");
     assert_eq!(m.lookup(w, q, None).await.unwrap(), Value::Int { val: 0 });
 }
 
@@ -617,9 +611,9 @@ async fn test_recompute_in_txn_read_locks_same_service_dependencies() {
     )
     .await;
 
-    let s = m.interner.insert("s");
-    let x = m.interner.insert("x");
-    let b = m.interner.insert("b");
+    let s = m.sym("s");
+    let x = m.sym("x");
+    let b = m.sym("b");
 
     // An older transaction writes `x` and then reads `def y = x + b`, which
     // recomputes `y` and so reads `b`. An unread def is never recomputed, so the
@@ -627,10 +621,10 @@ async fn test_recompute_in_txn_read_locks_same_service_dependencies() {
     // so it stays prepared, holding whatever locks it took.
     let older = TxnId {
         timestamp: 1,
-        node_id: m.node_id,
+        node_id: m.with(|m| m.node_id),
         iteration: 0,
     };
-    let y = m.interner.insert("y");
+    let y = m.sym("y");
     m.execute_action_participant(
         s,
         &[
@@ -657,19 +651,22 @@ async fn test_recompute_in_txn_read_locks_same_service_dependencies() {
     .await
     .expect("the write, and the read of `y` that recomputes it, must succeed");
 
-    assert!(
-        m.txns
+    m.with(|m| {
+        let locked = &m
+            .txns
             .get(&older)
             .expect("the participant transaction is held until commit")
             .txn
-            .locked
-            .contains(&(m.service_net_id_for_name(s), b)),
-        "`b` was read to recompute `y`, so the transaction must hold a read lock on it"
-    );
+            .locked;
+        assert!(
+            locked.contains(&(m.service_net_id_for_name(s), b)),
+            "`b` was read to recompute `y`, so the transaction must hold a read lock on it"
+        );
+    });
 
     // What the lock is for: a younger transaction must not be able to move `b`
     // under the older one. Wait-die says the younger contender dies.
-    let younger = TxnId::new(m.node_id);
+    let younger = m.with(|m| TxnId::new(m.node_id));
     let err = m
         .execute_action_participant(
             s,
@@ -700,25 +697,27 @@ async fn test_cyclic_def_read_in_a_transaction_fails() {
          @test(s) { assert(z == 2); }",
     )
     .await;
-    let [s, x, y, z] = ["s", "x", "y", "z"].map(|n| m.interner.insert(n));
+    let [s, x, y, z] = m.syms(["s", "x", "y", "z"]);
     let one = Expr::Literal {
         val: Value::Int { val: 1 },
     };
-    m.services.get_mut(&s).unwrap().defs.insert(
-        y,
-        Expr::Binop {
-            op: meerkat_lib::runtime::ast::BinOp::Add,
-            expr1: Box::new(Expr::Variable { name: z }),
-            expr2: Box::new(one),
-        },
-    );
+    m.with(|m| {
+        m.services.get_mut(&s).unwrap().defs.insert(
+            y,
+            Expr::Binop {
+                op: meerkat_lib::runtime::ast::BinOp::Add,
+                expr1: Box::new(Expr::Variable { name: z }),
+                expr2: Box::new(one),
+            },
+        )
+    });
     let (svc, stmts) = &tests[0];
     let err = run_test_block(&mut m, svc, stmts).await.unwrap_err();
     assert!(
         err.to_string().contains("Cyclic definition: 's.z'"),
         "got: {err}"
     );
-    assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+    assert!(m.with(|m| matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked)));
 }
 
 /// A def whose last propagation failed keeps its old value outside
@@ -732,7 +731,7 @@ async fn test_def_whose_propagation_failed_is_not_read_stale() {
          @test(s) { assert(y == 100); }",
     )
     .await;
-    let [s, y] = ["s", "y"].map(|n| m.interner.insert(n));
+    let [s, y] = m.syms(["s", "y"]);
     m.execute_test_block(s, &blocks[0].1).await.unwrap();
     assert_eq!(m.lookup(y, s, None).await.unwrap(), Value::Int { val: 100 });
     let err = m.execute_test_block(s, &blocks[1].1).await.unwrap_err();
@@ -758,7 +757,7 @@ async fn test_def_over_a_table_sees_rows_inserted_in_the_transaction() {
          }",
     )
     .await;
-    let [s, total] = ["s", "total"].map(|n| m.interner.insert(n));
+    let [s, total] = m.syms(["s", "total"]);
     m.execute_test_block(s, &blocks[0].1).await.unwrap();
     assert_eq!(
         m.lookup(total, s, None).await.unwrap(),
@@ -782,10 +781,12 @@ async fn test_fold_function_accumulator_dependencies() {
         }",
     )
     .await;
-    let [s, x, folded, result] = ["s", "x", "folded", "result"].map(|n| m.interner.insert(n));
-    let graph = &m.services[&s].graphs.reactive_graph;
-    assert!(graph.contains_edge(x, folded));
-    assert!(graph.contains_edge(x, result));
+    let [s, x, folded, result] = m.syms(["s", "x", "folded", "result"]);
+    m.with(|m| {
+        let graph = &m.services[&s].graphs.reactive_graph;
+        assert!(graph.contains_edge(x, folded));
+        assert!(graph.contains_edge(x, result));
+    });
 }
 
 /// A summary can gain captures without changing its function ID. Both fold
@@ -814,13 +815,12 @@ async fn test_fold_summary_growth_preserves_snapshot_reads() {
             }}"
         ))
         .await;
-        let [s, x, t, result, observed] =
-            ["s", "x", "t", "result", "observed"].map(|n| m.interner.insert(n));
+        let [s, x, t, result, observed] = m.syms(["s", "x", "t", "result", "observed"]);
         assert!(
-            m.services[&s]
+            m.with(|m| m.services[&s]
                 .graphs
                 .reactive_graph
-                .contains_edge(x, result),
+                .contains_edge(x, result)),
             "{reducer}: later iterations must see the summary's added capture"
         );
 
@@ -828,19 +828,21 @@ async fn test_fold_summary_growth_preserves_snapshot_reads() {
         m.execute_action(s, &seed).await.unwrap();
         // Inspect stored values: a transactional read could recompute a def
         // and hide a failure in propagation.
-        assert_eq!(m.services[&s].vars[&observed].value, Value::Int { val: 12 });
+        assert_eq!(m.stored_value(s, observed), Value::Int { val: 12 });
 
         let change = action(&mut m, "x = 20;");
         m.execute_action(s, &change).await.unwrap();
-        let vars = &m.services[&s].vars;
-        assert_eq!(vars[&observed].value, Value::Int { val: 22 });
-        let mut expected_clock = vars[&t].vector_clock.clone();
-        for (&source, &version) in &vars[&x].vector_clock {
-            let current = expected_clock.entry(source).or_default();
-            *current = (*current).max(version);
-        }
-        assert_eq!(vars[&result].vector_clock, expected_clock);
-        assert_eq!(vars[&observed].vector_clock, expected_clock);
+        m.with(|m| {
+            let vars = &m.services[&s].vars;
+            assert_eq!(vars[&observed].value, Value::Int { val: 22 });
+            let mut expected_clock = vars[&t].vector_clock.clone();
+            for (&source, &version) in &vars[&x].vector_clock {
+                let current = expected_clock.entry(source).or_default();
+                *current = (*current).max(version);
+            }
+            assert_eq!(vars[&result].vector_clock, expected_clock);
+            assert_eq!(vars[&observed].vector_clock, expected_clock);
+        });
     }
 }
 
@@ -863,17 +865,17 @@ async fn test_closure_chain_summary_growth_preserves_reads() {
         }",
     )
     .await;
-    let [s, x, result] = ["s", "x", "result"].map(|n| m.interner.insert(n));
-    assert!(m.services[&s]
+    let [s, x, result] = m.syms(["s", "x", "result"]);
+    assert!(m.with(|m| m.services[&s]
         .graphs
         .reactive_graph
-        .contains_edge(x, result));
+        .contains_edge(x, result)));
     // -8 from wrap(wrap(one)), then x + 1 and x + 2 from the wrapped fx
-    assert_eq!(m.services[&s].vars[&result].value, Value::Int { val: 15 });
+    assert_eq!(m.stored_value(s, result), Value::Int { val: 15 });
 
     let change = action(&mut m, "x = 20;");
     m.execute_action(s, &change).await.unwrap();
-    assert_eq!(m.services[&s].vars[&result].value, Value::Int { val: 35 });
+    assert_eq!(m.stored_value(s, result), Value::Int { val: 35 });
 }
 
 /// A curried reducer's outer function calls `acc(0)`; the inner function it
@@ -899,20 +901,20 @@ async fn test_fold_curried_reducer_sees_growth_after_its_outer_call() {
         }",
     )
     .await;
-    let [s, x, folded, observed] = ["s", "x", "folded", "observed"].map(|n| m.interner.insert(n));
-    assert!(m.services[&s]
+    let [s, x, folded, observed] = m.syms(["s", "x", "folded", "observed"]);
+    assert!(m.with(|m| m.services[&s]
         .graphs
         .reactive_graph
-        .contains_edge(x, folded));
+        .contains_edge(x, folded)));
 
     let seed = action(&mut m, "insert {-1} into t insert {1} into t");
     m.execute_action(s, &seed).await.unwrap();
     // Row -1 replaces acc with wrap(fx); row 1 reads x through acc(0)
-    assert_eq!(m.services[&s].vars[&observed].value, Value::Int { val: 12 });
+    assert_eq!(m.stored_value(s, observed), Value::Int { val: 12 });
 
     let change = action(&mut m, "x = 20;");
     m.execute_action(s, &change).await.unwrap();
-    assert_eq!(m.services[&s].vars[&observed].value, Value::Int { val: 22 });
+    assert_eq!(m.stored_value(s, observed), Value::Int { val: 22 });
 }
 
 /// A participant's read of a def locks, under the transaction, the def and
@@ -925,7 +927,7 @@ async fn test_participant_read_of_a_def_locks_its_inputs() {
          @test(s) { x = 1; }",
     )
     .await;
-    let [s, x, b, y] = ["s", "x", "b", "y"].map(|n| m.interner.insert(n));
+    let [s, x, b, y] = m.syms(["s", "x", "b", "y"]);
     m.execute_test_block(s, &blocks[0].1).await.unwrap();
     let tid = TxnId {
         timestamp: 1,
@@ -936,17 +938,21 @@ async fn test_participant_read_of_a_def_locks_its_inputs() {
     assert_eq!(value, Value::Int { val: 6 });
     assert_eq!(clock, Some(VClock::from([((s, x), 1)])));
     assert_eq!(sources, Some(HashSet::from([(s, x), (s, b)])));
-    let sid = m.service_net_id_for_name(s);
-    for member in [x, b, y] {
-        assert!(m.txns[&tid].txn.locked.contains(&(sid.clone(), member)));
-    }
+    m.with(|m| {
+        let sid = m.service_net_id_for_name(s);
+        for member in [x, b, y] {
+            assert!(m.txns[&tid].txn.locked.contains(&(sid.clone(), member)));
+        }
+    });
     m.abort_participant(&tid).await;
-    for member in [x, b, y] {
-        assert!(matches!(
-            m.services[&s].vars[&member].lock,
-            VarLock::Unlocked
-        ));
-    }
+    m.with(|m| {
+        for member in [x, b, y] {
+            assert!(matches!(
+                m.services[&s].vars[&member].lock,
+                VarLock::Unlocked
+            ));
+        }
+    });
 }
 
 /// A read inside a recompute that must wait returns `WaitOn` unchanged, so
@@ -955,33 +961,37 @@ async fn test_participant_read_of_a_def_locks_its_inputs() {
 #[tokio::test]
 async fn test_wait_inside_a_recompute_parks_and_resumes() {
     let (mut m, _) = setup("service s { var x = 0; pub def y = x + 1; }").await;
-    let [s, x] = ["s", "x"].map(|n| m.interner.insert(n));
+    let [s, x] = m.syms(["s", "x"]);
     let stmts = action(&mut m, "assert(y == 1);");
-    let tid = TxnId::new(m.node_id);
+    let tid = m.with(|m| TxnId::new(m.node_id));
     let younger = TxnId {
         timestamp: u128::MAX,
         node_id: 1,
         iteration: 0,
     };
-    m.services
-        .get_mut(&s)
-        .unwrap()
-        .vars
-        .get_mut(&x)
-        .unwrap()
-        .lock = VarLock::WriteLocked(younger);
+    m.with(|m| {
+        m.services
+            .get_mut(&s)
+            .unwrap()
+            .vars
+            .get_mut(&x)
+            .unwrap()
+            .lock = VarLock::WriteLocked(younger)
+    });
     let err = m
         .execute_action_participant(s, &stmts, &[], tid.clone())
         .await
         .unwrap_err();
     assert!(matches!(err, EvalError::WaitOn(_)), "got: {err}");
-    m.services
-        .get_mut(&s)
-        .unwrap()
-        .vars
-        .get_mut(&x)
-        .unwrap()
-        .lock = VarLock::Unlocked;
+    m.with(|m| {
+        m.services
+            .get_mut(&s)
+            .unwrap()
+            .vars
+            .get_mut(&x)
+            .unwrap()
+            .lock = VarLock::Unlocked
+    });
     m.execute_action_participant(s, &stmts, &[], tid)
         .await
         .unwrap();
@@ -1002,14 +1012,15 @@ async fn test_initialization_pairs_defs_with_what_they_read() {
          @test(s) { y = 3; }",
     )
     .await;
-    let [s, flag, x, y, n, a, b, rmt] =
-        ["s", "flag", "x", "y", "n", "a", "b", "rmt"].map(|name| m.interner.insert(name));
-    assert_eq!(
-        m.services[&n].vars[&a].sources,
-        Some(HashSet::from([(s, flag), (s, x)]))
-    );
+    let [s, flag, x, y, n, a, b, rmt] = m.syms(["s", "flag", "x", "y", "n", "a", "b", "rmt"]);
     let both = Some(HashSet::from([(s, flag), (s, x), (s, y)]));
-    assert_eq!(m.services[&n].vars[&b].sources, both);
+    m.with(|m| {
+        assert_eq!(
+            m.services[&n].vars[&a].sources,
+            Some(HashSet::from([(s, flag), (s, x)]))
+        );
+        assert_eq!(m.services[&n].vars[&b].sources, both);
+    });
 
     // `s.y` advances; `b` reads it directly, `a` not at all
     m.execute_test_block(s, &blocks[0].1).await.unwrap();
@@ -1019,29 +1030,32 @@ async fn test_initialization_pairs_defs_with_what_they_read() {
     )
     .await
     .unwrap();
-    let n2 = m.interner.insert("n2");
-    assert_eq!(m.services[&n2].vars[&b].value, Value::Int { val: 4 });
-    assert_eq!(m.services[&n2].vars[&b].sources, both);
-    assert_eq!(m.services[&n2].vars[&a].vector_clock.get(&(s, y)), None);
+    let n2 = m.sym("n2");
+    m.with(|m| {
+        let vars = &m.services[&n2].vars;
+        assert_eq!(vars[&b].value, Value::Int { val: 4 });
+        assert_eq!(vars[&b].sources, both);
+        assert_eq!(vars[&a].vector_clock.get(&(s, y)), None);
 
-    // A remote branch not taken
-    m.services.remove(&rmt);
-    m.remote_services.insert(
-        rmt,
-        meerkat_lib::net::Address::new("/ip4/127.0.0.1/tcp/1/p2p/12D3KooWTest"),
-    );
+        // A remote branch not taken
+        m.services.remove(&rmt);
+        m.remote_services.insert(rmt, Address::new(UNREACHABLE));
+    });
     create(
         &mut m,
         "service n3 { var f = true; var v = 1; pub def a = if f then v else rmt.w; pub def b = a + 1; }",
     )
     .await
     .unwrap();
-    let n3 = m.interner.insert("n3");
-    let [f, v] = ["f", "v"].map(|name| m.interner.insert(name));
+    let n3 = m.sym("n3");
+    let [f, v] = m.syms(["f", "v"]);
     let read = Some(HashSet::from([(n3, f), (n3, v)]));
-    assert_eq!(m.services[&n3].vars[&b].value, Value::Int { val: 2 });
-    assert_eq!(m.services[&n3].vars[&a].sources, read);
-    assert_eq!(m.services[&n3].vars[&b].sources, read);
+    m.with(|m| {
+        let vars = &m.services[&n3].vars;
+        assert_eq!(vars[&b].value, Value::Int { val: 2 });
+        assert_eq!(vars[&a].sources, read);
+        assert_eq!(vars[&b].sources, read);
+    });
 }
 
 /// The commit stamp covers what a transaction read. A def's input in a branch
@@ -1058,16 +1072,18 @@ async fn test_untaken_input_of_a_def_stays_out_of_the_commit_stamp() {
          @test(s) { out = d; }",
     )
     .await;
-    let [s, x, out] = ["s", "x", "out"].map(|n| m.interner.insert(n));
+    let [s, x, out] = m.syms(["s", "x", "out"]);
     for (_, stmts) in &blocks {
         m.execute_test_block(s, stmts).await.unwrap();
     }
-    let state = &m.services[&s].vars[&out];
-    assert_eq!(state.value, Value::Int { val: 3 });
-    assert_eq!(
-        state.vector_clock,
-        VClock::from([((s, x), 1), ((s, out), 1)])
-    );
+    m.with(|m| {
+        let state = &m.services[&s].vars[&out];
+        assert_eq!(state.value, Value::Int { val: 3 });
+        assert_eq!(
+            state.vector_clock,
+            VClock::from([((s, x), 1), ((s, out), 1)])
+        );
+    });
 }
 
 /// Initialization pairs a def that reads another service's def with the pair
@@ -1082,27 +1098,31 @@ async fn test_initialization_pairs_a_computed_def_with_its_own_clock() {
          @test(s) { v = 5; }",
     )
     .await;
-    let [s, v, d, a] = ["s", "v", "d", "a"].map(|n| m.interner.insert(n));
+    let [s, v, d, a] = m.syms(["s", "v", "d", "a"]);
     m.execute_test_block(s, &blocks[0].1).await.unwrap();
     // Propagation has not caught up: `d` keeps the value and clock from
     // before the write to `v`
-    let stale = m.services.get_mut(&s).unwrap().vars.get_mut(&d).unwrap();
-    stale.value = Value::Int { val: 2 };
-    stale.vector_clock = VClock::new();
+    m.with(|m| {
+        let stale = m.services.get_mut(&s).unwrap().vars.get_mut(&d).unwrap();
+        stale.value = Value::Int { val: 2 };
+        stale.vector_clock = VClock::new();
+    });
 
     create(&mut m, "service n { pub def a = s.d; }")
         .await
         .unwrap();
-    let n = m.interner.insert("n");
-    let state = &m.services[&n].vars[&a];
-    assert_eq!(state.value, Value::Int { val: 6 });
-    assert_eq!(state.vector_clock, VClock::from([((s, v), 1)]));
+    let n = m.sym("n");
+    m.with(|m| {
+        let state = &m.services[&n].vars[&a];
+        assert_eq!(state.value, Value::Int { val: 6 });
+        assert_eq!(state.vector_clock, VClock::from([((s, v), 1)]));
+    });
 
     create(&mut m, "service n2 { pub def a = s.d + s.v; }")
         .await
         .unwrap();
-    let n2 = m.interner.insert("n2");
-    assert_eq!(m.services[&n2].vars[&a].value, Value::Int { val: 11 });
+    let n2 = m.sym("n2");
+    assert_eq!(m.stored_value(n2, a), Value::Int { val: 11 });
 }
 
 /// A `for` loop is one transaction: each write invalidates the defs computed
@@ -1121,7 +1141,7 @@ async fn test_writes_in_a_loop_refresh_memoised_defs() {
          }",
     )
     .await;
-    let s = m.interner.insert("s");
+    let s = m.sym("s");
     m.execute_test_block(s, &blocks[0].1).await.unwrap();
 }
 
@@ -1136,15 +1156,15 @@ async fn test_memoised_def_is_not_computed_again() {
          service q { pub def z = rmt.gb + 1; }",
     )
     .await;
-    let [rmt, q, z] = ["rmt", "q", "z"].map(|n| m.interner.insert(n));
-    let tid = TxnId::new(m.node_id);
-    m.txns
-        .insert(tid.clone(), TxnEntry::new(Transaction::new(tid.clone())));
+    let [rmt, q, z] = m.syms(["rmt", "q", "z"]);
+    let tid = m.with(|m| {
+        let tid = TxnId::new(m.node_id);
+        m.txns
+            .insert(tid.clone(), TxnEntry::new(Transaction::new(tid.clone())));
+        tid
+    });
     let first = m.lookup(z, q, Some(&tid)).await.unwrap();
-    m.remote_services.insert(
-        rmt,
-        meerkat_lib::net::Address::new("/ip4/127.0.0.1/tcp/1/p2p/12D3KooWTest"),
-    );
+    m.with(|m| m.remote_services.insert(rmt, Address::new(UNREACHABLE)));
     let second = m.lookup(z, q, Some(&tid)).await.unwrap();
     assert_eq!(
         (first, second),
@@ -1162,14 +1182,16 @@ async fn test_invalidated_def_leaves_its_inputs_in_the_commit_stamp() {
          @test(s) { for i in 0..1 { let before = y; u = 5; out = y + before; } }",
     )
     .await;
-    let [s, u, v, out] = ["s", "u", "v", "out"].map(|n| m.interner.insert(n));
+    let [s, u, v, out] = m.syms(["s", "u", "v", "out"]);
     for (_, stmts) in &blocks {
         m.execute_test_block(s, stmts).await.unwrap();
     }
-    let state = &m.services[&s].vars[&out];
-    assert_eq!(state.value, Value::Int { val: 10 });
-    assert_eq!(state.vector_clock.get(&(s, v)), Some(&1));
-    assert_eq!(state.vector_clock.get(&(s, u)), Some(&2));
+    m.with(|m| {
+        let state = &m.services[&s].vars[&out];
+        assert_eq!(state.value, Value::Int { val: 10 });
+        assert_eq!(state.vector_clock.get(&(s, v)), Some(&1));
+        assert_eq!(state.vector_clock.get(&(s, u)), Some(&2));
+    });
 }
 
 /// A def initialized with what it read, without the input of its untaken
@@ -1184,8 +1206,8 @@ async fn test_def_initialized_with_its_reads_propagates_as_its_branch_flips() {
          @test(s) { flag = true; } @test(s) { x = 5; }",
     )
     .await;
-    let [s, a, b, y] = ["s", "a", "b", "y"].map(|n| m.interner.insert(n));
-    let a_sources = m.services[&s].vars[&a].sources.clone().unwrap();
+    let [s, a, b, y] = m.syms(["s", "a", "b", "y"]);
+    let a_sources = m.with(|m| m.services[&s].vars[&a].sources.clone().unwrap());
     assert!(!a_sources.contains(&(s, y)));
     for ((_, stmts), expected) in blocks.iter().zip([4, 6, 14, 8, 12]) {
         m.execute_test_block(s, stmts).await.unwrap();

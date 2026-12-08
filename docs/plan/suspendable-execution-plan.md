@@ -1,7 +1,7 @@
 # Implementation plan: suspendable execution (#213)
 
-Status: PR 1 (#346) and PR 2 (#347) merged; PR 3 (one transaction table)
-implemented; PRs 4a–4c and 5 remain. Originally drafted 2026-12-06 after #28
+Status: PR 1 (#346), PR 2 (#347) and PR 3 (#350) merged; PR 4a in review (#352);
+PRs 4b, 4c and 5 remain. Originally drafted 2026-12-06 after #28
 completed with slice F (#335).
 
 The design is [Suspendable execution](../design/suspendable-execution.md),
@@ -305,8 +305,22 @@ Land it after PR 3, whose transaction-access changes touch the same call sites.
   `fixture.with(|m: &mut Manager| ...)` plus async operation methods
   (`execute_action`, `execute_statement`, `create_service`, `lookup`, etc.)
   rather than returning `&mut Manager`. Over today's owned `Manager`, `with` is
-  `f(&mut self.manager)`; in PR 4c only the fixture internals switch to
-  `self.handle.with(f)` and `Runtime`, with zero call-site churn.
+  `f(&mut self.manager)`; in PR 4c the fixture internals switch to
+  `self.handle.with(f)` and `Runtime`, and most call sites stay as they are.
+- The fixture is `runtime::testing::TestNode`, compiled for the crate's own
+  tests and under a `test-support` feature that a self dev-dependency enables
+  for the integration tests. Wrappers are added only as migrated tests need
+  them, and none for task 09's parking internals, which PR 5 deletes.
+- Tests that poll an operation's future and drop it to check cleanup stay on a
+  bare `Manager`: after PR 4c, dropping a command's result does not cancel the
+  work, so through the fixture they would silently test something else.
+- PR 4c's fixture must drive the runtime while an operation is awaited, keep
+  tasks an operation leaves suspended alive across calls, tear them down when
+  the node is dropped, and keep inbox injection deterministic for tests that
+  need a delivery enqueued before a reply. Tests race `TestNode::serve`
+  against other work in `select!` and drop it, so dropping it must be safe:
+  it stops driving the runtime without destroying suspended tasks, which the
+  fixture keeps until they resume or it cleans them up.
 - Migrate `--test-locks` (`run_lock_test_client` in `meerkat/src/main.rs`) off
   direct `Manager::send_and_await_reply` onto a thin `NetworkActor` harness or
   the shared fixture.

@@ -728,37 +728,43 @@ impl LockClient {
             reply_to: self.reply_to.clone(),
         };
         self.net.send_message(self.node(service)?, msg)?;
-        let response = async {
-            loop {
-                match self.net.recv_event().await {
-                    Some(NetworkEvent::MessageReceived {
-                        msg:
-                            MeerkatMessage::LockResponse {
-                                request_id: id,
-                                success,
-                                error,
-                                ..
-                            },
-                        ..
-                    }) if id == request_id => {
-                        return Ok(if success {
-                            Ok(())
-                        } else {
-                            Err(error.unwrap_or_default())
-                        });
-                    }
-                    Some(NetworkEvent::SendFailed { error, .. }) => {
-                        return Err(format!("LockRequest to {service} failed: {error:?}"))
-                    }
-                    Some(_) => {}
-                    None => return Err("network closed".to_string()),
+        // As `send_and_await_reply`: a `WaitParked` keepalive for this request
+        // means its owner parked it and still holds it, so it moves the deadline
+        let mut deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
+        loop {
+            let event = tokio::time::timeout_at(deadline, self.net.recv_event())
+                .await
+                .map_err(|_| format!("Timeout waiting for lock response from Node {service}"))?;
+            match event {
+                Some(NetworkEvent::MessageReceived {
+                    msg:
+                        MeerkatMessage::LockResponse {
+                            request_id: id,
+                            success,
+                            error,
+                            ..
+                        },
+                    ..
+                }) if id == request_id => {
+                    return Ok(if success {
+                        Ok(())
+                    } else {
+                        Err(error.unwrap_or_default())
+                    });
                 }
+                Some(NetworkEvent::MessageReceived {
+                    msg: MeerkatMessage::WaitParked { request_id: id },
+                    ..
+                }) if id == request_id => {
+                    deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
+                }
+                Some(NetworkEvent::SendFailed { error, .. }) => {
+                    return Err(format!("LockRequest to {service} failed: {error:?}").into())
+                }
+                Some(_) => {}
+                None => return Err("network closed".into()),
             }
-        };
-        let timeout = format!("Timeout waiting for lock response from Node {service}");
-        Ok(tokio::time::timeout(REPLY_TIMEOUT, response)
-            .await
-            .map_err(|_| timeout)??)
+        }
     }
 }
 

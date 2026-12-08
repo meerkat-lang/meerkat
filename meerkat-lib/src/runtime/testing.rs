@@ -10,7 +10,6 @@
 
 use crate::ast::{ActionStmt, Decl, Value};
 use crate::net::{Address, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType};
-use crate::runtime::driver::Runtime;
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::EvalError;
 use crate::runtime::parser::parse_string;
@@ -57,9 +56,13 @@ impl TestNode {
         f(&mut self.manager)
     }
 
-    /// Hand network reception to a `Runtime`, as the CLI does
-    pub fn attach_runtime(&mut self) {
-        self.manager = Runtime::new(std::mem::take(&mut self.manager)).manager;
+    /// Hand network reception to a `Runtime`, as the CLI does. Only once,
+    /// and after any [`inbox`](Self::inbox)
+    #[cfg(test)]
+    pub(crate) fn attach_runtime(&mut self) {
+        assert!(self.manager.inbox.is_none(), "runtime already attached");
+        self.manager =
+            crate::runtime::driver::Runtime::new(std::mem::take(&mut self.manager)).manager;
     }
 
     /// Reach `service` at the node listening on `address`
@@ -70,7 +73,7 @@ impl TestNode {
     }
 
     /// A sender for events the node receives as if from the network. See
-    /// [`inbox`]
+    /// [`inbox`]. Call it before [`attach_runtime`](Self::attach_runtime)
     pub fn inbox(&mut self) -> mpsc::UnboundedSender<NetworkEvent> {
         inbox(&mut self.manager)
     }
@@ -96,7 +99,7 @@ impl TestNode {
 
     /// The value stored for `service.member`, as propagation left it,
     /// without evaluating anything (unlike `lookup`)
-    pub fn stored_value(&mut self, service: Symbol, member: Symbol) -> Value {
+    pub fn stored_value(&self, service: Symbol, member: Symbol) -> Value {
         self.manager.services[&service].vars[&member].value.clone()
     }
 
@@ -178,6 +181,10 @@ impl TestNode {
 /// travels on its own stream, so two messages can arrive in either order; a
 /// test that needs a delivery enqueued before a reply injects it here first
 pub(crate) fn inbox(manager: &mut Manager) -> mpsc::UnboundedSender<NetworkEvent> {
+    assert!(
+        manager.inbox.is_none(),
+        "inject before attaching a runtime: it takes the network's receiver"
+    );
     let (sender, receiver) = mpsc::unbounded_channel();
     let net = manager.network.as_mut().unwrap();
     let mut received = std::mem::replace(&mut net.event_rx, receiver);

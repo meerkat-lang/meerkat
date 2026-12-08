@@ -317,7 +317,8 @@ Land it after PR 3, whose transaction-access changes touch the same call sites.
 - PR 4c's fixture must drive the runtime while an operation is awaited, keep
   tasks an operation leaves suspended alive across calls, tear them down when
   the node is dropped, and keep inbox injection deterministic for tests that
-  need a delivery enqueued before a reply.
+  need a delivery enqueued before a reply. Tests race `TestNode::serve`
+  against other work in `select!` and drop it, so dropping it must be safe.
 - Migrate `--test-locks` (`run_lock_test_client` in `meerkat/src/main.rs`) off
   direct `Manager::send_and_await_reply` onto a thin `NetworkActor` harness or
   the shared fixture.

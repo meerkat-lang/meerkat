@@ -8,12 +8,14 @@
 //! operation's future to check its cleanup test the pre-4c mechanism and stay
 //! on a bare `Manager`: after 4c, dropping a result does not cancel the work.
 
-use crate::ast::{ActionStmt, Decl, Value};
+use crate::ast::{ActionStmt, Decl, Expr, Value};
+use crate::net::LockGroup;
 use crate::net::{Address, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType};
 use crate::runtime::interner::Symbol;
-use crate::runtime::interpreter::EvalError;
+use crate::runtime::interpreter::{eval, EvalContext, EvalError};
 use crate::runtime::parser::parse_string;
 use crate::runtime::txn::{ReadEntry, TxnId, VClock};
+use crate::runtime::update::Transaction;
 use crate::runtime::{Manager, Node};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -35,7 +37,14 @@ impl TestNode {
             .on_manager_startup(true, network, HashMap::new(), &ast)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(Self { manager })
+        Ok(Self::from_manager(manager))
+    }
+
+    /// A node for a `Manager` a test set up itself, such as from a prepared
+    /// `Node`. The test gives it up: from here on it reaches it only through
+    /// the node
+    pub fn from_manager(manager: Manager) -> Self {
+        Self { manager }
     }
 
     /// A node running `source`, with no network
@@ -79,9 +88,18 @@ impl TestNode {
     }
 
     /// Serve peers' requests, never returning: for a node a test does not
-    /// drive, raced against one it does
+    /// drive, raced against one it does. Dropping it stops serving and loses
+    /// nothing a later call or `serve` would pick up
     pub async fn serve(&mut self) {
         loop {
+            self.manager.serve_network_events().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// Serve, as [`serve`](Self::serve) does, until `ready` holds
+    pub async fn wait_until(&mut self, mut ready: impl FnMut(&Manager) -> bool) {
+        while !ready(&self.manager) {
             self.manager.serve_network_events().await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -173,6 +191,51 @@ impl TestNode {
 
     pub async fn abort_participant(&mut self, tid: &TxnId) {
         self.manager.abort_participant(tid).await
+    }
+
+    pub async fn commit_participant(
+        &mut self,
+        tid: &TxnId,
+        clock: &VClock,
+    ) -> Result<(), EvalError> {
+        self.manager.commit_participant(tid, clock).await
+    }
+
+    pub async fn handle_lock_request(
+        &mut self,
+        txn_id: TxnId,
+        services: HashMap<String, LockGroup>,
+    ) -> Result<(), EvalError> {
+        self.manager.handle_lock_request(txn_id, services).await
+    }
+
+    /// `update.poll`: apply a code update and wait for the first values of
+    /// what it introduces
+    pub async fn poll_update(&mut self, update: &mut Transaction) -> Result<(), EvalError> {
+        update.poll(&mut self.manager).await
+    }
+
+    /// `update.apply`: apply a code update, returning what it introduces
+    pub async fn apply_update(
+        &mut self,
+        update: &mut Transaction,
+    ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
+        update.apply(&mut self.manager).await
+    }
+
+    /// Evaluate `expr` in `service`, outside any transaction
+    pub async fn eval(
+        &mut self,
+        service: Symbol,
+        expr: &Expr,
+        env: &[(Symbol, Value)],
+    ) -> Result<Value, EvalError> {
+        let mut ctx = EvalContext {
+            manager: &mut self.manager,
+            service_name: service,
+            txn: None,
+        };
+        eval(expr, env, &mut ctx).await
     }
 }
 

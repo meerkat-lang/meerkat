@@ -1,0 +1,8 @@
+// D4: the bottom of the diamond. `ok` would flash false on a glitch:
+// a new left.a paired with a stale right.b (or vice versa).
+import left
+import right
+
+service bottom {
+    pub def ok = right.b == 2 * left.a;
+}

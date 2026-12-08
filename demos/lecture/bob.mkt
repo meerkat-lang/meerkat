@@ -1,0 +1,6 @@
+// D2/D3: one bank account per server.
+service bob {
+    var balance = 100;
+    pub def withdraw = fn (n: int) => action { balance = balance - n; };
+    pub def deposit  = fn (n: int) => action { balance = balance + n; };
+}

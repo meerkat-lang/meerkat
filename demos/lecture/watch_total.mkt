@@ -1,0 +1,7 @@
+// D2: a reactive view over two remote services. Run with --watch.
+import alice
+import bob
+
+service view {
+    pub def total = alice.balance + bob.balance;
+}

@@ -1,0 +1,5 @@
+// D4: the source of a diamond.
+service src {
+    var x = 1;
+    pub def bump = action { x = x + 1; };
+}

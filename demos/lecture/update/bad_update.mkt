@@ -1,0 +1,10 @@
+// D6 step 1: change the type of inverter.generating (bool -> string).
+// home.solar uses it as a condition, so this update must be REJECTED.
+import inverter
+import home
+
+service controller {}
+
+update inverter {
+    var generating: string = "grid_tied";
+}

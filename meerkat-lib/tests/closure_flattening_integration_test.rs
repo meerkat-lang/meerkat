@@ -7,35 +7,17 @@
 
 use meerkat_lib::runtime::{
     ast::{Expr, Stmt, Value},
-    interpreter::{eval, EvalContext},
     parser::parse_string,
-    Interner, Node,
+    testing::TestNode,
+    Node,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// Helper function to parse a program string and initialize a Node
 fn setup_node(input: &str) -> (Node, Vec<Stmt>) {
     let mut node = Node::new();
     let stmts = parse_string(input, &mut node.interner).expect("Test input must be valid syntax");
     (node, stmts)
-}
-
-/// Helper function to initialize a Manager with a given Meerkat code snippet
-async fn setup_manager(code: &str, interner: &mut Interner) -> meerkat_lib::runtime::Manager {
-    let initial_ast = parse_string(code, interner).unwrap();
-    let mut node = Node::new();
-    node.interner = interner.clone();
-    node.unified_ast = initial_ast;
-    node.static_checks().unwrap();
-
-    let local_ast = node.unified_ast.clone();
-    let manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .unwrap();
-
-    *interner = manager.interner.clone();
-    manager
 }
 
 /// Verify that free_var analysis correctly extracts free variables from closures
@@ -101,15 +83,12 @@ async fn test_action_closure_dynamic_service_state() {
             };
         }
     ";
-    let mut interner = Interner::new();
-    let mut mgr = setup_manager(code, &mut interner).await;
+    let mut node = TestNode::new(code).await;
 
-    let svc_sym = interner.insert("counter");
-    let inc_sym = interner.insert("inc");
-    let count_sym = interner.insert("count");
+    let [svc_sym, inc_sym, count_sym] = node.syms(["counter", "inc", "count"]);
 
-    let inc_expr = {
-        let service = mgr
+    let inc_expr = node.with(|m| {
+        let service = m
             .services
             .get(&svc_sym)
             .expect("Service counter must exist");
@@ -118,14 +97,9 @@ async fn test_action_closure_dynamic_service_state() {
             .get(&inc_sym)
             .expect("inc def must exist")
             .clone()
-    };
+    });
 
-    let mut ctx = EvalContext {
-        manager: &mut mgr,
-        service_name: svc_sym,
-        txn: None,
-    };
-    let inc_val = eval(&inc_expr, &[], &mut ctx).await.unwrap();
+    let inc_val = node.eval(svc_sym, &inc_expr, &[]).await.unwrap();
 
     if let Value::Closure { env, .. } = &inc_val {
         assert!(
@@ -148,27 +122,20 @@ async fn test_higher_order_function_closure_evaluation() {
             def res = apply(add5, 10);
         }
     ";
-    let mut interner = Interner::new();
-    let mut mgr = setup_manager(code, &mut interner).await;
+    let mut node = TestNode::new(code).await;
 
-    let svc_sym = interner.insert("math");
-    let res_sym = interner.insert("res");
+    let [svc_sym, res_sym] = node.syms(["math", "res"]);
 
-    let res_expr = {
-        let service = mgr.services.get(&svc_sym).expect("Service math must exist");
+    let res_expr = node.with(|m| {
+        let service = m.services.get(&svc_sym).expect("Service math must exist");
         service
             .defs
             .get(&res_sym)
             .expect("res def must exist")
             .clone()
-    };
+    });
 
-    let mut ctx = EvalContext {
-        manager: &mut mgr,
-        service_name: svc_sym,
-        txn: None,
-    };
-    let res_val = eval(&res_expr, &[], &mut ctx).await.unwrap();
+    let res_val = node.eval(svc_sym, &res_expr, &[]).await.unwrap();
 
     assert_eq!(res_val, Value::Int { val: 15 });
 }

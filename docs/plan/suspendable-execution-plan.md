@@ -1,6 +1,6 @@
 # Implementation plan: suspendable execution (#213)
 
-Status: PR 1 (#346), PR 2 (#347) and PR 3 (#350) merged; PR 4a in progress;
+Status: PR 1 (#346), PR 2 (#347) and PR 3 (#350) merged; PR 4a in review (#352);
 PRs 4b, 4c and 5 remain. Originally drafted 2026-12-06 after #28
 completed with slice F (#335).
 

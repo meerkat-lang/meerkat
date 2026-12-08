@@ -9,15 +9,11 @@
 //! Any cross-service read inside a transaction takes a read lock through
 //! `lookup`, so a plain `p.get_n` in an action is enough to come back `WaitOn`.
 
-use meerkat_lib::net::{
-    Address, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType,
-    ServiceNetId,
-};
+use meerkat_lib::net::{Address, MeerkatMessage, NetworkCommand, NetworkEvent, ServiceNetId};
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Value};
-use meerkat_lib::runtime::parser::parse_string;
+use meerkat_lib::runtime::testing::{listening, TestNode};
 use meerkat_lib::runtime::txn::{TxnId, VarLock};
-use meerkat_lib::runtime::{Interner, Manager, Node};
-use std::collections::HashMap;
+use meerkat_lib::runtime::Manager;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const PROGRAM: &str = "
@@ -40,19 +36,6 @@ fn read_get_n(m: &mut Manager) -> ActionStmt {
             member_name: m.interner.insert("get_n"),
         },
     }
-}
-
-async fn setup(net: Option<NetworkActor>) -> Manager {
-    let mut interner = Interner::new();
-    let ast = parse_string(PROGRAM, &mut interner).expect("valid syntax");
-    let mut node = Node::new();
-    node.interner = interner;
-    node.unified_ast = ast.clone();
-    node.static_checks().expect("static checks must pass");
-    let local_ast = node.unified_ast.clone();
-    node.on_manager_startup(true, net, HashMap::new(), &local_ast)
-        .await
-        .expect("service init must succeed")
 }
 
 /// Write-lock `p.get_n` on behalf of a transaction younger than any this
@@ -78,11 +61,11 @@ fn hold_get_n_by_a_younger_transaction(m: &mut Manager) {
 /// not as the runtime's own control signal.
 #[tokio::test]
 async fn test_originator_reports_a_contended_member_not_a_wait_key() {
-    let mut m = setup(None).await;
-    hold_get_n_by_a_younger_transaction(&mut m);
+    let mut m = TestNode::new(PROGRAM).await;
+    m.with(hold_get_n_by_a_younger_transaction);
 
-    let q = m.interner.insert("q");
-    let stmts = vec![read_get_n(&mut m)];
+    let q = m.sym("q");
+    let stmts = vec![m.with(read_get_n)];
 
     let err = m
         .execute_action(q, &stmts)
@@ -100,24 +83,6 @@ async fn test_originator_reports_a_contended_member_not_a_wait_key() {
     );
 }
 
-/// Bring a `NetworkActor` up on an ephemeral loopback port.
-async fn listening_node() -> (NetworkActor, Address) {
-    let mut net = NetworkActor::new(NodeType::Server)
-        .await
-        .expect("network actor");
-    let reply = net
-        .handle_command(NetworkCommand::Listen {
-            addr: Address::new("/ip4/127.0.0.1/tcp/0"),
-        })
-        .await;
-    let addr = match reply {
-        NetworkReply::ListenSuccess { addr } => addr,
-        other => panic!("expected ListenSuccess, got {:?}", other),
-    };
-    let full = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
-    (net, full)
-}
-
 /// The transaction has to be run again, not abandoned at the first contention.
 ///
 /// Each attempt aborts its participants before retrying, so a participant that
@@ -125,13 +90,12 @@ async fn listening_node() -> (NetworkActor, Address) {
 /// awaits each acknowledgement, so the count is not timing-dependent.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_originator_retries_the_transaction_on_a_wait() {
-    let (origin_net, _origin_addr) = listening_node().await;
-    let (mut peer_net, peer_addr) = listening_node().await;
+    let (mut peer_net, peer_addr) = listening().await;
 
-    let mut m = setup(Some(origin_net)).await;
-    hold_get_n_by_a_younger_transaction(&mut m);
+    let (mut m, _) = TestNode::listening(PROGRAM).await;
+    m.with(hold_get_n_by_a_younger_transaction);
 
-    let q = m.interner.insert("q");
+    let q = m.sym("q");
 
     // The `do` runs first so the peer is a registered participant by the time
     // the read below contends.
@@ -144,7 +108,7 @@ async fn test_originator_retries_the_transaction_on_a_wait() {
                 service_net_id: remote,
             },
         }),
-        read_get_n(&mut m),
+        m.with(read_get_n),
     ];
 
     let aborts = AtomicUsize::new(0);

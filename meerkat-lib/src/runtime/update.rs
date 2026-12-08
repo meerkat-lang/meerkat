@@ -735,6 +735,7 @@ mod tests {
     use super::*;
     use crate::runtime::ast::Expr;
     use crate::runtime::interner::Interner;
+    use crate::runtime::testing::TestNode;
     use crate::runtime::txn::VarLock;
 
     fn parse_formatted_expression(source: &str, interner: &mut Interner) -> Expr {
@@ -852,33 +853,22 @@ mod tests {
     /// are completely released if name resolution fails on the staged AST
     #[tokio::test]
     async fn test_transaction_poll_releases_locks_on_nameres_failure() {
-        let mut interner = Interner::new();
-        let code = "service s1 { var x = 10; }";
-        let ast = crate::runtime::parser::parse_string(code, &mut interner).unwrap();
-        let mut node = crate::runtime::Node::new();
-        node.interner = interner.clone();
-        node.unified_ast = ast;
-        node.static_checks().unwrap();
-
-        let local_ast = node.unified_ast.clone();
-        let mut manager = node
-            .on_manager_startup(true, None, std::collections::HashMap::new(), &local_ast)
-            .await
-            .unwrap();
+        let mut node = TestNode::new("service s1 { var x = 10; }").await;
 
         let update_code = "update s1 { var x = unbound_variable; }";
-        let update_ast =
-            crate::runtime::parser::parse_string(update_code, &mut manager.interner).unwrap();
+        let update_ast = node
+            .with(|m| crate::runtime::parser::parse_string(update_code, &mut m.interner).unwrap());
 
         let mut txn = Transaction::new(update_ast);
-        let res = txn.poll(&mut manager).await;
+        let res = node.poll_update(&mut txn).await;
         assert!(res.is_err());
 
-        let s1_sym = manager.interner.insert("s1");
-        let x_sym = manager.interner.insert("x");
-        let service = manager.services.get(&s1_sym).unwrap();
-        let var_state = service.vars.get(&x_sym).unwrap();
-        assert!(matches!(var_state.lock, VarLock::Unlocked));
+        let [s1_sym, x_sym] = node.syms(["s1", "x"]);
+        node.with(|m| {
+            let service = m.services.get(&s1_sym).unwrap();
+            let var_state = service.vars.get(&x_sym).unwrap();
+            assert!(matches!(var_state.lock, VarLock::Unlocked));
+        });
     }
 
     /// Test lock release when `tt::check` fails during update transaction
@@ -887,33 +877,22 @@ mod tests {
     /// are completely released if type checking fails on the staged AST
     #[tokio::test]
     async fn test_transaction_poll_releases_locks_on_tt_failure() {
-        let mut interner = Interner::new();
-        let code = "service s1 { var x = 10; }";
-        let ast = crate::runtime::parser::parse_string(code, &mut interner).unwrap();
-        let mut node = crate::runtime::Node::new();
-        node.interner = interner.clone();
-        node.unified_ast = ast;
-        node.static_checks().unwrap();
-
-        let local_ast = node.unified_ast.clone();
-        let mut manager = node
-            .on_manager_startup(true, None, std::collections::HashMap::new(), &local_ast)
-            .await
-            .unwrap();
+        let mut node = TestNode::new("service s1 { var x = 10; }").await;
 
         let update_code = "update s1 { var x: string = 42; }";
-        let update_ast =
-            crate::runtime::parser::parse_string(update_code, &mut manager.interner).unwrap();
+        let update_ast = node
+            .with(|m| crate::runtime::parser::parse_string(update_code, &mut m.interner).unwrap());
 
         let mut txn = Transaction::new(update_ast);
-        let res = txn.poll(&mut manager).await;
+        let res = node.poll_update(&mut txn).await;
         assert!(res.is_err());
 
-        let s1_sym = manager.interner.insert("s1");
-        let x_sym = manager.interner.insert("x");
-        let service = manager.services.get(&s1_sym).unwrap();
-        let var_state = service.vars.get(&x_sym).unwrap();
-        assert!(matches!(var_state.lock, VarLock::Unlocked));
+        let [s1_sym, x_sym] = node.syms(["s1", "x"]);
+        node.with(|m| {
+            let service = m.services.get(&s1_sym).unwrap();
+            let var_state = service.vars.get(&x_sym).unwrap();
+            assert!(matches!(var_state.lock, VarLock::Unlocked));
+        });
     }
 
     /// Formatting a `map` or `fold` must produce source that parses back

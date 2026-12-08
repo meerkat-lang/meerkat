@@ -150,9 +150,9 @@ impl Setup {
         let committed = &self.child.services[&rc].vars[&cv].value;
         let buffered = self
             .child
-            .pending_txns
+            .txns
             .get(tid)
-            .and_then(|t| t.written.get(&(sid, cv)));
+            .and_then(|entry| entry.txn.written.get(&(sid, cv)));
         let value = buffered.map_or_else(|| committed.clone(), |write| write.read(committed));
         match value {
             Value::Int { val } => val,
@@ -241,7 +241,7 @@ async fn child_peer(net: &mut NetworkActor, child: &mut Manager, served: &mut Ve
                     .execute_action_participant(svc, &local, &[], tid.clone())
                     .await;
                 let (history, writes) = if outcome.is_ok() {
-                    let (history, writes) = child.transaction_history(&child.pending_txns[&tid]);
+                    let (history, writes) = child.transaction_history(&child.txns[&tid].txn);
                     (
                         codec::encode_clock(&history, &child.interner),
                         codec::encode_sources(&writes, &child.interner),
@@ -292,7 +292,7 @@ async fn child_peer(net: &mut NetworkActor, child: &mut Manager, served: &mut Ve
 /// member. The first attempt runs the composed action (the child buffers
 /// `cv = 2`) and then parks. When the lock frees the action is re-dispatched
 /// from its first statement. Re-sending the composed action under the same
-/// transaction id would have the child resume the same `pending_txns` entry,
+/// transaction id would have the child resume the same `txns` entry,
 /// read its own buffered `2` and buffer `3`, with no error anywhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_parked_action_applies_its_composed_child_action_exactly_once() {
@@ -399,7 +399,7 @@ async fn test_a_replay_that_dispatches_a_different_action_to_the_same_target_fai
         other => panic!("a diverging replay must fail the transaction, got: {other:?}"),
     }
     assert_eq!(s.served.len(), 1, "the diverging action must not be sent");
-    assert!(!s.mid.pending_txns.contains_key(&tid));
+    assert!(!s.mid.txns.contains_key(&tid));
     assert_eq!(s.child_cv(&tid), 1, "the child was told to abort");
 }
 
@@ -428,7 +428,7 @@ async fn test_a_replay_that_dispatches_to_a_different_target_fails() {
         other => panic!("a diverging replay must fail the transaction, got: {other:?}"),
     }
     assert_eq!(s.served.len(), 1, "the diverging action must not be sent");
-    assert!(!s.mid.pending_txns.contains_key(&tid));
+    assert!(!s.mid.txns.contains_key(&tid));
     assert_eq!(s.child_cv(&tid), 1, "the child was told to abort");
 }
 
@@ -458,6 +458,6 @@ async fn test_a_replay_that_skips_a_recorded_dispatch_fails() {
         ),
         other => panic!("a replay that skips a recorded dispatch must fail, got: {other:?}"),
     }
-    assert!(!s.mid.pending_txns.contains_key(&tid));
+    assert!(!s.mid.txns.contains_key(&tid));
     assert_eq!(s.child_cv(&tid), 1, "the child was told to abort");
 }

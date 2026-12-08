@@ -15,7 +15,7 @@ use meerkat_lib::runtime::{
     interpreter::{eval, EvalContext},
     limits::MAX_PENDING_UPDATES_PER_PEER,
     parser::parse_string,
-    txn::{Transaction as LockTxn, TxnId, VarLock},
+    txn::{TxnId, VarLock},
     update::Transaction,
     Interner, Manager, Node, Symbol,
 };
@@ -253,11 +253,10 @@ async fn test_step8_and_9_success_and_propagation() {
 
     let y_expr = service.defs.get(&y_sym).cloned().unwrap();
     let env: Vec<(meerkat_lib::runtime::Symbol, Value)> = Vec::new();
-    let mut eval_txn = LockTxn::new(TxnId::new(manager.node_id));
     let mut ctx = EvalContext {
         manager: &mut manager,
         service_name: s1_sym,
-        txn: Some(&mut eval_txn),
+        txn: None,
     };
 
     let y_val = eval(&y_expr, &env, &mut ctx).await.unwrap();
@@ -351,11 +350,10 @@ async fn test_type_change_valid_shift() {
 
     let label_expr = service.defs.get(&label_sym).cloned().unwrap();
     let env: Vec<(meerkat_lib::runtime::Symbol, Value)> = Vec::new();
-    let mut eval_txn = LockTxn::new(TxnId::new(manager.node_id));
     let mut ctx = EvalContext {
         manager: &mut manager,
         service_name: s1_sym,
-        txn: Some(&mut eval_txn),
+        txn: None,
     };
 
     let label_val = eval(&label_expr, &env, &mut ctx).await.unwrap();

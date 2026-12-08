@@ -1,8 +1,5 @@
-mod running;
 use super::driver::{Event, Inbox};
 use super::interpreter::evaluator::RUNNING_TRANSACTION_PREFIX;
-pub(crate) use running::RunningTransaction;
-use running::RunningTransactions;
 
 use super::ast::{table_decl_in_service, ActionStmt, Decl, Expr, Stmt, Value};
 use super::graphs::{
@@ -24,8 +21,8 @@ use crate::runtime::limits::{
     FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_PENDING_UPDATES_PER_PEER, REPLY_TIMEOUT,
 };
 use crate::runtime::txn::{
-    BufferedWrite, ComposedCall, Computing, ReadEntry, Sources, Transaction, TxnId, VClock,
-    VarState, WaitKey,
+    BufferedWrite, ComposedCall, Computing, ReadEntry, Sources, Transaction, TxnEntry,
+    TxnExecution, TxnId, TxnState, VClock, VarState, WaitKey,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
@@ -474,7 +471,6 @@ pub struct Manager {
     keepalive_due: TimerInstant,
     pub(crate) network_closed: bool,
     pub(crate) shutdown_deadline: Option<TimerInstant>,
-    running: RunningTransactions,
     /// Deliveries of function code the graphs of the running services could
     /// not take (a def's reads incomplete, or a cycle), kept outside the
     /// active inputs, the newest per edge, to be offered again when the
@@ -489,10 +485,10 @@ pub struct Manager {
     /// (Probabilistically) unique identifier of this node, used in transaction
     /// ids so ids minted on different nodes never collide.
     pub node_id: u64,
-    /// Distributed transactions this node is participating in: actions composed
-    /// by a remote originator, executed under a shared id and held (locks +
-    /// buffered writes) until a Commit or Abort arrives.
-    pub pending_txns: HashMap<TxnId, Transaction>,
+    /// Active, committing, and aborting transactions on this node, keyed by
+    /// `TxnId` (including both currently executing transactions and idle
+    /// participants holding buffered writes and locks until `Commit` or `Abort`).
+    pub txns: HashMap<TxnId, TxnEntry>,
     /// Requests parked because the requesting transaction is older than a lock
     /// holder (wait-die wait), keyed by the contended WaitKey. Drained
     /// oldest-first when that lock frees on commit or abort.
@@ -584,6 +580,15 @@ fn commit_clock(
     Ok(clock)
 }
 
+/// Acquisitions owned by one request, for rollback after nested callbacks.
+#[derive(Default)]
+pub(crate) struct LockAcquisition {
+    locks: HashSet<WaitKey>,
+    /// Locks the request found already held by its transaction
+    reused: HashSet<WaitKey>,
+    participants: HashSet<Address>,
+}
+
 impl Manager {
     pub fn new(interner: Interner) -> Self {
         Manager {
@@ -596,12 +601,11 @@ impl Manager {
             keepalive_due: TimerInstant::now() + KEEPALIVE_INTERVAL,
             network_closed: false,
             shutdown_deadline: None,
-            running: RunningTransactions::default(),
             deferred_deliveries: Vec::new(),
             completing_updates: Vec::new(),
             applying_updates: Vec::new(),
             node_id: Self::random_node_id(),
-            pending_txns: HashMap::new(),
+            txns: HashMap::new(),
             wait_queue: HashMap::new(),
             freed_awaiting_wake: HashSet::new(),
             local_address: None,
@@ -864,13 +868,16 @@ impl Manager {
         Ok(())
     }
 
-    /// `check_function_writes` for the writes `txn` buffered on this node.
+    /// `check_function_writes` for the writes `tid` buffered on this node.
     /// The functions the check analyzed in place of their vars' stay until
     /// the transaction ends: it takes read locks on the local vars holding
     /// functions that the defs it analyzed read, so a transaction replacing
     /// one of them waits or dies, as for any other conflicting write
-    fn check_buffered_writes(&mut self, txn: &mut Transaction) -> Result<(), EvalError> {
-        let writes: HashMap<_, _> = txn
+    fn check_buffered_writes(&mut self, tid: &TxnId) -> Result<(), EvalError> {
+        // Cloned, as locking below needs the `Manager`: writes that change
+        // code are function values, and few
+        let writes: HashMap<_, _> = self
+            .txn(tid)
             .written
             .iter()
             .filter_map(|((sid, var), write)| {
@@ -880,6 +887,7 @@ impl Manager {
                 Some(((self.service_name_for_net_id(sid)?, *var), value))
             })
             .filter(|&(member, value)| self.code_changes(member, value))
+            .map(|(member, value)| (member, value.clone()))
             .collect();
         if writes.is_empty() {
             return Ok(());
@@ -907,12 +915,12 @@ impl Manager {
             .collect();
         for (owner, var) in holders {
             let key = (self.service_net_id_for_name(owner), var);
-            if !txn.locked.contains(&key) {
-                self.acquire_read_lock(owner, var, &txn.id)?;
-                txn.locked.insert(key);
+            if !self.txn(tid).locked.contains(&key) {
+                self.acquire_read_lock(owner, var, tid)?;
+                self.txn_mut(tid).locked.insert(key);
             }
         }
-        self.check_function_writes(writes)
+        self.check_function_writes(writes.iter().map(|(&member, value)| (member, value)))
     }
 
     /// Park a request on the wait queue for the contended `WaitKey`
@@ -1212,12 +1220,13 @@ impl Manager {
             )
         })?;
         let id = self.compute_service_net_id(name);
-        let mut txn = self.checkout_transaction(TxnId::new(self.node_id));
+        let tid = TxnId::new(self.node_id);
         if self.services.contains_key(&name) {
             // Replacing the service also replaces its members and their locks.
-            self.acquire_service_lock(name, &txn.id)?;
+            self.acquire_service_lock(name, &tid)?;
         }
-        txn.service_locked.insert(id.clone());
+        let execution = self.enter_txn(&tid);
+        self.txn_mut(&tid).service_locked.insert(id.clone());
         // Register the service (with its real `ServiceNetId`) before
         // evaluating any declarations, so action closures built during
         // initialization are stamped with the correct `ServiceNetId`
@@ -1270,8 +1279,8 @@ impl Manager {
                     graphs: graphs.remove(&name).unwrap_or_default(),
                     listeners,
                     dep_cache: HashMap::new(),
-                    initializing: Some(txn.id.clone()),
-                    service_lock: Some(txn.id.clone()),
+                    initializing: Some(tid.clone()),
+                    service_lock: Some(tid.clone()),
                 },
             );
             installed = true;
@@ -1289,7 +1298,7 @@ impl Manager {
                         if let Some(service) = self.services.get_mut(&svc_name) {
                             let mut table_value = VarState::new(value);
                             table_value.sources = Some(Sources::from([(svc_name, name)]));
-                            table_value.latest_write_txn = Some(txn.id.clone());
+                            table_value.latest_write_txn = Some(tid.clone());
                             service.vars.insert(name, table_value);
                         }
                         continue;
@@ -1299,7 +1308,7 @@ impl Manager {
                 // it, recording its reads. A variable initializer keeps its
                 // declaration environment
                 let (value, reads) = if is_def {
-                    self.evaluate_def((svc_name, name), &val, &mut txn).await?
+                    self.evaluate_def((svc_name, name), &val, &tid).await?
                 } else {
                     let value = eval(
                         &val,
@@ -1307,7 +1316,7 @@ impl Manager {
                         &mut EvalContext {
                             manager: self,
                             service_name: svc_name,
-                            txn: Some(&mut txn),
+                            txn: Some(&tid),
                         },
                     )
                     .await?;
@@ -1318,7 +1327,7 @@ impl Manager {
                     // The functions initialization read from remote owners are
                     // part of the types of the members read: the graphs follow
                     // them before the def's inputs are settled
-                    let read = self.remote_functions_read(&txn);
+                    let read = self.remote_functions_read(self.txn(&tid));
                     if read.len() > published {
                         published = read.len();
                         let mut graphs = self.graphs_of(&self.unified_ast, [svc_name], &read);
@@ -1347,7 +1356,7 @@ impl Manager {
                     var_value.sources = Some(Sources::from([(svc_name, name)]));
                 }
                 env.push((name, var_value.value.clone()));
-                var_value.latest_write_txn = Some(txn.id.clone());
+                var_value.latest_write_txn = Some(tid.clone());
                 if let Some(service) = self.services.get_mut(&svc_name) {
                     service.vars.insert(name, var_value);
                     if is_def {
@@ -1366,7 +1375,8 @@ impl Manager {
                 .filter(|(_, (owner, _))| self.remote_services.contains_key(owner))
                 .filter_map(|(def, input)| {
                     let key = (self.service_net_id_for_name(input.0), input.1);
-                    txn.read_cache
+                    self.txn(&tid)
+                        .read_cache
                         .get(&key)
                         .map(|entry| (def, input, entry.clone()))
                 })
@@ -1382,11 +1392,11 @@ impl Manager {
 
             // Commit only after every initializer succeeds; participant failures
             // take the same rollback path as failed initialization
-            txn.begin_commit()?;
-            self.commit_txn(&mut txn, None).await
+            self.begin_commit_txn(&tid)?;
+            self.commit_txn(&tid, None).await
         }
         .await;
-        let result = txn.finish(result);
+        let result = self.finish_txn(&tid, result);
         if result.is_ok() {
             // Requests received during initialization remain registered, but
             // receive their initial snapshot only after this instance commits.
@@ -1395,16 +1405,18 @@ impl Manager {
             let graphs = std::mem::take(&mut self.services.get_mut(&svc_name).unwrap().graphs);
             self.update_service_graphs(svc_name, graphs);
             self.services.get_mut(&svc_name).unwrap().initializing = None;
-            self.release_all_locks(&txn);
+            self.release_all_locks(&tid);
+            self.leave_and_remove_txn(&tid, execution);
             for member in deferred_members {
                 self.propagate(svc_name, member);
             }
         } else {
             // Initialization only reads participants. Abort releases their locks.
-            self.abort_participants(&txn).await;
+            let pre_commit = self.is_txn_pre_commit(&tid);
+            self.abort_participants(&tid).await;
             if installed {
                 self.services.remove(&svc_name);
-                if let Some(previous) = previous_service.filter(|_| txn.is_running()) {
+                if let Some(previous) = previous_service.filter(|_| pre_commit) {
                     self.services.insert(svc_name, previous);
                 }
             }
@@ -1414,7 +1426,8 @@ impl Manager {
                     |stmt| !matches!(stmt, Stmt::Service { name, .. } if *name == svc_name),
                 );
             }
-            self.release_all_locks(&txn);
+            self.release_all_locks(&tid);
+            self.leave_and_remove_txn(&tid, execution);
         }
 
         // Post-condition: If we return an error, ensure no phantom service was left in the AST
@@ -1510,15 +1523,15 @@ impl Manager {
         Ok(())
     }
 
-    /// The value of a member of a service, read under `txn` if given (see
+    /// The value of a member of a service, read under `tid` if given (see
     /// `lookup_with_clock`)
     pub async fn lookup(
         &mut self,
         var_name: Symbol,
         service_name: Symbol,
-        txn: Option<&mut Transaction>,
+        tid: Option<&TxnId>,
     ) -> Result<Value, EvalError> {
-        self.lookup_with_clock(var_name, service_name, txn)
+        self.lookup_with_clock(var_name, service_name, tid)
             .await
             .map(|(value, _, _)| value)
     }
@@ -1535,16 +1548,14 @@ impl Manager {
         &mut self,
         member: Symbol,
         service: Symbol,
-        mut txn: Option<&mut Transaction>,
+        tid: Option<&TxnId>,
     ) -> Result<ReadEntry, EvalError> {
         let entry = if self.remote_services.contains_key(&service) {
-            self.remote_lookup(service, member, txn.as_deref_mut())
-                .await?
+            self.remote_lookup(service, member, tid).await?
         } else {
-            self.local_lookup(member, service, txn.as_deref_mut())
-                .await?
+            self.local_lookup(member, service, tid).await?
         };
-        if let Some(frame) = txn.and_then(|txn| txn.computing.last_mut()) {
+        if let Some(frame) = tid.and_then(|tid| self.txn_mut(tid).computing.last_mut()) {
             frame.reads.insert((service, member), entry.clone());
         }
         Ok(entry)
@@ -1554,14 +1565,14 @@ impl Manager {
         &mut self,
         member: Symbol,
         service: Symbol,
-        txn: Option<&mut Transaction>,
+        tid: Option<&TxnId>,
     ) -> Result<ReadEntry, EvalError> {
-        self.ensure_service_visible(service, txn.as_deref().map(|t| &t.id))?;
-        if let Some(t) = txn {
+        self.ensure_service_visible(service, tid)?;
+        if let Some(tid) = tid {
             // Transaction state is keyed by (service id, member), so the same
             // name in different services never collides
             let key = (self.service_net_id_for_name(service), member);
-            if let Some(write) = t.written.get(&key) {
+            if let Some(write) = self.txn(tid).written.get(&key) {
                 let committed = &self.services[&service].vars[&member].value;
                 // Not yet committed, so it has no clock
                 return Ok((
@@ -1570,20 +1581,25 @@ impl Manager {
                     Some(Sources::from([(service, member)])),
                 ));
             }
-            if let Some(cached) = t.read_cache.get(&key).or_else(|| t.computed.get(&key)) {
+            if let Some(cached) = self
+                .txn(tid)
+                .read_cache
+                .get(&key)
+                .or_else(|| self.txn(tid).computed.get(&key))
+            {
                 return Ok(cached.clone());
             }
-            if !t.locked.contains(&key) {
-                self.acquire_read_lock(service, member, &t.id)?;
-                t.locked.insert(key.clone());
+            if !self.txn(tid).locked.contains(&key) {
+                self.acquire_read_lock(service, member, tid)?;
+                self.txn_mut(tid).locked.insert(key.clone());
             }
             if let Some(code) = self.def_code(service, member) {
-                let entry = self.compute_on_read((service, member), &code, t).await?;
-                t.computed.insert(key, entry.clone());
+                let entry = self.compute_on_read((service, member), &code, tid).await?;
+                self.txn_mut(tid).computed.insert(key, entry.clone());
                 return Ok(entry);
             }
             let entry = self.stored_entry(service, member)?;
-            t.read_cache.insert(key, entry.clone());
+            self.txn_mut(tid).read_cache.insert(key, entry.clone());
             return Ok(entry);
         }
         self.stored_entry(service, member)
@@ -1639,32 +1655,32 @@ impl Manager {
         &mut self,
         def: (Symbol, Symbol),
         code: &Expr,
-        txn: &mut Transaction,
+        tid: &TxnId,
     ) -> Result<ReadEntry, EvalError> {
-        let (value, reads) = self.evaluate_def(def, code, txn).await?;
+        let (value, reads) = self.evaluate_def(def, code, tid).await?;
         let (clock, sources) = join_receipts(reads.values());
         Ok((value, Some(clock), sources))
     }
 
-    /// Evaluate `code`, the code of `def`, under `txn`, with the pair each
+    /// Evaluate `code`, the code of `def`, under `tid`, with the pair each
     /// member read returned. Evaluation has an empty environment and no batch
-    /// of inputs, so every member it reads goes through `lookup` under `txn`,
+    /// of inputs, so every member it reads goes through `lookup` under `tid`,
     /// and is locked until the transaction ends. The def's frame detects a
     /// cycle, and is popped on every exit.
     async fn evaluate_def(
         &mut self,
         def: (Symbol, Symbol),
         code: &Expr,
-        txn: &mut Transaction,
+        tid: &TxnId,
     ) -> Result<(Value, HashMap<(Symbol, Symbol), ReadEntry>), EvalError> {
-        if txn.computing.iter().any(|frame| frame.def == def) {
+        if self.txn(tid).computing.iter().any(|frame| frame.def == def) {
             return Err(EvalError::RuntimeError(format!(
                 "Cyclic definition: '{}.{}' depends on itself",
                 self.interner.get(def.0),
                 self.interner.get(def.1)
             )));
         }
-        txn.computing.push(Computing {
+        self.txn_mut(tid).computing.push(Computing {
             def,
             reads: HashMap::new(),
         });
@@ -1674,11 +1690,11 @@ impl Manager {
             &mut EvalContext {
                 manager: self,
                 service_name: def.0,
-                txn: Some(txn),
+                txn: Some(tid),
             },
         )
         .await;
-        let frame = txn.computing.pop().expect("pushed above");
+        let frame = self.txn_mut(tid).computing.pop().expect("pushed above");
         Ok((value?, frame.reads))
     }
 
@@ -1698,27 +1714,27 @@ impl Manager {
         &mut self,
         service: Symbol,
         member: Symbol,
-        txn: &mut Transaction,
+        tid: &TxnId,
     ) -> Result<(ServiceNetId, Symbol), EvalError> {
-        self.ensure_service_visible(service, Some(&txn.id))?;
-        self.acquire_write_lock(service, member, &txn.id, false)?;
+        self.ensure_service_visible(service, Some(tid))?;
+        self.acquire_write_lock(service, member, tid, false)?;
         let key = (self.service_net_id_for_name(service), member);
-        txn.locked.insert(key.clone());
-        self.invalidate(txn, key.clone());
+        self.txn_mut(tid).locked.insert(key.clone());
+        self.invalidate(tid, key.clone());
         Ok(key)
     }
 
-    /// Forget the defs on this node that `txn` computed from `member`, directly
+    /// Forget the defs on this node that `tid` computed from `member`, directly
     /// or through other defs (§3a of task 12): a walk of the listeners that
     /// evaluates nothing and cannot fail. The next read recomputes them
-    fn invalidate(&self, txn: &mut Transaction, member: (ServiceNetId, Symbol)) {
+    fn invalidate(&mut self, tid: &TxnId, member: (ServiceNetId, Symbol)) {
         let mut stack = vec![member];
         let mut seen = HashSet::new();
         while let Some(key) = stack.pop() {
             if !seen.insert(key.clone()) {
                 continue;
             }
-            txn.computed.remove(&key);
+            self.txn_mut(tid).computed.remove(&key);
             if let Some(listeners) = self
                 .service_name_for_net_id(&key.0)
                 .and_then(|svc| self.services[&svc].listeners.get(&key.1))
@@ -1735,10 +1751,12 @@ impl Manager {
         service_name: Symbol,
         var_name: Symbol,
         value: Value,
-        txn: &mut Transaction,
+        tid: &TxnId,
     ) -> Result<(), EvalError> {
-        let key = self.begin_write(service_name, var_name, txn)?;
-        txn.written.insert(key, BufferedWrite::Set(value));
+        let key = self.begin_write(service_name, var_name, tid)?;
+        self.txn_mut(tid)
+            .written
+            .insert(key, BufferedWrite::Set(value));
         Ok(())
     }
 
@@ -1801,12 +1819,16 @@ impl Manager {
         service_name: Symbol,
         table_name: Symbol,
         row: Value,
-        txn: &mut Transaction,
+        tid: &TxnId,
     ) -> Result<(), EvalError> {
         use std::collections::hash_map::Entry;
 
-        let key = self.begin_write(service_name, table_name, txn)?;
-        match txn.written.entry(key) {
+        let key = self.begin_write(service_name, table_name, tid)?;
+        let is_list = matches!(
+            self.services[&service_name].vars[&table_name].value,
+            Value::List { .. }
+        );
+        match self.txn_mut(tid).written.entry(key) {
             Entry::Occupied(mut entry) => {
                 if let BufferedWrite::Set(Value::List { vals }) | BufferedWrite::Append(vals) =
                     entry.get_mut()
@@ -1816,10 +1838,7 @@ impl Manager {
                 }
             }
             Entry::Vacant(entry) => {
-                if matches!(
-                    self.services[&service_name].vars[&table_name].value,
-                    Value::List { .. }
-                ) {
+                if is_list {
                     entry.insert(BufferedWrite::Append(vec![row]));
                     return Ok(());
                 }
@@ -2282,7 +2301,7 @@ impl Manager {
     /// Whether peers are still owed work: the outcome of a participant
     /// transaction, a parked or deferred request, or a held code update's reply
     pub(crate) fn owes_peers(&self) -> bool {
-        !self.pending_txns.is_empty()
+        !self.txns.is_empty()
             || self.wait_queue.values().any(|parked| !parked.is_empty())
             || self.admitted_updates().next().is_some()
             || self
@@ -2340,7 +2359,7 @@ impl Manager {
     /// decisions, and requests of pending or running transactions are owed
     /// and pass. Returns whether the message was refused or dropped.
     fn refused_while_shutting_down(&self, msg: &MeerkatMessage) -> bool {
-        let owed = |tid: &TxnId| self.pending_txns.contains_key(tid) || self.running.contains(tid);
+        let owed = |tid: &TxnId| self.txns.contains_key(tid);
         let (request_id, reply_to, refused) = match msg {
             MeerkatMessage::LookupRequest {
                 request_id,
@@ -2999,7 +3018,7 @@ impl Manager {
                     request_id,
                     txn_id,
                     reply_to,
-                } if self.running.doom(&txn_id) => {
+                } if self.doom_running_txn(&txn_id) => {
                     self.send_oneway(
                         Address::new(reply_to),
                         MeerkatMessage::AbortResponse { request_id },
@@ -3009,13 +3028,16 @@ impl Manager {
                 // transaction can't be served while its execution holds the
                 // `Manager`, so reject it rather than queue it until timeout.
                 // Once execution suspends, route these to that execution.
+                // A request for a committing or aborted transaction is
+                // refused too: queued, it would outlive the entry and start
+                // a new participant that no Commit or Abort reaches
                 MeerkatMessage::LookupRequest {
                     request_id,
                     txn_id: Some(tid),
                     reply_to,
                     ..
-                } if self.running.contains(&tid) => {
-                    let error = self.read_back_error(&tid).to_string();
+                } if self.is_txn_executing(&tid) || self.refuses_work(&tid) => {
+                    let error = self.refused_request_error(&tid).to_string();
                     self.send_oneway(
                         Address::new(reply_to),
                         MeerkatMessage::LookupError { request_id, error },
@@ -3026,8 +3048,8 @@ impl Manager {
                     txn_id: Some(tid),
                     reply_to,
                     ..
-                } if self.running.contains(&tid) => {
-                    let error = Some(self.read_back_error(&tid).to_string());
+                } if self.is_txn_executing(&tid) || self.refuses_work(&tid) => {
+                    let error = Some(self.refused_request_error(&tid).to_string());
                     self.send_oneway(
                         Address::new(reply_to),
                         MeerkatMessage::ActionResponse {
@@ -3055,7 +3077,7 @@ impl Manager {
                     txn_id,
                     reply_to,
                     ..
-                } if self.running.rejects_locks(&txn_id) => {
+                } if self.refuses_locks(&txn_id) => {
                     self.send_oneway(
                         Address::new(reply_to),
                         MeerkatMessage::LockResponse {
@@ -3064,7 +3086,8 @@ impl Manager {
                             success: false,
                             error: Some(
                                 EvalError::RunningTransaction(
-                                    "cannot acquire locks for an aborting transaction".into(),
+                                    "cannot acquire locks for a committing or aborting transaction"
+                                        .into(),
                                 )
                                 .to_string(),
                             ),
@@ -3183,6 +3206,15 @@ impl Manager {
             "read-back into {tid:?} on node {} is not supported until #213",
             self.node_id
         ))
+    }
+
+    /// Why a read or action for `tid` is refused at dispatch: a read-back
+    /// while an execution runs (doomed or not), else the decided state
+    fn refused_request_error(&self, tid: &TxnId) -> EvalError {
+        match self.check_txn_active(tid) {
+            Err(error) if !self.is_txn_executing(tid) => error,
+            _ => self.read_back_error(tid),
+        }
     }
 
     /// Identify a composed action by what its dispatch ships, so a replay can
@@ -3410,7 +3442,7 @@ impl Manager {
         &mut self,
         service: Symbol,
         member: Symbol,
-        mut txn: Option<&mut Transaction>,
+        tid: Option<&TxnId>,
     ) -> Result<ReadEntry, EvalError> {
         // Remote reads are always served by the owning node, which holds this
         // transaction's buffered writes and read locks. We deliberately do not
@@ -3423,15 +3455,13 @@ impl Manager {
         let addr = self.remote_addr(service)?;
         let request_id = Self::next_request_id();
         let reply_to = self.local_reply_addr();
-        let shared_tid = txn.as_ref().map(|t| t.id.clone());
+        let shared_tid = tid.cloned();
 
         // Inside a transaction, the owning node will acquire and hold a read lock
         // under the shared id. Pre-register it as a participant so commit/abort
         // releases that lock even if the reply is lost.
-        if shared_tid.is_some() {
-            if let Some(t) = txn.as_deref_mut() {
-                t.participants.insert(addr.clone());
-            }
+        if let Some(tid) = tid {
+            self.txn_mut(tid).participants.insert(addr.clone());
         }
 
         let msg = MeerkatMessage::LookupRequest {
@@ -3462,8 +3492,8 @@ impl Manager {
                 sources,
                 ..
             } => {
-                if let Some(t) = txn.as_ref() {
-                    self.running.check(&t.id)?;
+                if let Some(tid) = tid {
+                    self.check_txn(tid)?;
                 }
                 let value = codec::decode_value(value, &mut self.interner)
                     .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
@@ -3476,23 +3506,23 @@ impl Manager {
                     .transpose()
                     .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
                 let entry = (value, clock, sources);
-                if let Some(txn) = txn {
+                if let Some(tid) = tid {
                     // A node that only serves reads never answers an action,
                     // so what it read reaches the commit stamp only through
                     // here. Only the clock is kept: the value is fetched again
                     // on every read
                     if let Some(clock) = &entry.1 {
-                        merge_clock(&mut txn.participant_history, clock);
+                        merge_clock(&mut self.txn_mut(tid).participant_history, clock);
                     }
                     // Initialization keeps the pair: it stamps and seeds the
                     // def that read it
                     if self
                         .services
                         .values()
-                        .any(|s| s.initializing.as_ref() == Some(&txn.id))
+                        .any(|s| s.initializing.as_ref() == Some(tid))
                     {
                         let key = (self.service_net_id_for_name(service), member);
-                        txn.read_cache.insert(key, entry.clone());
+                        self.txn_mut(tid).read_cache.insert(key, entry.clone());
                     }
                 }
                 Ok(entry)
@@ -3523,33 +3553,28 @@ impl Manager {
 
     /// Participant side: serve a transactional remote read by acquiring and
     /// holding a read lock on the member under the shared transaction id (kept
-    /// in pending_txns until commit/abort), accumulating into any state this
-    /// node already prepared for the same transaction.
+    /// in `txns` until commit/abort), accumulating into any state this node
+    /// already prepared for the same transaction.
     pub async fn remote_read_participant(
         &mut self,
         service: Symbol,
         member: Symbol,
         tid: TxnId,
     ) -> Result<ReadEntry, EvalError> {
-        let mut txn = self.checkout_transaction(tid.clone());
-        let result = self
-            .lookup_with_clock(member, service, Some(&mut txn))
-            .await;
-        match txn.finish(result) {
-            Ok(v) => {
-                self.pending_txns.insert(tid, txn.into_inner());
-                Ok(v)
-            }
+        self.check_txn_active(&tid)?;
+        let execution = self.enter_txn(&tid);
+        let result = self.lookup_with_clock(member, service, Some(&tid)).await;
+        match self.finish_txn(&tid, result) {
+            Ok(v) => Ok(v),
             Err(e) => {
                 // Wait-die wait: preserve the transaction so the parked read can
                 // resume on release; any other failure releases and drops it.
                 if matches!(e, EvalError::WaitOn(_)) {
-                    self.pending_txns.insert(tid, txn.into_inner());
                     return Err(e);
                 }
                 // Could not acquire the read lock (e.g. conflict): release any
                 // locks taken and do not keep this transaction prepared.
-                self.discard_failed_participant_txn(&txn).await;
+                self.discard_failed_participant_txn(&tid, execution).await;
                 Err(e)
             }
         }
@@ -3560,7 +3585,7 @@ impl Manager {
         service_net_id: &ServiceNetId,
         stmts: Vec<ActionStmt>,
         env: Vec<(Symbol, Value)>,
-        mut txn: Option<&mut Transaction>,
+        tid: Option<&TxnId>,
     ) -> Result<(), EvalError> {
         // Dial the node address embedded in the `ServiceNetId`; send the
         // slug as the service name the remote node uses to find its local
@@ -3573,7 +3598,7 @@ impl Manager {
         // When part of a transaction, ship its id so the remote node executes
         // under the shared transaction and holds (does not commit) until our
         // commit/abort. Standalone (no txn) keeps the old commit-immediately path.
-        let shared_tid = txn.as_ref().map(|t| t.id.clone());
+        let shared_tid = tid.cloned();
 
         // Pre-register the participant BEFORE sending. If the request times
         // out or the response is lost after the remote already prepared
@@ -3581,10 +3606,8 @@ impl Manager {
         // `txn.participants` and reaches this node to release them. If
         // the remote never received the request, the `Abort` it gets is a
         // harmless no-op
-        if shared_tid.is_some() {
-            if let Some(t) = txn.as_deref_mut() {
-                t.participants.insert(addr.clone());
-            }
+        if let Some(tid) = tid {
+            self.txn_mut(tid).participants.insert(addr.clone());
         }
 
         let mut net_stmts = Vec::new();
@@ -3606,17 +3629,18 @@ impl Manager {
         // Claim this dispatch's position in the transaction's dispatch order,
         // and stop here if a parked run already completed it (`composed_done`)
         let mut claim = None;
-        if let Some(t) = txn.as_deref_mut() {
+        if let Some(tid) = tid {
+            let call = ComposedCall {
+                target: service_net_id.clone(),
+                fingerprint: Self::fingerprint(&net_stmts, &net_env)?,
+            };
+            let t = self.txn_mut(tid);
             // The action may write, on another node, what a def here was
             // computed from, so forget them all (§3b of task 12). A replay
             // that skips the action forgets them just the same
             t.computed.clear();
             let seq = t.composed_seq;
             t.composed_seq += 1;
-            let call = ComposedCall {
-                target: service_net_id.clone(),
-                fingerprint: Self::fingerprint(&net_stmts, &net_env)?,
-            };
             if let Some(done) = t.composed_done.get(&seq) {
                 // Target alone is not identity: a replay can branch into a
                 // different action on the same service. The recorded effect is
@@ -3668,19 +3692,18 @@ impl Manager {
                 ..
             } => {
                 if success {
-                    if let Some(t) = txn.as_ref() {
-                        self.running.check(&t.id)?;
-                    }
-                    // Record completion before decoding metadata: the remote
-                    // action has already run and must not run again on replay.
-                    if let Some(txn) = txn {
+                    if let Some(tid) = tid {
+                        self.check_txn(tid)?;
+                        // Record completion before decoding metadata: the remote
+                        // action has already run and must not run again on replay.
                         if let Some((seq, call)) = claim {
-                            txn.composed_done.insert(seq, call);
+                            self.txn_mut(tid).composed_done.insert(seq, call);
                         }
                         let history = codec::clock_entry_to_vclock(history, &mut self.interner)
                             .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
                         let writes = codec::decode_sources(writes, &mut self.interner)
                             .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
+                        let txn = self.txn_mut(tid);
                         merge_clock(&mut txn.participant_history, &history);
                         txn.participant_writes.extend(writes);
                     }
@@ -3757,8 +3780,7 @@ impl Manager {
                         // node so far, for the originator's commit stamp
                         let (history, writes) = match &other {
                             Ok(()) => {
-                                let (v_base, write_set) =
-                                    self.transaction_history(&self.pending_txns[&tid]);
+                                let (v_base, write_set) = self.transaction_history(self.txn(&tid));
                                 (
                                     codec::encode_clock(&v_base, &self.interner),
                                     codec::encode_sources(&write_set, &self.interner),
@@ -4253,9 +4275,12 @@ impl Manager {
     }
 
     /// Release all locks (both member and service level) held by a transaction
-    pub fn release_all_locks(&mut self, txn: &Transaction) {
-        let keys = self.all_locked_keys(txn);
-        self.release_locks(&keys, &txn.id);
+    pub fn release_all_locks(&mut self, tid: &TxnId) {
+        let Some(entry) = self.txns.get(tid) else {
+            return;
+        };
+        let keys = self.all_locked_keys(&entry.txn);
+        self.release_locks(&keys, tid);
     }
 
     /// Release `locked`, recording in `freed_awaiting_wake` the keys a request
@@ -4299,39 +4324,40 @@ impl Manager {
         let mut txn_id = TxnId::new(self.node_id);
 
         loop {
-            let mut txn = self.checkout_transaction(txn_id.clone());
+            let execution = self.enter_txn(&txn_id);
             let effect = match stmts {
-                [stmt] => execute(stmt, initial_env, self, service_name, &mut txn).await,
+                [stmt] => execute(stmt, initial_env, self, service_name, &txn_id).await,
                 _ => execute_seq(
                     stmts,
                     &mut initial_env.to_vec(),
                     self,
                     service_name,
-                    &mut txn,
+                    &txn_id,
                 )
                 .await
                 .map(|()| ExecuteEffect::None),
             }
             .and_then(|effect| {
-                self.check_buffered_writes(&mut txn)?;
+                self.check_buffered_writes(&txn_id)?;
                 Ok(effect)
             });
-            let error = match txn.finish(effect) {
+            let error = match self.finish_txn(&txn_id, effect) {
                 Ok(effect) => {
                     // A participant may refuse Commit after local writes were
                     // installed (#191). Report the error without retrying them.
-                    txn.begin_commit()?;
-                    let committed = self.commit_txn(&mut txn, session_clock).await;
-                    self.release_all_locks(&txn);
+                    self.begin_commit_txn(&txn_id)?;
+                    let committed = self.commit_txn(&txn_id, session_clock).await;
+                    self.release_all_locks(&txn_id);
+                    self.leave_and_remove_txn(&txn_id, execution);
                     return committed.map(|()| effect);
                 }
                 Err(error) => error,
             };
-            self.abort_participants(&txn).await;
-            self.release_all_locks(&txn);
+            self.abort_participants(&txn_id).await;
+            self.release_all_locks(&txn_id);
             // The attempt is already discarded. Abort forwarding can return
             // to us during cleanup; it must not cancel a retry under a new ID.
-            drop(txn);
+            self.leave_and_remove_txn(&txn_id, execution);
 
             // A participant can park on its wait queue. The originator waits
             // by retrying with fresh buffers under the same transaction age.
@@ -4388,10 +4414,10 @@ impl Manager {
     /// `V_new` of §5.2, computed from what the participants reported
     async fn commit_txn(
         &mut self,
-        txn: &mut Transaction,
+        tid: &TxnId,
         session_clock: Option<&mut VClock>,
     ) -> Result<(), EvalError> {
-        let (mut clock, write_set) = self.transaction_history(txn);
+        let (mut clock, write_set) = self.transaction_history(self.txn(tid));
         if let Some(previous) = session_clock.as_deref() {
             merge_clock(&mut clock, previous);
         }
@@ -4401,16 +4427,16 @@ impl Manager {
             clock = match commit_clock(clock, &write_set) {
                 Ok(clock) => clock,
                 Err(e) => {
-                    self.abort_participants(txn).await;
+                    self.abort_participants(tid).await;
                     return Err(e);
                 }
             };
         }
         let error = if write_set.is_empty() {
             // Read-only participants need only the Commit that releases their locks.
-            self.commit_participants(txn, &VClock::new()).await
+            self.commit_participants(tid, &VClock::new()).await
         } else {
-            self.commit_stamped(txn, &clock).await
+            self.commit_stamped(tid, &clock).await
         };
         if let Some(error) = error {
             return Err(error);
@@ -4421,21 +4447,22 @@ impl Manager {
         Ok(())
     }
 
-    /// Store `txn`'s writes on this node with `clock`, the transaction's
+    /// Store `tid`'s writes on this node with `clock`, the transaction's
     /// `V_new`, commit its participants with the same clock, then propagate
-    async fn commit_stamped(&mut self, txn: &mut Transaction, clock: &VClock) -> Option<EvalError> {
-        let mut changed = Vec::with_capacity(txn.written.len());
-        for ((sid, var), write) in txn.written.drain() {
+    async fn commit_stamped(&mut self, tid: &TxnId, clock: &VClock) -> Option<EvalError> {
+        let written: Vec<_> = self.txn_mut(tid).written.drain().collect();
+        let mut changed = Vec::with_capacity(written.len());
+        for ((sid, var), write) in written {
             if let Some(service) = self.service_by_net_id_mut(&sid) {
                 if let Some(state) = service.vars.get_mut(&var) {
                     write.apply(&mut state.value);
-                    state.latest_write_txn = Some(txn.id.clone());
+                    state.latest_write_txn = Some(tid.clone());
                     state.vector_clock = clock.clone();
                     changed.push((service.name, var));
                 }
             }
         }
-        let error = self.commit_participants(txn, clock).await;
+        let error = self.commit_participants(tid, clock).await;
         for (service, var) in changed {
             self.propagate(service, var);
         }
@@ -4443,19 +4470,28 @@ impl Manager {
     }
 
     /// Send `Commit`, carrying the transaction's `clock`, to every participant
-    /// of `txn`, returning the first failure in the set's iteration order,
+    /// of `tid`, returning the first failure in the set's iteration order,
     /// which is arbitrary
     ///
     /// Does not stop at a failure, or the later participants are left
     /// prepared and holding locks
     pub(crate) async fn commit_participants(
         &mut self,
-        txn: &Transaction,
+        tid: &TxnId,
         clock: &VClock,
     ) -> Option<EvalError> {
+        // Forwarded updates may have added reservations while their owner
+        // awaited replies. Close admission and snapshot their recipients
+        // without yielding, before sending any commit requests.
+        let entry = self
+            .txns
+            .get_mut(tid)
+            .expect("transaction entry must exist");
+        entry.participants_frozen = true;
+        let participants: Vec<_> = entry.txn.participants.iter().cloned().collect();
         let mut first_error = None;
-        for addr in txn.participants.iter().cloned().collect::<Vec<_>>() {
-            if let Err(e) = self.send_commit(addr.clone(), &txn.id, clock).await {
+        for addr in participants {
+            if let Err(e) = self.send_commit(addr.clone(), tid, clock).await {
                 log::warn!("participant {} failed to commit: {}", addr.0, e);
                 first_error.get_or_insert(e);
             }
@@ -4465,7 +4501,7 @@ impl Manager {
 
     /// Participant side: execute a composed action under a shared transaction
     /// ID received from the originator, then hold the transaction (locks and
-    /// buffered writes) in `pending_txns` until a `Commit` or `Abort` arrives
+    /// buffered writes) in `txns` until a `Commit` or `Abort` arrives
     ///
     /// Does not commit
     pub async fn execute_action_participant(
@@ -4475,7 +4511,8 @@ impl Manager {
         initial_env: &[(Symbol, Value)],
         tid: TxnId,
     ) -> Result<(), EvalError> {
-        let mut txn = self.checkout_transaction(tid.clone());
+        self.check_txn_active(&tid)?;
+        let execution = self.enter_txn(&tid);
         // A `WaitOn` parks the whole action and re-runs it from the first
         // statement, so a run that parks must leave the buffers as it found
         // them, or `x = x + 1` reads its own buffered `1` on replay and
@@ -4486,59 +4523,189 @@ impl Manager {
         // `composed_seq` is rewound so a replayed composed action finds the
         // record the parked run left in `composed_done`. All of this goes
         // away once a parked action is suspended instead of re-run (#213)
-        let before = (
-            txn.written.clone(),
-            txn.read_cache.clone(),
-            txn.composed_seq,
-        );
+        let before = {
+            let txn = self.txn(&tid);
+            (
+                txn.written.clone(),
+                txn.read_cache.clone(),
+                txn.composed_seq,
+            )
+        };
         let mut env: Vec<(Symbol, Value)> = initial_env.to_vec();
-        let mut exec_error = execute_seq(stmts, &mut env, self, service_name, &mut txn)
+        let mut exec_error = execute_seq(stmts, &mut env, self, service_name, &tid)
             .await
             .err();
         if exec_error.is_none() {
-            exec_error = self.check_buffered_writes(&mut txn).err();
+            exec_error = self.check_buffered_writes(&tid).err();
         }
         // Positions are dense, so a completed run that did not reach every
         // recorded one branched past a composed action the parked run made,
         // whose effect is buffered on the other node all the same. Positions
         // below `start` belong to earlier actions under this transaction id
         let start = before.2 as usize;
-        if exec_error.is_none() && (txn.composed_seq as usize) < txn.composed_done.len() {
+        let composed_seq = self.txn(&tid).composed_seq as usize;
+        let composed_done_len = self.txn(&tid).composed_done.len();
+        if exec_error.is_none() && composed_seq < composed_done_len {
             exec_error = Some(EvalError::LocalDispatchFailed(format!(
                 "replayed action dispatched {} composed actions, but its parked run \
                  had completed {}",
-                txn.composed_seq as usize - start,
-                txn.composed_done.len() - start
+                composed_seq - start,
+                composed_done_len - start
             )));
         }
-        let exec_error = txn.finish(exec_error.map_or(Ok(()), Err)).err();
+        let exec_error = self.finish_txn(&tid, exec_error.map_or(Ok(()), Err)).err();
         if let Some(e) = exec_error {
             if matches!(e, EvalError::WaitOn(_)) {
+                let txn = self.txn_mut(&tid);
                 (txn.written, txn.read_cache, txn.composed_seq) = before;
-                self.pending_txns.insert(tid, txn.into_inner());
                 return Err(e);
             }
-            self.discard_failed_participant_txn(&txn).await;
+            self.discard_failed_participant_txn(&tid, execution).await;
             return Err(e);
         }
-        self.pending_txns.insert(tid, txn.into_inner());
+
         Ok(())
     }
 
-    /// Check out existing participant state or start a fresh attempt. All
-    /// pre-commit execution uses the same owner/registration lifetime.
+    /// Borrow an existing transaction's data by ID.
+    pub(crate) fn txn(&self, tid: &TxnId) -> &Transaction {
+        &self
+            .txns
+            .get(tid)
+            .expect("transaction entry must exist")
+            .txn
+    }
+
+    /// Mutably borrow an existing transaction's data by ID.
+    pub(crate) fn txn_mut(&mut self, tid: &TxnId) -> &mut Transaction {
+        &mut self
+            .txns
+            .get_mut(tid)
+            .expect("transaction entry must exist")
+            .txn
+    }
+
+    /// Enter an execution scope for `tid`, creating an `Active` entry in `txns`
+    /// if absent and incrementing `active_execs`.
     ///
-    /// Participant state forgets its computed defs (§3c of task 12): while it
-    /// waited here, the transaction may have written their inputs on other
-    /// nodes, and only this event reaches the participant. Defs computed only
-    /// from this node's members could stay, but cost no round trip to redo.
-    pub(crate) fn checkout_transaction(&mut self, tid: TxnId) -> RunningTransaction {
-        let mut txn = self
-            .pending_txns
-            .remove(&tid)
-            .unwrap_or_else(|| Transaction::new(tid));
-        txn.computed.clear();
-        self.running.checkout(txn)
+    /// Participant state forgets its computed defs (§3c of task 12) when
+    /// entering from idle (`active_execs == 0`): while it waited here, the
+    /// transaction may have written their inputs on other nodes, and only this
+    /// event reaches the participant.
+    pub(crate) fn enter_txn(&mut self, tid: &TxnId) -> TxnExecution {
+        let entry = self
+            .txns
+            .entry(tid.clone())
+            .or_insert_with(|| TxnEntry::new(Transaction::new(tid.clone())));
+        if entry.active_execs() == 0 {
+            entry.txn.computed.clear();
+        }
+        entry.enter()
+    }
+
+    /// Finish an owning execution and remove the entry once no execution remains.
+    pub(crate) fn leave_and_remove_txn(&mut self, tid: &TxnId, execution: TxnExecution) {
+        drop(execution);
+        if self
+            .txns
+            .get(tid)
+            .is_some_and(|entry| entry.active_execs() == 0)
+        {
+            self.txns.remove(tid);
+        }
+    }
+
+    /// Whether an execution is currently running under `tid` pre-commit or
+    /// during abort cleanup (keeps read-back rejection active through PR 4c).
+    pub(crate) fn is_txn_executing(&self, tid: &TxnId) -> bool {
+        self.txns.get(tid).is_some_and(TxnEntry::is_executing)
+    }
+
+    /// Whether `tid` is still pre-commit (not `Committing`).
+    pub(crate) fn is_txn_pre_commit(&self, tid: &TxnId) -> bool {
+        self.txns
+            .get(tid)
+            .is_some_and(|entry| entry.state != TxnState::Committing)
+    }
+
+    /// Whether `tid` is committing or aborted here, so new reads, actions
+    /// and updates cannot join it. An absent entry accepts work: it starts a
+    /// new participant
+    pub(crate) fn refuses_work(&self, tid: &TxnId) -> bool {
+        self.txns
+            .get(tid)
+            .is_some_and(|entry| !entry.accepts_work())
+    }
+
+    /// Whether a lock request for `tid` is refused (`TxnEntry::accepts_locks`)
+    pub(crate) fn refuses_locks(&self, tid: &TxnId) -> bool {
+        self.txns
+            .get(tid)
+            .is_some_and(|entry| !entry.accepts_locks())
+    }
+
+    /// New execution work cannot join a transaction after its decision.
+    pub(crate) fn check_txn_active(&self, tid: &TxnId) -> Result<(), EvalError> {
+        if self.refuses_work(tid) {
+            return Err(EvalError::RunningTransaction(format!(
+                "cannot start work for committing or aborting transaction {tid:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Mark an actively executing pre-commit (or already-aborting) transaction
+    /// as `Aborted`. Returns true if handled as a running-transaction doom.
+    pub(crate) fn doom_running_txn(&mut self, tid: &TxnId) -> bool {
+        match self.txns.get_mut(tid) {
+            Some(entry) if entry.is_executing() => {
+                entry.state = TxnState::Aborted;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Return an error if `tid` was doomed (`Aborted`) while running.
+    pub(crate) fn check_txn(&self, tid: &TxnId) -> Result<(), EvalError> {
+        if self
+            .txns
+            .get(tid)
+            .is_some_and(|entry| entry.state == TxnState::Aborted)
+        {
+            Err(EvalError::RunningTransaction(format!(
+                "{tid:?} received an abort while running"
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Preserve a terminal error's diagnostic, but never park or retry a
+    /// doomed (`Aborted`) run.
+    pub(crate) fn finish_txn<T>(
+        &self,
+        tid: &TxnId,
+        result: Result<T, EvalError>,
+    ) -> Result<T, EvalError> {
+        match result {
+            Ok(value) => self.check_txn(tid).map(|()| value),
+            Err(e @ (EvalError::WaitOn(_) | EvalError::WaitDieAbort(_))) => {
+                self.check_txn(tid)?;
+                Err(e)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Transition `tid` to `Committing` after verifying it has not been doomed.
+    /// The caller must enter commit without awaiting after this check.
+    pub(crate) fn begin_commit_txn(&mut self, tid: &TxnId) -> Result<(), EvalError> {
+        self.check_txn(tid)?;
+        if let Some(entry) = self.txns.get_mut(tid) {
+            entry.state = TxnState::Committing;
+        }
+        Ok(())
     }
 
     /// Participant side: apply and release a held transaction on `Commit`,
@@ -4552,10 +4719,18 @@ impl Manager {
         tid: &TxnId,
         clock: &VClock,
     ) -> Result<(), EvalError> {
-        let Some(mut txn) = self.pending_txns.remove(tid) else {
+        let Some(entry) = self.txns.get_mut(tid) else {
             return Ok(());
         };
-        let forward_error = self.commit_stamped(&mut txn, clock).await;
+        if !entry.can_commit() {
+            return Err(EvalError::RunningTransaction(format!(
+                "cannot commit {tid:?} in state {:?} with {} active execution(s)",
+                entry.state,
+                entry.active_execs()
+            )));
+        }
+        entry.state = TxnState::Committing;
+        let forward_error = self.commit_stamped(tid, clock).await;
         // Held until here, like the originator holds its own. Today the
         // `Manager` is borrowed for the whole of this call, and the RPC wait
         // in `send_and_await_reply` serves only callbacks, so an earlier
@@ -4563,29 +4738,36 @@ impl Manager {
         // suspension: once other work can interleave here, releasing
         // before the nodes below have committed exposes half of a
         // distributed transaction to whoever takes the lock next
-        self.release_all_locks(&txn);
+        self.release_all_locks(tid);
+        self.txns.remove(tid);
         forward_error.map_or(Ok(()), Err)
     }
 
-    /// Centralized cleanup for a participant transaction that encountered a terminal failure
+    /// Centralized cleanup for a participant transaction that encountered a
+    /// terminal failure: release local locks, abort sub-participants, and
+    /// remove the entry once no active execution remains.
     ///
-    /// Releases local locks and aborts all sub-participants before dropping the transaction
-    ///
-    /// The freed keys reach `wake_freed` through `freed_awaiting_wake`
-    ///
-    /// Args:
-    ///     txn (Transaction): The transaction context
-    async fn discard_failed_participant_txn(&mut self, txn: &Transaction) {
-        self.release_all_locks(txn);
-        self.abort_participants(txn).await;
+    /// The freed keys reach `wake_freed` through `freed_awaiting_wake`.
+    async fn discard_failed_participant_txn(&mut self, tid: &TxnId, execution: TxnExecution) {
+        self.release_all_locks(tid);
+        self.abort_participants(tid).await;
+        self.leave_and_remove_txn(tid, execution);
     }
 
-    /// Tell every participant of `txn` to abort
-    pub(super) async fn abort_participants(&mut self, txn: &Transaction) {
-        let _running = self.running.enter(&txn.id);
-        self.running.begin_abort(&txn.id);
-        for addr in txn.participants.iter().cloned().collect::<Vec<_>>() {
-            self.send_abort(addr, &txn.id).await;
+    /// Tell every participant of `tid` to abort
+    pub(super) async fn abort_participants(&mut self, tid: &TxnId) {
+        let (participants, _execution) = {
+            let Some(entry) = self.txns.get_mut(tid) else {
+                return;
+            };
+            entry.state = TxnState::Aborted;
+            (
+                entry.txn.participants.iter().cloned().collect::<Vec<_>>(),
+                entry.enter(),
+            )
+        };
+        for addr in participants {
+            self.send_abort(addr, tid).await;
         }
     }
 
@@ -4594,8 +4776,10 @@ impl Manager {
     ///
     /// The freed keys reach `wake_freed` through `freed_awaiting_wake`
     pub async fn abort_participant(&mut self, tid: &TxnId) {
-        if let Some(txn) = self.pending_txns.remove(tid) {
-            self.discard_failed_participant_txn(&txn).await;
+        if self.txns.get(tid).is_some_and(TxnEntry::can_abort) {
+            self.release_all_locks(tid);
+            self.abort_participants(tid).await;
+            self.txns.remove(tid);
         }
     }
 
@@ -4656,22 +4840,31 @@ impl Manager {
         Ok(())
     }
 
-    /// Handle eager LockRequest from the network.
-    ///
-    /// Invokes lock group acquisition logic under a shared transaction,
-    /// storing the updated transaction state on success/wait, or releasing
-    /// all acquired locks on failure.
-    ///
-    /// Args:
-    ///     txn_id (TxnId): The ID of the transaction.
-    ///     services (HashMap<String, LockGroup>): The lock groups.
-    ///
-    /// Returns:
-    ///     Result<(), EvalError>: Ok on success, or an error.
-    ///
-    /// Raises:
-    ///     EvalError::WaitOn: If the transaction must wait.
-    ///     EvalError: On any other evaluation failure.
+    /// Release only this request's acquisitions. A callback may have acquired
+    /// other locks during its RPC wait; those belong to the outer execution.
+    /// A lock a completed request reused stays: that request reported it
+    /// granted.
+    fn rollback_locks(&mut self, tid: &TxnId, acquired: &HashSet<WaitKey>) {
+        let acquired: HashSet<_> = acquired
+            .difference(&self.txns[tid].adopted)
+            .cloned()
+            .collect();
+        self.release_locks(&acquired, tid);
+        let txn = self.txn_mut(tid);
+        for key in &acquired {
+            match key {
+                WaitKey::Member(sid, member) => {
+                    txn.locked.remove(&(sid.clone(), *member));
+                }
+                WaitKey::Service(sid) => {
+                    txn.service_locked.remove(sid);
+                }
+            }
+        }
+    }
+
+    /// Acquire a request's locks in the shared entry. A nested failure rolls
+    /// back only this request; a top-level failure discards the transaction.
     pub async fn handle_lock_request(
         &mut self,
         txn_id: TxnId,
@@ -4679,46 +4872,38 @@ impl Manager {
     ) -> Result<(), EvalError> {
         codec::validate_lock_request(&services)
             .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
-
-        let mut txn = self.checkout_transaction(txn_id.clone());
-        let prior_locked = txn.locked.clone();
-        let prior_service_locked = txn.service_locked.clone();
-        let result = self.acquire_lock_group_internal(&mut txn, &services).await;
-
-        match txn.finish(result) {
+        if self.refuses_locks(&txn_id) {
+            return Err(EvalError::RunningTransaction(format!(
+                "cannot acquire locks for committing or aborting transaction {txn_id:?}"
+            )));
+        }
+        let execution = self.enter_txn(&txn_id);
+        let mut acquired = LockAcquisition::default();
+        let result = self
+            .acquire_lock_group_internal(&txn_id, &services, &mut acquired)
+            .await;
+        match self.finish_txn(&txn_id, result) {
             Ok(()) => {
-                if let Some(txn) = txn.park_locks() {
-                    self.pending_txns.insert(txn_id, txn);
-                }
+                let entry = self.txns.get_mut(&txn_id).expect("entered above");
+                entry.adopted.extend(acquired.reused);
                 Ok(())
             }
             Err(EvalError::WaitOn(key)) => {
-                // Release this request's partial acquisition before parking,
-                // preserving locks that protect earlier work under the same ID.
-                let acquired = txn
-                    .locked
-                    .difference(&prior_locked)
-                    .map(|(sid, member)| WaitKey::Member(sid.clone(), *member))
-                    .chain(
-                        txn.service_locked
-                            .difference(&prior_service_locked)
-                            .cloned()
-                            .map(WaitKey::Service),
-                    )
-                    .collect();
-                self.release_locks(&acquired, &txn.id);
-                txn.locked = prior_locked;
-                txn.service_locked = prior_service_locked;
-                // WaitOn is local: acquisition has not sent any remote requests.
-                // Existing participants belong to earlier work and must survive.
-
-                if let Some(txn) = txn.park_locks() {
-                    self.pending_txns.insert(txn_id, txn);
-                }
+                // Local contention is discovered before any remote acquisition.
+                self.rollback_locks(&txn_id, &acquired.locks);
                 Err(EvalError::WaitOn(key))
             }
             Err(e) => {
-                self.discard_failed_participant_txn(&txn).await;
+                if execution.is_nested() {
+                    self.rollback_locks(&txn_id, &acquired.locks);
+                    for addr in acquired.participants {
+                        self.txn_mut(&txn_id).participants.remove(&addr);
+                        self.send_abort(addr, &txn_id).await;
+                    }
+                } else {
+                    self.discard_failed_participant_txn(&txn_id, execution)
+                        .await;
+                }
                 Err(e)
             }
         }
@@ -4728,21 +4913,11 @@ impl Manager {
     ///
     /// Iteratively resolves and locks all local dependencies, and forwards
     /// LockRequests to remote participant nodes.
-    ///
-    /// Args:
-    ///     txn (&mut Transaction): The transaction context.
-    ///     services (&HashMap<String, LockGroup>): The lock requirements.
-    ///
-    /// Returns:
-    ///     Result<(), EvalError>: Ok on success, or an error.
-    ///
-    /// Raises:
-    ///     EvalError::WaitOn: If a lock must wait.
-    ///     EvalError::LocalDispatchFailed: If a remote lock fails/times out.
     pub(crate) async fn acquire_lock_group_internal(
         &mut self,
-        txn: &mut Transaction,
+        tid: &TxnId,
         services: &HashMap<String, LockGroup>,
+        acquired: &mut LockAcquisition,
     ) -> Result<(), EvalError> {
         let mut remote_locks: HashMap<Symbol, LockGroup> = HashMap::new();
 
@@ -4752,16 +4927,18 @@ impl Manager {
             if group.service_level_lock {
                 if self.services.contains_key(&svc_sym) {
                     let net_id = self.service_net_id_for_name(svc_sym);
-                    let already_held =
-                        self.services[&svc_sym].service_lock.as_ref() == Some(&txn.id);
-                    self.acquire_service_lock(svc_sym, &txn.id)?;
-                    if !already_held {
-                        txn.service_locked.insert(net_id);
+                    let already_held = self.services[&svc_sym].service_lock.as_ref() == Some(tid);
+                    self.acquire_service_lock(svc_sym, tid)?;
+                    if already_held {
+                        acquired.reused.insert(WaitKey::Service(net_id));
+                    } else {
+                        self.txn_mut(tid).service_locked.insert(net_id.clone());
+                        acquired.locks.insert(WaitKey::Service(net_id));
                     }
                 } else if self.remote_services.contains_key(&svc_sym) {
                     remote_locks.insert(svc_sym, group.clone());
                 } else {
-                    self.acquire_service_lock(svc_sym, &txn.id)?;
+                    self.acquire_service_lock(svc_sym, tid)?;
                 }
             }
         }
@@ -4798,15 +4975,19 @@ impl Manager {
                 let already_held = self.services[&svc_sym]
                     .vars
                     .get(&mem_sym)
-                    .is_some_and(|state| state.lock.is_held_by(&txn.id));
+                    .is_some_and(|state| state.lock.is_held_by(tid));
 
                 if is_write {
-                    self.acquire_write_lock(svc_sym, mem_sym, &txn.id, true)?;
+                    self.acquire_write_lock(svc_sym, mem_sym, tid, true)?;
                 } else if !already_held {
-                    self.acquire_read_lock(svc_sym, mem_sym, &txn.id)?;
+                    self.acquire_read_lock(svc_sym, mem_sym, tid)?;
                 }
-                if !already_held {
-                    txn.locked.insert(key);
+                let wait_key = WaitKey::Member(key.0.clone(), key.1);
+                if already_held {
+                    acquired.reused.insert(wait_key);
+                } else {
+                    acquired.locks.insert(wait_key);
+                    self.txn_mut(tid).locked.insert(key);
                 }
 
                 // Queue the member's inputs after locking it. The queue
@@ -4868,13 +5049,15 @@ impl Manager {
         }
 
         for (addr, remote_services) in node_requests {
-            txn.participants.insert(addr.clone());
+            if self.txn_mut(tid).participants.insert(addr.clone()) {
+                acquired.participants.insert(addr.clone());
+            }
 
             let request_id = Self::next_request_id();
 
             let msg = MeerkatMessage::LockRequest {
                 request_id,
-                txn_id: txn.id.clone(),
+                txn_id: tid.clone(),
                 services: remote_services,
                 reply_to: self.local_reply_addr(),
             };
@@ -4895,7 +5078,7 @@ impl Manager {
                             .unwrap_or_else(|| "Lock request rejected by remote node".to_string());
                         return Err(Self::remote_error(err_str));
                     }
-                    self.running.check(&txn.id)?;
+                    self.check_txn(tid)?;
                 }
                 _ => {
                     return Err(EvalError::LocalDispatchFailed(
@@ -7282,7 +7465,7 @@ mod tests {
     async fn test_wait_die_participant_preserves_partial_txn() {
         // Wait-die: a participant action that conflicts mid-execution
         // parks by preserving its partial transaction (locks already
-        // taken stay held) in `pending_txns`, so a later re-dispatch
+        // taken stay held) in `txns`, so a later re-dispatch
         // can resume rather than restart
         let mut tc = TestContext::new();
         tc.manager
@@ -7352,7 +7535,7 @@ mod tests {
             .await;
         // Parked: returns `WaitOn`, and the partial transaction is preserved
         assert!(matches!(result, Err(EvalError::WaitOn(_))));
-        assert!(tc.manager.pending_txns.contains_key(&older));
+        assert!(tc.manager.txns.contains_key(&older));
         // The lock it already took on `y` is still held (not released on park)
         assert!(matches!(
             tc.manager
@@ -7443,8 +7626,7 @@ mod tests {
             .await
             .unwrap();
 
-        // A younger transaction holds a write lock on `x`, prepared in
-        // `pending_txns`
+        // A younger transaction holds a write lock on `x`, prepared in `txns`
         let younger = crate::runtime::txn::TxnId {
             timestamp: u128::MAX,
             node_id: 1,
@@ -7462,7 +7644,9 @@ mod tests {
         younger_txn
             .locked
             .insert((tc.manager.service_net_id_for_name(tc.s1), tc.x));
-        tc.manager.pending_txns.insert(younger.clone(), younger_txn);
+        tc.manager
+            .txns
+            .insert(younger.clone(), TxnEntry::new(younger_txn));
 
         let older = crate::runtime::txn::TxnId {
             timestamp: 1,
@@ -7546,7 +7730,7 @@ mod tests {
                 .lock,
             crate::runtime::txn::VarLock::WriteLocked(_)
         ));
-        assert!(tc.manager.pending_txns.contains_key(&older));
+        assert!(tc.manager.txns.contains_key(&older));
     }
     #[tokio::test]
     async fn test_create_service_uses_single_transaction() {
@@ -7844,13 +8028,15 @@ mod tests {
         let mut services = HashMap::new();
         services.insert(tc.manager.interner.get(tc.s1).to_string(), lg);
 
-        // Seed the older transaction in `pending_txns` with a dummy
+        // Seed the older transaction in `txns` with a dummy
         // participant address to verify that earlier work is preserved
         let mut pre_txn = crate::runtime::txn::Transaction::new(older.clone());
         pre_txn
             .participants
             .insert(crate::net::types::Address("remote:1234".to_string()));
-        tc.manager.pending_txns.insert(older.clone(), pre_txn);
+        tc.manager
+            .txns
+            .insert(older.clone(), TxnEntry::new(pre_txn));
 
         // `handle_lock_request` yields `WaitOn`
         let res = tc
@@ -7875,7 +8061,7 @@ mod tests {
 
         // Local contention occurs before remote acquisition. Preserve participants
         // from earlier operations instead of aborting their buffered work.
-        let parked_txn = tc.manager.pending_txns.get(&older).unwrap();
+        let parked_txn = tc.manager.txn(&older);
         assert_eq!(
             parked_txn.participants,
             HashSet::from([Address::new("remote:1234")])
@@ -8185,7 +8371,7 @@ mod tests {
             matches!(parked, Err(EvalError::WaitOn(_))),
             "writing `a` must wait, got {parked:?}"
         );
-        let txn = &tc.manager.pending_txns[&older];
+        let txn = tc.manager.txn(&older);
         assert_eq!(txn.written.get(&(sid.clone(), tc.x)), None);
         assert_eq!(txn.read_cache.get(&(sid.clone(), tc.x)), None);
         // The write lock on `x` is kept: it holds this transaction's place
@@ -8201,7 +8387,7 @@ mod tests {
             .await
             .expect("with `a` free the action completes");
         assert_eq!(
-            tc.manager.pending_txns[&older].written[&(sid, tc.x)],
+            tc.manager.txn(&older).written[&(sid, tc.x)],
             BufferedWrite::Set(Value::Int { val: 1 }),
             "2 means the re-run read the value the parked attempt buffered"
         );
@@ -8236,7 +8422,7 @@ mod tests {
             .await
             .unwrap();
 
-        let written = &tc.manager.pending_txns[&tid].written;
+        let written = &tc.manager.txn(&tid).written;
         assert_eq!(
             written[&(sid.clone(), a)],
             BufferedWrite::Set(Value::Int { val: 7 })

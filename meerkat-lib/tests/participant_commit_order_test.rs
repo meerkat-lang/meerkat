@@ -25,7 +25,7 @@ use meerkat_lib::net::{
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Value};
 use meerkat_lib::runtime::manager::InputState;
 use meerkat_lib::runtime::parser::parse_string;
-use meerkat_lib::runtime::txn::{BufferedWrite, Transaction, TxnId};
+use meerkat_lib::runtime::txn::{BufferedWrite, Transaction, TxnEntry, TxnId};
 use meerkat_lib::runtime::{Interner, Manager, Node};
 use std::collections::{HashMap, HashSet};
 
@@ -326,7 +326,7 @@ async fn commit_as_participant(m: &mut Manager, rc_net: &mut NetworkActor, rc_ad
         BufferedWrite::Set(Value::Int { val: 1 }),
     );
     txn.participants.insert(rc_addr.clone());
-    m.pending_txns.insert(tid.clone(), txn);
+    m.txns.insert(tid.clone(), TxnEntry::new(txn));
     // What the originator commits with: both writes, neither with any history
     let clock = HashMap::from([((mid, mv), 1), ((rc, cv), 1)]);
 

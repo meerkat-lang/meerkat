@@ -1,7 +1,7 @@
 use crate::ast::{BinOp, Expr, UnOp, Value};
 use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::Symbol;
-use crate::runtime::txn::{Transaction, WaitKey};
+use crate::runtime::txn::{TxnId, WaitKey};
 use crate::runtime::Manager;
 use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
@@ -76,8 +76,8 @@ impl std::error::Error for EvalError {}
 pub struct EvalContext<'a> {
     pub manager: &'a mut Manager,
     pub service_name: Symbol,
-    /// Active transaction if evaluation is happening inside one
-    pub txn: Option<&'a mut Transaction>,
+    /// Active transaction ID if evaluation is happening inside one
+    pub txn: Option<&'a TxnId>,
 }
 
 /// How synchronous evaluation (`eval_now`) resolves service-member reads.
@@ -94,7 +94,7 @@ pub(crate) enum Snapshot<'a> {
 enum EvalSource<'a> {
     Live {
         manager: &'a mut Manager,
-        txn: Option<&'a mut Transaction>,
+        txn: Option<&'a TxnId>,
     },
     Snapshot {
         manager: &'a Manager,
@@ -131,9 +131,7 @@ impl EvalState<'_> {
                 manager,
                 policy: Snapshot::Local,
             } => manager.lookup_stored(input.0, input.1),
-            EvalSource::Live { manager, txn } => {
-                manager.lookup(input.1, input.0, txn.as_deref_mut()).await
-            }
+            EvalSource::Live { manager, txn } => manager.lookup(input.1, input.0, *txn).await,
         }
     }
 }
@@ -146,7 +144,7 @@ pub async fn eval(
     let mut state = EvalState {
         source: EvalSource::Live {
             manager: ctx.manager,
-            txn: ctx.txn.as_deref_mut(),
+            txn: ctx.txn,
         },
         service_name: ctx.service_name,
     };

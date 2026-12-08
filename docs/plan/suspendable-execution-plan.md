@@ -1,8 +1,8 @@
 # Implementation plan: suspendable execution (#213)
 
-Status: PR 1 (#346) merged; PR 2 (synchronous reactive path) implemented;
-PRs 3, 4a–4c and 5 remain. Originally drafted 2026-12-06 after #28 completed
-with slice F (#335).
+Status: PR 1 (#346) and PR 2 (#347) merged; PR 3 (one transaction table)
+implemented; PRs 4a–4c and 5 remain. Originally drafted 2026-12-06 after #28
+completed with slice F (#335).
 
 The design is [Suspendable execution](../design/suspendable-execution.md),
 step 4. This plan records the target architecture, the order of work as seven
@@ -267,6 +267,21 @@ No behaviour change.
   read-back rejection working through PR 4c. Preserve existing dispatch policy
   in this preparatory PR; making a transaction reachable does not yet authorize
   concurrent commits or read-backs.
+- Keep cancellation-safe execution counting: a small scope guard decrements
+  the entry's counter when a future is dropped, without borrowing `Manager`
+  or releasing locks. A nested lock request rolls back only its own
+  acquisitions, keeping locks a completed callback reused. A code update under
+  the ID of a transaction executing here is refused: no current message flow
+  sends one, and it would install values read from uncommitted writes. Refuse
+  new reads, actions and code updates once the entry is committing or
+  aborted. Refuse lock requests once it is aborted, or committing with no
+  execution left (a participant's commit decided elsewhere), or once the
+  owner freezes its commit recipients. While an update forwards its code, the
+  owner of the updated service locks the inputs of the
+  def it replaces again, under the update's ID, at the committing originator.
+  Close lock admission before copying those recipients, without yielding; an
+  execution guard held during commit acknowledgements does not keep it open.
+  PR #350 also pulls forward the lock-release routing below.
 
 Evidence: `registration_lifecycle`,
 `failed_nested_lock_request_preserves_outer_reservations`,
@@ -311,10 +326,10 @@ scaffolding.
   other. Re-patch/merge into the current `manager.unified_ast()` and re-run
   `check_program` / `check_graphs` synchronously at commit time, and do not
   mutate `unified_ast` before `create_service`'s awaits.
-- **Lock releases in `update.rs`.** Remove direct
-  `var_state.lock = VarLock::Unlocked` and `service.service_lock = None` in
-  `update.rs`; route all lock releases through `release_locks` at the proper
-  point.
+- **Lock releases in `update.rs` (pulled forward to PR 3, #350).** Direct
+  member/service lock resets are removed; releases go through `release_locks`
+  when the update finishes forwarding, so parked requests are woken. Preserve
+  this routing when changing update execution.
 - **Keyed update admissions.** Replace `applying_updates: Vec<UpdateRequest>`
   and `completing_updates: Vec<Completing>` with an admission map keyed by
   `(peer, request_id)` (`Applying` or `Completing`), inserted on admission and
@@ -363,7 +378,17 @@ interleaving tests.
   handlers:
   - `Commit` for `Committing` or absent/already-committed returns
     `CommitResponse { success: true }` immediately without re-forwarding,
-    breaking cycles (`A <-> B`, `A -> B -> C -> A`, diamonds).
+    breaking cycles (`A <-> B`, `A -> B -> C -> A`, diamonds). One such cycle
+    exists before PR 4c: an update's forwarded code reaches back to its
+    originator. The owner of the updated service locks the inputs of the def
+    it replaces at the originator, so it commits the originator as a
+    participant. Today the RPC pump defers that `Commit` until the forwarding
+    returns, so both wait out the owner's reply timeout.
+  - Lock requests for `Committing` are admitted only while its owner still
+    forwards work under that ID. After forwarding returns, close lock admission
+    and copy the participant list without yielding, before sending participant
+    commits. Holding the owner's execution guard while awaiting acknowledgements
+    does not admit more locks or participants (implemented in PR 3, #350).
   - `Commit` for `Aborted` returns `CommitResponse { success: false }` without
     forwarding. The entry stays `Aborted` until its `ForwardAbort` completes
     *and* `active_execs == 0`, then is removed. Both are needed: with no
@@ -510,6 +535,11 @@ interleaving tests.
   `execute_action_participant`); `WAIT_ON_RETRY_BACKOFF_MS` and the wait arm of
   `execute_transaction`'s retry; and `handle_lock_request`'s rollback of a
   partial acquisition.
+- **Nested lock-request failure at peers.** A failed nested `LockRequest`
+  still sends a transaction-wide `Abort` to the peers it added. At a peer that
+  also holds another request's reservations or buffered work under the same
+  ID, that abort discards them too (raised on #350). Replace it with a
+  release scoped to the request, or fail the whole transaction.
 - **Tests:** remove tests of deleted replay bookkeeping, but port behavioral
   coverage from `parked_replay_test.rs` and the tests listed on #213: composed
   effects happen exactly once, successive calls retain earlier writes, and
@@ -534,7 +564,10 @@ These apply from PR 4c on, and reviewers should check each await against them.
    only after an unrelated reply arrives is insufficient. A terminal outcome
    retires task, RPC, waiter and admission registrations exactly once. A task
    failure or cancellation must transfer cleanup to the runtime, not depend on
-   that future continuing or on sending its normal reply.
+   that future continuing or on sending its normal reply. Since PR 3, dropping
+   an execution only decrements `active_execs`: its entry, locks and
+   participants stay in `txns`, and `owes_peers` stays true, until that
+   cleanup runs.
 3. No ambient `Manager` state is pushed before an await and popped after it.
    Computation frames and cycle markers have explicit owners and are removed
    on every exit. In PR 5, callbacks retain task 12's actual-read clock semantics
@@ -600,7 +633,9 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
   during `Committing` preserving installed writes and completing cleanup, a
   diamond whose second `Commit` reaches an already-committed participant, and #302's cyclic
   forwarding reproduction (`A <-> B` and 3-node cycles) succeeding under
-  Option A; never install a partial active execution.
+  Option A; never install a partial active execution. Include the update
+  cycle with two real nodes: B's `r.y` reads A's `s.x`, and A updates `r`.
+  The update completes well within the reply timeout.
 - **Lock grants.** A release and a registration in the same turn; three waiters
   woken oldest first; an older waiter granted a key sends `Die` to younger
   waiters queued behind it; a newly arriving older reader on a `ReadLocked` key

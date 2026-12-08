@@ -8,7 +8,7 @@ use crate::runtime::ast::Expr;
 use crate::runtime::limits::{FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL};
 use crate::runtime::manager::ParkedRequest;
 use crate::runtime::parser::parse_string;
-use crate::runtime::txn::{Transaction, TxnId, WaitKey};
+use crate::runtime::txn::{Transaction, TxnEntry, TxnId, WaitKey};
 use crate::runtime::Node;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -752,9 +752,10 @@ async fn first_value_wait_wakes_released_lock_before_sleeping() {
     let missing = manager.interner.insert("missing");
     let sid = manager.service_net_id_for_name(s);
     let waiter = TxnId::new(manager.node_id);
-    let mut holder = Transaction::new(TxnId::new(manager.node_id));
-    manager.acquire_service_lock(s, &holder.id).unwrap();
-    holder.service_locked.insert(sid.clone());
+    let holder = TxnId::new(manager.node_id);
+    let execution = manager.enter_txn(&holder);
+    manager.acquire_service_lock(s, &holder).unwrap();
+    manager.txn_mut(&holder).service_locked.insert(sid.clone());
     manager.park_request_key(
         WaitKey::Service(sid),
         ParkedRequest::Lookup {
@@ -766,13 +767,14 @@ async fn first_value_wait_wakes_released_lock_before_sleeping() {
         },
     );
     manager.release_all_locks(&holder);
+    manager.leave_and_remove_txn(&holder, execution);
     let mut runtime = Runtime::new(manager);
     let defs = [(s, missing)];
     let mut wait = Box::pin(runtime.manager.await_first_values(&defs));
     assert!(futures::poll!(wait.as_mut()).is_pending());
     drop(wait);
     assert!(
-        runtime.manager.pending_txns.contains_key(&waiter),
+        runtime.manager.txns.contains_key(&waiter),
         "first-value wait slept without serving the request whose lock was released"
     );
 }
@@ -790,9 +792,10 @@ async fn waiter_woken_after_the_shutdown_deadline_is_refused() {
     let x = manager.interner.insert("x");
     let sid = manager.service_net_id_for_name(s);
     let waiter = TxnId::new(manager.node_id);
-    let mut holder = Transaction::new(TxnId::new(manager.node_id));
-    manager.acquire_service_lock(s, &holder.id).unwrap();
-    holder.service_locked.insert(sid.clone());
+    let holder = TxnId::new(manager.node_id);
+    let execution = manager.enter_txn(&holder);
+    manager.acquire_service_lock(s, &holder).unwrap();
+    manager.txn_mut(&holder).service_locked.insert(sid.clone());
     manager.park_request_key(
         WaitKey::Service(sid),
         ParkedRequest::Lookup {
@@ -804,10 +807,11 @@ async fn waiter_woken_after_the_shutdown_deadline_is_refused() {
         },
     );
     manager.release_all_locks(&holder);
+    manager.leave_and_remove_txn(&holder, execution);
     manager.shutdown_deadline = Some(TimerInstant::now());
     manager.wake_freed().await;
     assert!(
-        !manager.pending_txns.contains_key(&waiter),
+        !manager.txns.contains_key(&waiter),
         "served after the deadline"
     );
     let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
@@ -1075,8 +1079,8 @@ async fn shutdown_drains_participants_then_closes_the_network() {
     manager.network = Some(net);
     let tid = TxnId::new(999);
     manager
-        .pending_txns
-        .insert(tid.clone(), Transaction::new(tid.clone()));
+        .txns
+        .insert(tid.clone(), TxnEntry::new(Transaction::new(tid.clone())));
     let runtime = Runtime::new(manager);
     let handle = runtime.handle();
     handle.stop().unwrap();

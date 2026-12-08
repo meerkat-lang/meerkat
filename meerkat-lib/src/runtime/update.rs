@@ -10,8 +10,8 @@ use crate::runtime::ast::{apply_updates_to_ast, Decl, Expr, Stmt, Value};
 use crate::runtime::graphs::analysis::service_declarations;
 use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::interpreter::evaluator::{eval, EvalContext, EvalError};
-use crate::runtime::manager::{Manager, RunningTransaction};
-use crate::runtime::txn::{Transaction as LockTxn, TxnId, VClock, VarLock};
+use crate::runtime::manager::Manager;
+use crate::runtime::txn::{TxnExecution, TxnId, VClock};
 use std::collections::{HashMap, HashSet};
 
 /// Encapsulates the temporary isolated state during an atomic update
@@ -91,20 +91,31 @@ impl Transaction {
         &mut self,
         manager: &mut Manager,
     ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
-        let tid = self
+        let mut tid = self
             .txn_id
             .take()
             .unwrap_or_else(|| TxnId::new(manager.node_id));
-        let mut txn = manager.checkout_transaction(tid);
-        let result = self.try_apply(manager, &mut txn).await;
-        let result = txn.finish(result);
+        manager.check_txn_active(&tid)?;
+        let mut execution = manager.enter_txn(&tid);
+        if execution.is_nested() {
+            // Only a peer reusing the ID of a transaction executing here
+            // sends this: updates are not action statements, and a forwarded
+            // update carries its own ID. Applying it would install values
+            // read from that transaction's uncommitted writes
+            return Err(EvalError::RunningTransaction(format!(
+                "cannot apply a code update inside executing transaction {tid:?}"
+            )));
+        }
+        let result = self.try_apply(manager, &mut tid, &mut execution).await;
+        let result = manager.finish_txn(&tid, result);
         // Before installation, every failure discards this attempt, including
         // remote locks acquired by initializers and cascading lock requests.
         // After installation, failures cannot roll back the local update.
-        if result.is_err() && txn.is_running() {
-            manager.abort_participants(&txn).await;
+        if result.is_err() && manager.is_txn_pre_commit(&tid) {
+            manager.abort_participants(&tid).await;
         }
-        manager.release_all_locks(&txn);
+        manager.release_all_locks(&tid);
+        manager.leave_and_remove_txn(&tid, execution);
         // Updates do not park. Render contention at this public boundary,
         // after the doomed check, without exposing node-local wait keys.
         result.map_err(|error| match error {
@@ -120,7 +131,8 @@ impl Transaction {
     async fn try_apply(
         &mut self,
         manager: &mut Manager,
-        txn: &mut RunningTransaction,
+        tid: &mut TxnId,
+        execution: &mut TxnExecution,
     ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
         let mut lock_groups: HashMap<String, LockGroup> = HashMap::new();
         for stmt in &self.updates {
@@ -172,16 +184,21 @@ impl Transaction {
         }
 
         loop {
-            let lock_res = manager.acquire_lock_group_internal(txn, &lock_groups).await;
-            if let Err(e) = txn.finish(lock_res) {
+            let lock_res = manager
+                .acquire_lock_group_internal(tid, &lock_groups, &mut Default::default())
+                .await;
+            if let Err(e) = manager.finish_txn(tid, lock_res) {
                 if matches!(e, EvalError::WaitDieAbort(_))
-                    && txn.id.iteration < crate::runtime::manager::MAX_WAIT_DIE_RETRIES
+                    && tid.iteration < crate::runtime::manager::MAX_WAIT_DIE_RETRIES
                 {
-                    manager.release_all_locks(txn);
-                    manager.abort_participants(txn).await;
+                    manager.release_all_locks(tid);
+                    manager.abort_participants(tid).await;
                     // Abort callbacks during cleanup concern this discarded
                     // attempt, not the fresh transaction ID used by the retry.
-                    *txn = manager.checkout_transaction(txn.id.retry());
+                    let next = tid.retry();
+                    let previous = std::mem::replace(execution, manager.enter_txn(&next));
+                    manager.leave_and_remove_txn(tid, previous);
+                    *tid = next;
                     continue;
                 }
                 return Err(e);
@@ -234,7 +251,7 @@ impl Transaction {
                     let mut ctx = EvalContext {
                         manager,
                         service_name: *svc_name,
-                        txn: Some(txn),
+                        txn: Some(tid),
                     };
                     eval(expr, &env, &mut ctx).await
                 };
@@ -273,26 +290,20 @@ impl Transaction {
             .collect();
         let graphs = manager.graphs_of(&self.ast, services, &staged);
         manager.check_graphs(&graphs)?;
-        txn.begin_commit()?;
-        if let Err(e) = self.commit(manager, txn) {
-            manager.abort_participants(txn).await;
-            return Err(e);
-        }
+        // `commit` is synchronous and only errors before mutating local state,
+        // so entering `Committing` afterwards lets `apply` abort participants
+        // once on pre-commit failure without sending duplicate `Abort`s.
+        manager.check_txn(tid)?;
+        self.commit(manager, tid)?;
+        manager.begin_commit_txn(tid)?;
 
         let updated_services: Vec<_> = declared(&self.updates).collect();
         // The staged values and declarations were installed without
         // yielding; their checked graphs are still the ones to install
         manager.install_graphs(graphs);
         manager.retry_deferred_deliveries();
-        // The service lock guarded the structural change: with the
-        // declarations and graphs installed it is released here,
-        // before the remote owners are told, so a reader of another
-        // member is not held up by the forwarding
-        for (svc_name, _) in &updated_services {
-            if let Some(service) = manager.services.get_mut(*svc_name) {
-                service.service_lock = None;
-            }
-        }
+        // Locks are released through `release_locks` in `apply`, after the
+        // forwarding, so the parked requests waiting on them are woken
         let mut remote_failure = None;
 
         for (svc_name, decls) in updated_services {
@@ -322,7 +333,7 @@ impl Transaction {
                 let reply_to = manager.local_reply_addr();
                 let msg = crate::net::types::MeerkatMessage::UpdateServiceRequest {
                     request_id,
-                    txn_id: Some(txn.id.clone()),
+                    txn_id: Some(tid.clone()),
                     service_name: svc_str.clone(),
                     source,
                     reply_to,
@@ -363,7 +374,7 @@ impl Transaction {
         // Only releases the participants' locks: they buffered no
         // writes to stamp, and the vars this update changed were
         // stamped in `commit`
-        let _ = manager.commit_participants(txn, &VClock::new()).await;
+        let _ = manager.commit_participants(tid, &VClock::new()).await;
 
         remote_failure.map_or(Ok(introduced), Err)
     }
@@ -405,7 +416,7 @@ impl Transaction {
     ///
     /// Args:
     ///     `manager` (`&mut Manager`): The active runtime manager
-    fn commit(&mut self, manager: &mut Manager, txn: &LockTxn) -> Result<(), EvalError> {
+    fn commit(&mut self, manager: &mut Manager, tid: &TxnId) -> Result<(), EvalError> {
         let write_set: HashSet<_> = self
             .values
             .keys()
@@ -418,7 +429,7 @@ impl Transaction {
             // Remote owners stamp their own writes; this node installs no clock.
             VClock::new()
         } else {
-            let read_clock = manager.transaction_history(txn).0;
+            let read_clock = manager.transaction_history(manager.txn(tid)).0;
             manager.write_clock(read_clock, &write_set)?
         };
         for ((svc_name, var_name), val) in std::mem::take(&mut self.values) {
@@ -427,7 +438,6 @@ impl Transaction {
                     var_state.value = val;
                     var_state.vector_clock = clock.clone();
                     var_state.sources = Some(HashSet::from([(svc_name, var_name)]));
-                    var_state.lock = VarLock::Unlocked;
                 } else {
                     let mut state = crate::runtime::txn::VarState::new(val);
                     state.vector_clock = clock.clone();
@@ -725,6 +735,7 @@ mod tests {
     use super::*;
     use crate::runtime::ast::Expr;
     use crate::runtime::interner::Interner;
+    use crate::runtime::txn::VarLock;
 
     fn parse_formatted_expression(source: &str, interner: &mut Interner) -> Expr {
         let program = crate::runtime::parser::parse_string(

@@ -1,0 +1,4 @@
+import src
+service left {
+    pub def a = src.x;
+}

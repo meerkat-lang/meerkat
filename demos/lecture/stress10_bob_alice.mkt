@@ -1,0 +1,23 @@
+// D3: 10 small transfers bob -> alice, each its own transaction.
+import alice
+import bob
+
+service teller {
+    pub def move1 = action {
+        do bob.withdraw(1);
+        do alice.deposit(1);
+    };
+}
+
+@test(teller) {
+    do move1;
+    do move1;
+    do move1;
+    do move1;
+    do move1;
+    do move1;
+    do move1;
+    do move1;
+    do move1;
+    do move1;
+}

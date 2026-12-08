@@ -1,0 +1,11 @@
+// D8: add three tasks, one transaction each.
+import board
+
+service planner {}
+
+@test(planner) {
+    do board.add(1, "water basil plant", 3);
+    do board.add(2, "respond to email", 10);
+    do board.add(3, "fix lamp", 30);
+    assert(board.backlog_min == 43);
+}

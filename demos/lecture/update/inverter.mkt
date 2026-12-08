@@ -1,0 +1,4 @@
+// D6: legacy firmware reports a boolean.
+service inverter {
+    var generating: bool = true;
+}

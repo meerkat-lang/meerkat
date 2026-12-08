@@ -1,0 +1,14 @@
+// D2: one distributed transaction: withdraw at alice, deposit at bob.
+import alice
+import bob
+
+service teller {
+    pub def transfer = fn (n: int) => action {
+        do alice.withdraw(n);
+        do bob.deposit(n);
+    };
+}
+
+@test(teller) {
+    do transfer(10);
+}

@@ -1,0 +1,18 @@
+// D8: a task board with a table (tables by Yawen Xue, PR #216).
+service board {
+    table tasks {
+        id: int,
+        title: string,
+        minutes: int,
+        done: bool,
+    };
+
+    pub def add = fn (id: int, title: string, minutes: int) => action {
+        insert {id, title, minutes, false} into tasks
+    };
+
+    pub def open =
+        map (m in tasks where !m.done) { id: m.id, title: m.title };
+    pub def backlog_min =
+        fold(tasks.minutes, fn (acc: int, item: int) => acc + item, 0);
+}

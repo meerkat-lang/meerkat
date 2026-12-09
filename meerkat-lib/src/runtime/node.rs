@@ -213,39 +213,16 @@ impl Node {
             .map_err(|e| Error::Message(e.to_string()))
     }
 
-    /// Sends a message to target address and checks returned NetworkReply
-    ///
-    /// Args:
-    ///   `net` (`&mut NetworkActor`): Active network actor
-    ///   `addr` (`Address`): Target multiaddress
-    ///   `msg` (`MeerkatMessage`): Message payload to send
-    ///
-    /// Returns:
-    ///   `Result<MessageId>`: Assigned message ID if sent successfully
-    ///
-    /// Errors:
-    ///   `Error`: If network sending fails or reply is unexpected
-    async fn send_message(
-        net: &mut NetworkActor,
-        addr: Address,
-        msg: MeerkatMessage,
-    ) -> Result<MessageId> {
-        let reply = net
-            .handle_command(NetworkCommand::SendMessage { addr, msg })
-            .await;
-        match reply {
-            NetworkReply::MessageSent { msg_id } => Ok(msg_id),
-            NetworkReply::Failure(e) => Err(Error::Message(format!("Send failed: {}", e))),
-            NetworkReply::ListenSuccess { .. } | NetworkReply::LocalAddresses { .. } => Err(
-                Error::Message("Unexpected reply from SendMessage command".to_string()),
-            ),
-        }
+    /// Sends `msg` to `addr` over `net`, returning its message ID
+    fn send_message(net: &NetworkActor, addr: Address, msg: MeerkatMessage) -> Result<MessageId> {
+        net.send_message(addr, msg)
+            .map_err(|e| Error::Message(format!("Send failed: {}", e)))
     }
 
     /// Sends `cmd` over `net` and registers resulting message ID with `imports`
     ///
     /// Args:
-    ///   `net` (`&mut NetworkActor`): Active network actor
+    ///   `net` (`&NetworkActor`): Active network actor
     ///   `imports` (`&mut Imports`): Import tracker instance
     ///   `cmd` (`NetworkCommand`): Command to send
     ///   `service_name` (`String`): Target service name
@@ -255,9 +232,9 @@ impl Node {
     ///   `Result<()>`: Ok if message sent and registered, or error
     ///
     /// Errors:
-    ///   `Error`: If sending fails or reply is unexpected
-    async fn send_and_register(
-        net: &mut NetworkActor,
+    ///   `Error`: If sending fails or `cmd` is not a `SendMessage`
+    fn send_and_register(
+        net: &NetworkActor,
         imports: &mut Imports<'_>,
         cmd: NetworkCommand,
         service_name: String,
@@ -266,7 +243,7 @@ impl Node {
     ) -> Result<()> {
         match cmd {
             NetworkCommand::SendMessage { addr, msg } => {
-                let msg_id = Self::send_message(net, addr, msg).await?;
+                let msg_id = Self::send_message(net, addr, msg)?;
                 imports.register_sent_command(msg_id, service_name, target_url, retry_count);
                 Ok(())
             }
@@ -399,8 +376,7 @@ impl Node {
                 service_name,
                 target_url,
                 retry_count,
-            )
-            .await?;
+            )?;
         }
 
         while !imports.is_done() {
@@ -419,8 +395,7 @@ impl Node {
                                     s_name,
                                     t_url,
                                     retry,
-                                )
-                                .await?;
+                                )?;
                             }
                         }
                         MeerkatMessage::ServiceCodeRequest {
@@ -430,7 +405,7 @@ impl Node {
                         } => {
                             let response =
                                 codec::serve_service_code(request_id, path, &reply_to, base_dir);
-                            Self::send_message(net, Address::new(&reply_to), response).await?;
+                            Self::send_message(net, Address::new(&reply_to), response)?;
                         }
                         MeerkatMessage::ServiceCodeError {
                             request_id: _,
@@ -453,8 +428,7 @@ impl Node {
                                 IMPORT_RETRY_DELAY_MS,
                             ))
                             .await;
-                            Self::send_and_register(net, &mut imports, cmd, s_name, t_url, retry)
-                                .await?;
+                            Self::send_and_register(net, &mut imports, cmd, s_name, t_url, retry)?;
                         }
                     }
                     NetworkEvent::PeerConnected { peer: _ } => {
@@ -467,7 +441,7 @@ impl Node {
             } else {
                 let retry_cmds = imports.poll_timeouts()?;
                 for (cmd, s_name, t_url, retry) in retry_cmds {
-                    Self::send_and_register(net, &mut imports, cmd, s_name, t_url, retry).await?;
+                    Self::send_and_register(net, &mut imports, cmd, s_name, t_url, retry)?;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(IMPORT_POLL_INTERVAL_MS)).await;
             }

@@ -24,8 +24,13 @@ thiserror = "2"
 async-recursion = "1.0"
 petgraph = "0.8.3"
 
+[features]
+# The `runtime::testing` fixture, for this crate's integration tests
+test-support = []
+
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
+meerkat-lib = { path = ".", features = ["test-support"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libp2p = { version = "0.57", features = ["tokio", "tcp", "dns", "websocket", "noise", "yamux", "relay", "dcutr", "identify", "macros"] }
@@ -46,4 +51,3 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 # pins wasm-bindgen-futures =0.4.58, which pins js-sys 0.3.85. Go back to 0.4
 # once libp2p-swarm relaxes that pin.
 gloo-timers = { version = "0.3", features = ["futures"] }
-send_wrapper = { version = "0.6", features = ["futures"] }

@@ -6,7 +6,7 @@
 //! DOM as Update messages arrive.
 //!
 //! #153: this client shares the Manager via Rc<RefCell> and calls &mut self
-//! methods (dispatch_network_events, remote_action) that await internally, so
+//! methods (serve_network_events, remote_action) that await internally, so
 //! a borrow necessarily spans those awaits. This is sound because wasm is
 //! single-threaded and click tasks use try_borrow_mut with backoff, so the
 //! borrows never actually overlap. The lint is allowed file-wide for that
@@ -260,8 +260,8 @@ pub async fn load_service(server_ws_addr: String, path: String) -> Result<String
             // double borrow. Stopgap: this stops the "RefCell already borrowed"
             // crash, but the borrow is still held across dispatch's await, so UI
             // and network work remain serialized. Releasing the manager during
-            // network waits (so the UI stays responsive) is the larger
-            // event-loop rework discussed on the PR / issue #154.
+            // network waits (so the UI stays responsive) is slice W of the
+            // event-loop plan, after #213 (docs/plan/event-loop-plan.md).
             {
                 let Ok(mut manager) = manager_loop.try_borrow_mut() else {
                     gloo_timers::future::TimeoutFuture::new(20).await;

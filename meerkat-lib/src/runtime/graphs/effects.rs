@@ -114,6 +114,9 @@ struct Lambda<'a> {
 /// The reads of the effective declarations of one program
 #[derive(Default)]
 pub(crate) struct Effects<'a> {
+    /// Changes whenever a summary's captures grow, even if its function ID
+    /// stays the same. Such growth invalidates analyses using the old captures.
+    summary_generation: usize,
     services: HashMap<Symbol, &'a [Decl]>,
     /// Each member's position and declaration: the first of its name in its service
     decls: HashMap<Member, (Position, &'a Decl)>,
@@ -350,9 +353,51 @@ impl<'a> Effects<'a> {
                 if !locals.iter().any(|(local, _)| local == table_name) {
                     reads.direct.insert((service, *table_name));
                 }
-                self.visit(operation, service, locals, reads)?;
-                self.visit(identity, service, locals, reads)?;
-                Functions::new()
+                let ops = self.visit(operation, service, locals, reads)?;
+                let mut acc = self.visit(identity, service, locals, reads)?;
+                let mut rounds = 0;
+                loop {
+                    let generation = self.summary_generation;
+                    let mut next = acc.clone();
+                    for &function in &ops {
+                        match self.lambdas.get(function).map(|l| l.params.len()) {
+                            Some(2) => {
+                                next.extend(self.apply(
+                                    function,
+                                    &[acc.clone(), Functions::new()],
+                                    reads,
+                                )?);
+                            }
+                            Some(1) => {
+                                let inner = self.apply(function, &[acc.clone()], reads)?;
+                                for inner_fn in inner {
+                                    next.extend(self.apply(
+                                        inner_fn,
+                                        &[Functions::new()],
+                                        reads,
+                                    )?);
+                                }
+                            }
+                            // An operation whose code is not known here may
+                            // return any function, as for `Expr::Call`
+                            None => {
+                                next.insert(UNKNOWN);
+                            }
+                            // Any other arity fails at run time
+                            Some(_) => {}
+                        }
+                    }
+                    // Stable IDs do not imply stable captured functions.
+                    if next == acc && generation == self.summary_generation {
+                        break;
+                    }
+                    rounds += 1;
+                    if rounds >= MAX_ANALYSIS_ROUNDS {
+                        return Err(DepthLimit);
+                    }
+                    acc = next;
+                }
+                acc
             }
             Expr::Func { params, body, .. } => {
                 // As in `eval`, a closure captures the locals free in its body,
@@ -393,18 +438,6 @@ impl<'a> Effects<'a> {
                     result.extend(self.apply(function, &args, reads)?);
                 }
                 result
-            }
-            Expr::Select {
-                table_name,
-                where_clause,
-                ..
-            } => {
-                let result = self.visit(where_clause, service, locals, reads);
-                if !locals.iter().any(|(local, _)| local == table_name) {
-                    reads.direct.insert((service, *table_name));
-                }
-                result?;
-                Functions::new()
             }
             // Every other form reads what its parts read and may be any
             // function one of them may be
@@ -542,6 +575,7 @@ impl<'a> Effects<'a> {
             }
         }
         if grew {
+            self.summary_generation += 1;
             self.applied.clear();
         }
         summary
@@ -653,20 +687,22 @@ impl<'a> Effects<'a> {
         let result = loop {
             // The function may be a summary that grows while its body is
             // analyzed: the locals are what it captures as this round starts
-            let env = self.lambdas[function].env.clone();
-            let mut locals = env.clone();
+            let mut locals = self.lambdas[function].env.clone();
             locals.extend(
                 params
                     .iter()
                     .map(|param| param.name)
                     .zip(args.iter().cloned()),
             );
+            let round = self.summary_generation;
             let result = self.visit(body, service, &locals, &mut own);
-            let widened = self.lambdas[function].env != env;
+            // Some summary, this function or one it applied, came to capture
+            // more during the round, perhaps after the round applied it
+            let widened = self.summary_generation != round;
             let current = self.applying.last_mut().expect("pushed above");
             match result {
-                // Reentered under too small an assumption, or the function
-                // came to capture more: what it returns must include what it
+                // Reentered under too small an assumption, or a summary came
+                // to capture more: what it returns must include what it
                 // returns here. Each round adds to the assumption, the
                 // captured functions or the reads, so the rounds end
                 Ok(result)
@@ -703,6 +739,7 @@ impl<'a> Effects<'a> {
                 if !shadowing {
                     application.2 = None;
                 }
+                // No summary grew in its last round: its result is current
                 self.applied
                     .insert(application, (own, result.clone(), shadowing));
             }

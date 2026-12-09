@@ -8,7 +8,7 @@ use crate::runtime::ast::Expr;
 use crate::runtime::limits::{FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL};
 use crate::runtime::manager::ParkedRequest;
 use crate::runtime::parser::parse_string;
-use crate::runtime::txn::{Transaction, TxnId, WaitKey};
+use crate::runtime::txn::{Transaction, TxnEntry, TxnId, WaitKey};
 use crate::runtime::Node;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -425,8 +425,6 @@ async fn stopping_runtime_releases_ingress_tasks() {
     handle.stop().unwrap();
     drop(handle);
     runtime.run().await;
-    // Cancellation wakes the forwarder. The swarm remains detached
-    // until slice E adds protocol draining and network teardown.
     // No sleeps or assumptions about the order in which the executor polls them.
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
@@ -440,8 +438,9 @@ async fn stopping_runtime_releases_ingress_tasks() {
     .expect("runtime left an ingress task alive");
 }
 
-// Standalone senders have a detached swarm lifetime. In particular the #244
-// test's temporary sender must deliver its Commit after its handle is dropped.
+// A dropped sender's swarm finishes its queued sends before it closes. In
+// particular the #244 test's temporary sender must deliver its Commit after
+// its handle is dropped.
 #[tokio::test]
 async fn standalone_sender_delivers_after_its_handle_is_dropped() {
     let (mut receiver, address) = listening(false).await;
@@ -753,9 +752,10 @@ async fn first_value_wait_wakes_released_lock_before_sleeping() {
     let missing = manager.interner.insert("missing");
     let sid = manager.service_net_id_for_name(s);
     let waiter = TxnId::new(manager.node_id);
-    let mut holder = Transaction::new(TxnId::new(manager.node_id));
-    manager.acquire_service_lock(s, &holder.id).unwrap();
-    holder.service_locked.insert(sid.clone());
+    let holder = TxnId::new(manager.node_id);
+    let execution = manager.enter_txn(&holder);
+    manager.acquire_service_lock(s, &holder).unwrap();
+    manager.txn_mut(&holder).service_locked.insert(sid.clone());
     manager.park_request_key(
         WaitKey::Service(sid),
         ParkedRequest::Lookup {
@@ -767,14 +767,59 @@ async fn first_value_wait_wakes_released_lock_before_sleeping() {
         },
     );
     manager.release_all_locks(&holder);
+    manager.leave_and_remove_txn(&holder, execution);
     let mut runtime = Runtime::new(manager);
     let defs = [(s, missing)];
     let mut wait = Box::pin(runtime.manager.await_first_values(&defs));
     assert!(futures::poll!(wait.as_mut()).is_pending());
     drop(wait);
     assert!(
-        runtime.manager.pending_txns.contains_key(&waiter),
+        runtime.manager.txns.contains_key(&waiter),
         "first-value wait slept without serving the request whose lock was released"
+    );
+}
+
+// A waiter woken after the shutdown deadline has already left the queue, so
+// shutdown's refusal of parked requests would miss it: it is refused as it is
+// woken, not served and not dropped.
+#[tokio::test]
+async fn waiter_woken_after_the_shutdown_deadline_is_refused() {
+    let (net, _) = listening(false).await;
+    let (mut originator, originator_addr) = listening(false).await;
+    let mut manager = manager().await;
+    manager.network = Some(net);
+    let s = manager.interner.insert("s");
+    let x = manager.interner.insert("x");
+    let sid = manager.service_net_id_for_name(s);
+    let waiter = TxnId::new(manager.node_id);
+    let holder = TxnId::new(manager.node_id);
+    let execution = manager.enter_txn(&holder);
+    manager.acquire_service_lock(s, &holder).unwrap();
+    manager.txn_mut(&holder).service_locked.insert(sid.clone());
+    manager.park_request_key(
+        WaitKey::Service(sid),
+        ParkedRequest::Lookup {
+            request_id: 43,
+            reply_to: originator_addr.0,
+            service: s,
+            member: x,
+            tid: waiter.clone(),
+        },
+    );
+    manager.release_all_locks(&holder);
+    manager.leave_and_remove_txn(&holder, execution);
+    manager.shutdown_deadline = Some(TimerInstant::now());
+    manager.wake_freed().await;
+    assert!(
+        !manager.txns.contains_key(&waiter),
+        "served after the deadline"
+    );
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+        .await
+        .expect("the woken request went unanswered");
+    assert!(
+        matches!(&reply, MeerkatMessage::LookupError { request_id: 43, error } if error.contains("shutting down")),
+        "{reply:?}"
     );
 }
 
@@ -894,4 +939,709 @@ async fn refilled_inbox_cannot_postpone_first_value_deadline() {
         let val = n as i32;
         assert_eq!(reply.await.unwrap().unwrap(), vec![Value::Int { val }]);
     }
+}
+
+// The runtime parses REPL input with its own interner and runs it statement by
+// statement, each committing separately; a failure does not stop the rest.
+// Results come back in order, then the prompt.
+#[tokio::test]
+async fn repl_input_commits_each_statement_in_order() {
+    let input = r"
+        service s {
+            var n = 0;
+            var unrelated = 0;
+            var x = 0;
+            pub def bump = action { x = x + 1; };
+        }
+        @test(s) { n = 3; unrelated = 4; }
+        watch s.unrelated;
+        let t = s.n; do s.bump;
+        for i in 0..2 {
+            do s.bump;
+            assert(i == 0);
+        }
+        t + s.x;
+    ";
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    let result = runtime.execute(0, Command::Input(input.into())).await;
+    assert_eq!(result.unwrap(), Vec::new());
+    let mut lines = Vec::new();
+    let mut errors = Vec::new();
+    loop {
+        match outputs
+            .try_recv()
+            .expect("a prompt ends the input's outputs")
+        {
+            Output::Line(line) => lines.push(line),
+            Output::Error(error) => errors.push(error),
+            Output::Prompt { incomplete } => {
+                assert!(!incomplete);
+                break;
+            }
+        }
+    }
+    assert_eq!(errors, ["Error: Assertion failed: i == 0"]);
+    assert_eq!(lines.last().map(String::as_str), Some("4"));
+
+    // The first bump inherited the let's read. The separate @test block
+    // and watch did not add unrelated to its clock.
+    let manager = &mut runtime.manager;
+    let s = manager.interner.insert("s");
+    let n = manager.interner.insert("n");
+    let x = manager.interner.insert("x");
+    assert_eq!(
+        manager.services[&s].vars[&x].vector_clock,
+        VClock::from([((s, n), 1), ((s, x), 1)])
+    );
+}
+
+// An incomplete statement runs nothing; its frontend resubmits it whole with
+// the next line, and only then does it run.
+#[tokio::test]
+async fn incomplete_input_runs_once_completed() {
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    let partial = "service t {\n";
+    runtime
+        .execute(0, Command::Input(partial.into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Prompt { incomplete: true }
+    );
+    let t = runtime.manager.interner.insert("t");
+    assert!(!runtime.manager.services.contains_key(&t));
+    let whole = format!("{partial}var x = 1; }}\n");
+    runtime.execute(0, Command::Input(whole)).await.unwrap();
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Line("Service 't' loaded.".into())
+    );
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Prompt { incomplete: false }
+    );
+}
+
+// A watch shows each change as it happens, with no further input from its
+// session; shutdown closes the session's output.
+#[tokio::test]
+async fn watches_update_without_input_until_shutdown() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut manager = manager().await;
+            let s = manager.interner.insert("s");
+            let x = manager.interner.insert("x");
+            let mut runtime = Runtime::new(manager);
+            let mut outputs = runtime.attach(0);
+            let handle = runtime.handle();
+            let driver = tokio::task::spawn_local(runtime.run());
+            let watch = Command::Input("watch s.x;\n".into());
+            handle.submit(0, watch).unwrap().await.unwrap().unwrap();
+            assert_eq!(
+                outputs.recv().await,
+                Some(Output::Line("Watching: s.x (current value: 0)".into()))
+            );
+            assert_eq!(
+                outputs.recv().await,
+                Some(Output::Prompt { incomplete: false })
+            );
+            let assign = Command::Action {
+                service: s,
+                statements: vec![ActionStmt::Assign {
+                    name: x,
+                    expr: literal(7),
+                }],
+                env: vec![],
+            };
+            handle.submit(1, assign).unwrap().await.unwrap().unwrap();
+            assert_eq!(
+                outputs.recv().await,
+                Some(Output::Line("[watch] s.x: 0 => 7".into()))
+            );
+            handle.stop().unwrap();
+            driver.await.unwrap();
+            assert_eq!(outputs.recv().await, None);
+        })
+        .await;
+}
+
+// Shutdown starts no command, but first answers the decision a participant
+// transaction is waiting for. Then the network finishes that reply and closes:
+// its listener is gone once `run` returns.
+#[tokio::test]
+async fn shutdown_drains_participants_then_closes_the_network() {
+    let (net, address) = listening(false).await;
+    let (mut originator, originator_addr) = listening(false).await;
+    let mut manager = manager().await;
+    manager.network = Some(net);
+    let tid = TxnId::new(999);
+    manager
+        .txns
+        .insert(tid.clone(), TxnEntry::new(Transaction::new(tid.clone())));
+    let runtime = Runtime::new(manager);
+    let handle = runtime.handle();
+    handle.stop().unwrap();
+    let rejected = handle.submit(1, expression(1)).unwrap();
+    handle
+        .0
+        .send(event(MeerkatMessage::Commit {
+            request_id: 903,
+            txn_id: tid,
+            clock: vec![],
+            reply_to: originator_addr.0,
+        }))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), runtime.run())
+        .await
+        .expect("shutdown did not finish");
+    assert!(rejected.await.unwrap().is_err());
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+        .await
+        .expect("the participant's decision went unanswered");
+    assert!(matches!(
+        reply,
+        MeerkatMessage::CommitResponse {
+            request_id: 903,
+            ..
+        }
+    ));
+    let port = address
+        .0
+        .split("/tcp/")
+        .nth(1)
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let socket = format!("127.0.0.1:{port}").parse().unwrap();
+    let error = std::net::TcpStream::connect_timeout(&socket, Duration::from_secs(1))
+        .expect_err("the shut-down node still listens");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+}
+
+// A request still parked when shutdown gives up waiting is refused rather
+// than left to time out at its originator.
+#[tokio::test]
+async fn shutdown_refuses_requests_still_parked() {
+    let (net, _) = listening(false).await;
+    let (mut originator, originator_addr) = listening(false).await;
+    let mut manager = manager().await;
+    manager.network = Some(net);
+    let s = manager.interner.insert("s");
+    let x = manager.interner.insert("x");
+    manager.park_request(
+        s,
+        x,
+        ParkedRequest::Lookup {
+            request_id: 77,
+            reply_to: originator_addr.0,
+            service: s,
+            member: x,
+            tid: TxnId::new(999),
+        },
+    );
+    let runtime = Runtime::new(manager);
+    runtime.handle().stop().unwrap();
+    tokio::time::pause();
+    let mut run = Box::pin(runtime.run());
+    assert!(futures::poll!(run.as_mut()).is_pending());
+    tokio::time::advance(REPLY_TIMEOUT).await;
+    tokio::time::resume();
+    run.await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let reply = receive(&mut originator).await;
+            if !matches!(reply, MeerkatMessage::WaitParked { .. }) {
+                break reply;
+            }
+        }
+    })
+    .await
+    .expect("the parked request went unanswered");
+    assert!(matches!(
+        reply,
+        MeerkatMessage::LookupError { request_id: 77, .. }
+    ));
+}
+
+// Shutdown drains what peers are owed but starts nothing new. A parked
+// request keeps the drain open; a fresh lookup arriving then is refused
+// instead of served.
+#[tokio::test]
+async fn shutdown_refuses_new_work_while_draining() {
+    let (net, _) = listening(false).await;
+    let (mut originator, originator_addr) = listening(false).await;
+    let mut manager = manager().await;
+    manager.network = Some(net);
+    let s = manager.interner.insert("s");
+    let x = manager.interner.insert("x");
+    manager.park_request(
+        s,
+        x,
+        ParkedRequest::Lookup {
+            request_id: 77,
+            reply_to: String::new(),
+            service: s,
+            member: x,
+            tid: TxnId::new(999),
+        },
+    );
+    let write = crate::net::codec::encode_action_stmt(
+        &ActionStmt::Assign {
+            name: x,
+            expr: literal(5),
+        },
+        &manager.interner,
+    )
+    .unwrap();
+    let runtime = Runtime::new(manager);
+    let handle = runtime.handle();
+    handle.stop().unwrap();
+    handle
+        .0
+        .send(event(MeerkatMessage::LookupRequest {
+            request_id: 78,
+            service: "s".into(),
+            member: "x".into(),
+            reply_to: originator_addr.0.clone(),
+            txn_id: None,
+        }))
+        .unwrap();
+    // The case the review raised: a standalone action would commit a write
+    handle
+        .0
+        .send(event(MeerkatMessage::ActionRequest {
+            request_id: 79,
+            service: "s".into(),
+            stmts: vec![write],
+            env: vec![],
+            reply_to: originator_addr.0,
+            txn_id: None,
+        }))
+        .unwrap();
+    tokio::time::pause();
+    let mut run = Box::pin(runtime.run());
+    assert!(futures::poll!(run.as_mut()).is_pending());
+    tokio::time::advance(REPLY_TIMEOUT).await;
+    tokio::time::resume();
+    run.await;
+    // The refusals travel on separate streams, so either may arrive first
+    let mut lookup = None;
+    let mut action = None;
+    while lookup.is_none() || action.is_none() {
+        let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+            .await
+            .expect("a new request went unanswered");
+        match reply {
+            MeerkatMessage::LookupError {
+                request_id: 78,
+                error,
+            } => lookup = Some(error),
+            MeerkatMessage::ActionResponse {
+                request_id: 79,
+                success: false,
+                error,
+                ..
+            } => action = error,
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    }
+    assert!(lookup.unwrap().contains("shutting down"));
+    assert!(action.unwrap().contains("shutting down"));
+}
+
+// A file-backed session activates only the -i services its program reaches.
+// An unused URL stays configured for a later `import` and cannot claim a
+// service name the session goes on to declare.
+#[tokio::test]
+async fn file_session_leaves_unused_urls_inactive() {
+    let mut manager = Manager::default();
+    let ast = parse_string("service a { var y = 1; }", &mut manager.interner).unwrap();
+    let mut runtime = Runtime::new(manager)
+        .bootstrap(
+            0,
+            Command::Imports {
+                ast: ast.clone(),
+                imports: Vec::new(),
+                program: ast,
+                remotes: HashMap::from([("s".into(), "/ip4/127.0.0.1/tcp/1/s".into())]),
+            },
+        )
+        .await
+        .unwrap();
+    let s = runtime.manager.interner.insert("s");
+    assert!(!runtime.manager.remote_services.contains_key(&s));
+    let mut outputs = runtime.attach(0);
+    runtime
+        .execute(0, Command::Input("service s { var x = 1; } s.x;".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Line("Service 's' loaded.".into())
+    );
+    assert_eq!(outputs.try_recv().unwrap(), Output::Line("1".into()));
+}
+
+// Embedded `Statements` commit one by one, so watches see each change, as
+// they do for REPL input.
+#[tokio::test]
+async fn watch_reports_each_embedded_statement() {
+    let mut runtime = Runtime::new(manager().await);
+    let mut outputs = runtime.attach(0);
+    let s = runtime.manager.interner.insert("s");
+    let x = runtime.manager.interner.insert("x");
+    runtime
+        .execute(
+            0,
+            Command::Watch(Expr::ServiceAccess {
+                service: s,
+                member: x,
+            }),
+        )
+        .await
+        .unwrap();
+    while outputs.try_recv().is_ok() {}
+    let set = |n| ActionStmt::Assign {
+        name: x,
+        expr: literal(n),
+    };
+    runtime
+        .execute(
+            0,
+            Command::Statements {
+                service: s,
+                statements: vec![set(1), set(0)],
+            },
+        )
+        .await
+        .unwrap();
+    let mut shown = Vec::new();
+    while let Ok(output) = outputs.try_recv() {
+        shown.push(output);
+    }
+    assert!(
+        shown.contains(&Output::Line("[watch] s.x: 0 => 1".into())),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&Output::Line("[watch] s.x: 1 => 0".into())),
+        "{shown:?}"
+    );
+}
+
+#[tokio::test]
+async fn duplicate_service_preserves_original_and_unused_url_does_not_shadow_it() {
+    let mut runtime = Runtime::new(Manager::default()).with_import_urls(HashMap::from([(
+        "s".into(),
+        "/ip4/127.0.0.1/tcp/1/s".into(),
+    )]));
+    let mut outputs = runtime.attach(0);
+    runtime
+        .execute(
+            0,
+            Command::Input("service s { var x = 7; } service s { var x = 99; } s.x;".into()),
+        )
+        .await
+        .unwrap();
+    let s = runtime.manager.interner.insert("s");
+    let x = runtime.manager.interner.insert("x");
+    assert!(!runtime.manager.remote_services.contains_key(&s));
+    assert_eq!(
+        runtime.manager.services[&s].vars[&x].value,
+        Value::Int { val: 7 }
+    );
+    assert!(matches!(outputs.try_recv().unwrap(), Output::Line(_)));
+    assert!(
+        matches!(outputs.try_recv().unwrap(), Output::Error(e) if e.contains("already exists"))
+    );
+    assert_eq!(outputs.try_recv().unwrap(), Output::Line("7".into()));
+}
+
+#[tokio::test]
+async fn watch_recovery_reports_the_same_value_and_later_errors() {
+    let mut runtime = Runtime::new(manager().await);
+    let mut outputs = runtime.attach(0);
+    let s = runtime.manager.interner.insert("s");
+    let x = runtime.manager.interner.insert("x");
+    runtime
+        .execute(
+            0,
+            Command::Watch(Expr::ServiceAccess {
+                service: s,
+                member: x,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outputs.try_recv().unwrap(), Output::Line(_)));
+    for _ in 0..2 {
+        let value = runtime
+            .manager
+            .services
+            .get_mut(&s)
+            .unwrap()
+            .vars
+            .remove(&x)
+            .unwrap();
+        runtime.check_watches();
+        assert!(matches!(outputs.try_recv().unwrap(), Output::Error(_)));
+        runtime.check_watches();
+        assert!(
+            outputs.try_recv().is_err(),
+            "unchanged errors are suppressed"
+        );
+        runtime
+            .manager
+            .services
+            .get_mut(&s)
+            .unwrap()
+            .vars
+            .insert(x, value);
+        runtime.check_watches();
+        assert!(
+            matches!(outputs.try_recv().unwrap(), Output::Line(_)),
+            "same value recovered"
+        );
+        runtime.check_watches();
+        assert!(outputs.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn direct_remote_watch_is_rejected_before_lookup() {
+    let mut runtime = Runtime::new(Manager::default()).with_import_urls(HashMap::from([(
+        "remote".into(),
+        "/ip4/127.0.0.1/tcp/1/remote".into(),
+    )]));
+    let mut outputs = runtime.attach(0);
+    runtime
+        .execute(0, Command::Input("import remote watch remote.x;".into()))
+        .await
+        .unwrap();
+    assert!(matches!(outputs.try_recv().unwrap(), Output::Line(s) if s.contains("registered")));
+    assert!(
+        matches!(outputs.try_recv().unwrap(), Output::Error(s) if s.contains("not supported yet (#317)"))
+    );
+    assert!(runtime.sessions[&0].watches.is_empty());
+    // A function the watch calls reads the remote value: refused the same
+    // way, before any lookup (the remote address is unreachable)
+    let f = runtime.manager.interner.insert("f");
+    let remote = runtime.manager.interner.insert("remote");
+    let x = runtime.manager.interner.insert("x");
+    runtime.sessions.get_mut(&0).unwrap().env.push((
+        f,
+        Value::Closure {
+            params: vec![],
+            body: Box::new(Expr::ServiceAccess {
+                service: remote,
+                member: x,
+            }),
+            env: vec![],
+            service_name: Symbol::empty(),
+            return_ty: None,
+        },
+    ));
+    let call = Expr::Call {
+        func: Box::new(Expr::Variable { name: f }),
+        args: vec![],
+    };
+    let refused = runtime.watch(0, call);
+    assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
+    assert!(runtime.sessions[&0].watches.is_empty());
+    // A lexical record with the same name is not a remote service read.
+    runtime.sessions.get_mut(&0).unwrap().env.push((
+        remote,
+        Value::Record {
+            fields: vec![(x, Value::Int { val: 7 })],
+        },
+    ));
+    assert!(runtime
+        .watch(
+            0,
+            Expr::MemberAccess {
+                service_name: remote,
+                member_name: x,
+            }
+        )
+        .unwrap()
+        .contains("current value: 7"));
+}
+
+// Statements on one input line commit separately, so a watch shows each
+// change, even one the next statement undoes.
+#[tokio::test]
+async fn watch_reports_each_statement_of_one_input() {
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    runtime
+        .execute(
+            0,
+            Command::Input(
+                "service s { var x = 0; pub def up = action { x = 1; }; pub def down = action { x = 0; }; } watch s.x;"
+                    .into(),
+            ),
+        )
+        .await
+        .unwrap();
+    while outputs.try_recv().is_ok() {}
+    runtime
+        .execute(0, Command::Input("do s.up; do s.down;".into()))
+        .await
+        .unwrap();
+    let mut shown = Vec::new();
+    while let Ok(output) = outputs.try_recv() {
+        shown.push(output);
+    }
+    assert!(
+        shown.contains(&Output::Line("[watch] s.x: 0 => 1".into())),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&Output::Line("[watch] s.x: 1 => 0".into())),
+        "{shown:?}"
+    );
+}
+
+// #125: watching a local def reports its recomputation, not just incoming Updates.
+#[tokio::test]
+async fn watch_reports_local_def_recomputed_by_peer_action() {
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    runtime.execute(0, Command::Input(
+        "service s { var x = 0; pub def twice = x * 2; pub def bump = action { x = x + 1; }; } watch s.twice;".into()
+    )).await.unwrap();
+    while outputs.try_recv().is_ok() {}
+    runtime
+        .handle
+        .0
+        .send(event(MeerkatMessage::ActionRequest {
+            request_id: 1,
+            service: "s".into(),
+            stmts: vec![crate::net::codec::encode_action_stmt(
+                &ActionStmt::Assign {
+                    name: runtime.manager.interner.insert("x"),
+                    expr: literal(1),
+                },
+                &runtime.manager.interner,
+            )
+            .unwrap()],
+            env: vec![],
+            reply_to: String::new(),
+            txn_id: None,
+        }))
+        .unwrap();
+    runtime.step().await;
+    assert_eq!(
+        outputs.try_recv().unwrap(),
+        Output::Line("[watch] s.twice: 0 => 2".into())
+    );
+}
+
+#[tokio::test]
+async fn repl_and_watch_resolve_record_field_names() {
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    runtime
+        .execute(
+            0,
+            Command::Input(
+                concat!(
+                    "service b { table t { id: int, title: string, }; ",
+                    "pub def open = map (m in t where true) { id: m.id, title: m.title }; ",
+                    "pub def add = action { insert {1, \"fix lamp\"} into t }; }\n",
+                    "watch b.open;\n",
+                    "@test(b) { do add; }\n",
+                    "b.open;\n",
+                )
+                .into(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let mut lines = Vec::new();
+    while let Ok(output) = outputs.try_recv() {
+        if let Output::Line(line) = output {
+            lines.push(line);
+        }
+    }
+
+    assert!(
+        lines.contains(&"Watching: b.open (current value: [])".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"[watch] b.open: [] => [{id: 1, title: \"fix lamp\"}]".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"[{id: 1, title: \"fix lamp\"}]".to_string()),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn watch_is_nonblocking_local_and_rejects_remote_in_helpers() {
+    let mut runtime = Runtime::new(Manager::default()).with_import_urls(HashMap::from([(
+        "remote".into(),
+        "/ip4/127.0.0.1/tcp/1/remote".into(),
+    )]));
+    let _outputs = runtime.attach(0);
+    runtime
+        .execute(
+            0,
+            Command::Input("import remote\nservice s { var x = 42; }\n".into()),
+        )
+        .await
+        .unwrap();
+
+    // Hold a foreign write lock on s.x: watches observe stored local values
+    // without acquiring locks.
+    let s = runtime.manager.interner.insert("s");
+    let x = runtime.manager.interner.insert("x");
+    let remote = runtime.manager.interner.insert("remote");
+    let k = runtime.manager.interner.insert("k");
+    let blocker = crate::runtime::txn::TxnId {
+        timestamp: 1,
+        node_id: 1,
+        iteration: 0,
+    };
+    runtime
+        .manager
+        .services
+        .get_mut(&s)
+        .unwrap()
+        .vars
+        .get_mut(&x)
+        .unwrap()
+        .lock = crate::runtime::txn::VarLock::WriteLocked(blocker);
+
+    let line = runtime
+        .watch(
+            0,
+            Expr::ServiceAccess {
+                service: s,
+                member: x,
+            },
+        )
+        .unwrap();
+    assert!(line.contains("current value: 42"), "{line}");
+
+    // A remote read nested inside a record tuple is rejected synchronously (#317).
+    let remote_in_tuple = Expr::Tuple {
+        val: vec![Expr::KeyVal {
+            name: k,
+            value: Box::new(Expr::ServiceAccess {
+                service: remote,
+                member: x,
+            }),
+        }],
+    };
+    let refused = runtime.watch(0, remote_in_tuple);
+    assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
+    assert_eq!(runtime.sessions[&0].watches.len(), 1);
 }

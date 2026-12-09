@@ -1,6 +1,7 @@
 //! Real managers and real TCP dispatch, including recursive abort forwarding.
 use super::*;
-use crate::net::{ClockEntry, NodeType};
+use crate::net::{ClockEntry, NetworkCommand, NetworkReply};
+use crate::runtime::testing::{inbox, listening, TestNode};
 use crate::runtime::txn::VarLock;
 use crate::runtime::{parser::parse_string, Node};
 use futures::future::join_all;
@@ -8,21 +9,6 @@ use tokio::sync::{mpsc, oneshot};
 
 async fn node(name: &str) -> (Manager, Address) {
     node_with(&format!("service {name} {{ var x = 0; var y = 0; }}")).await
-}
-
-/// A network layer listening on an ephemeral port, with its dialable address
-async fn listening() -> (NetworkActor, Address) {
-    let mut net = NetworkActor::new(NodeType::Server).await.unwrap();
-    let NetworkReply::ListenSuccess { addr } = net
-        .handle_command(NetworkCommand::Listen {
-            addr: Address::new("/ip4/127.0.0.1/tcp/0"),
-        })
-        .await
-    else {
-        panic!("listen failed")
-    };
-    let addr = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
-    (net, addr)
 }
 
 /// `r.<member>` as a scripted owner sends it: the value, and a clock at
@@ -38,25 +24,6 @@ fn wire_int(
         codec::encode_value(&Value::Int { val }, interner).unwrap(),
         codec::encode_clock(&VClock::from([(key, counter)]), interner),
     )
-}
-
-/// Put a channel the test writes to in front of `manager`'s network inbox,
-/// still forwarding everything the network receives. Each network message
-/// travels on its own stream, so two messages can arrive in either order; a
-/// test that needs a delivery enqueued before a reply injects it here first
-fn inbox(manager: &mut Manager) -> mpsc::UnboundedSender<NetworkEvent> {
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let net = manager.network.as_mut().unwrap();
-    let mut received = std::mem::replace(&mut net.event_rx, receiver);
-    let forward = sender.clone();
-    tokio::spawn(async move {
-        while let Some(event) = received.recv().await {
-            if forward.send(event).is_err() {
-                break;
-            }
-        }
-    });
-    sender
 }
 
 /// The `Update` a scripted owner of `r` sends `listener` for a newer `r.s`
@@ -94,31 +61,45 @@ async fn node_with(source: &str) -> (Manager, Address) {
     (manager, addr)
 }
 
+/// A node running service `name`, with vars `x` and `y`, listening
+async fn test_node(name: &str) -> (TestNode, Address) {
+    TestNode::listening(&format!("service {name} {{ var x = 0; var y = 0; }}")).await
+}
+
+/// `x = n`, for `x` the symbol `x`
+fn assign(x: Symbol, n: i32) -> ActionStmt {
+    ActionStmt::Assign {
+        name: x,
+        expr: Expr::Literal {
+            val: Value::Int { val: n },
+        },
+    }
+}
+
+const PEERS: [&str; 4] = ["a", "b", "c", "d"];
+
 struct Cluster {
-    origin: Manager,
-    peers: Vec<Manager>,
+    origin: TestNode,
+    peers: Vec<TestNode>,
     addresses: Vec<Address>,
 }
 
 impl Cluster {
     async fn new() -> Self {
-        let (origin, _) = node("s").await;
+        let (origin, _) = test_node("s").await;
         let mut peers = Vec::new();
         let mut addresses = Vec::new();
-        for name in ["a", "b", "c", "d"] {
-            let (peer, addr) = node(name).await;
+        for name in PEERS {
+            let (peer, addr) = test_node(name).await;
             peers.push(peer);
             addresses.push(addr);
         }
         // Alias a,b,c,d to the one local service on the corresponding node.
-        for peer in &mut peers {
-            for (alias, addr) in ["a", "b", "c", "d"].into_iter().zip(&addresses) {
-                let symbol = peer.interner.insert(alias);
-                if peer.services.contains_key(&symbol) {
-                    continue;
+        for (own, peer) in peers.iter_mut().enumerate() {
+            for (alias, addr) in PEERS.into_iter().zip(&addresses) {
+                if alias != PEERS[own] {
+                    peer.import(alias, addr);
                 }
-                peer.remote_services
-                    .insert(symbol, Address::new(format!("{}/{alias}", addr.0)));
             }
         }
         Self {
@@ -129,75 +110,46 @@ impl Cluster {
     }
 
     fn call(&self, index: usize, stmts: Vec<ActionStmt>) -> ActionStmt {
-        ActionStmt::Do(Expr::Literal {
-            val: Value::ActionClosure {
-                stmts,
-                env: vec![],
-                service_net_id: ServiceNetId(format!(
-                    "{}/{}",
-                    self.addresses[index].0,
-                    ["a", "b", "c", "d"][index]
-                )),
-            },
-        })
+        remote_do(&self.addresses[index], PEERS[index], stmts)
     }
 
     fn write(&mut self, n: i32) -> ActionStmt {
-        ActionStmt::Assign {
-            name: self.origin.interner.insert("x"),
-            expr: Expr::Literal {
-                val: Value::Int { val: n },
-            },
-        }
+        assign(self.origin.sym("x"), n)
     }
 
     fn read_a(&mut self) -> ActionStmt {
-        ActionStmt::Expr(Expr::ServiceAccess {
-            service: self.origin.interner.insert("a"),
-            member: self.origin.interner.insert("y"),
-        })
+        let [service, member] = self.origin.syms(["a", "y"]);
+        ActionStmt::Expr(Expr::ServiceAccess { service, member })
     }
 
     async fn run(&mut self, stmts: &[ActionStmt]) -> Result<(), EvalError> {
-        let s = self.origin.interner.insert("s");
+        let s = self.origin.sym("s");
         tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(5), self.origin.execute_action(s, stmts)) => result.expect("whole operation exceeded 5s (reply timeout is 15s)"),
-            _ = join_all(self.peers.iter_mut().map(serve)) => unreachable!(),
+            _ = join_all(self.peers.iter_mut().map(TestNode::serve)) => unreachable!(),
         }
     }
 
     async fn assert_clean(&mut self) {
-        for manager in std::iter::once(&mut self.origin).chain(&mut self.peers) {
-            assert!(
-                manager.pending_txns.is_empty(),
-                "pending transaction leaked"
-            );
-            let s = *manager.services.keys().next().unwrap();
-            for value in manager.services[&s].vars.values() {
-                assert!(
-                    matches!(value.lock, VarLock::Unlocked),
-                    "lock leaked: {:?}",
-                    value.lock
-                );
-                assert_eq!(
-                    value.value,
-                    Value::Int { val: 0 },
-                    "failed transaction published a write"
-                );
-            }
-            let x = manager.interner.insert("x");
-            manager
-                .execute_action(
-                    s,
-                    &[ActionStmt::Assign {
-                        name: x,
-                        expr: Expr::Literal {
-                            val: Value::Int { val: 7 },
-                        },
-                    }],
-                )
-                .await
-                .unwrap();
+        for node in std::iter::once(&mut self.origin).chain(&mut self.peers) {
+            let (s, x) = node.with(|m| {
+                assert!(m.txns.is_empty(), "pending transaction leaked");
+                let s = *m.services.keys().next().unwrap();
+                for value in m.services[&s].vars.values() {
+                    assert!(
+                        matches!(value.lock, VarLock::Unlocked),
+                        "lock leaked: {:?}",
+                        value.lock
+                    );
+                    assert_eq!(
+                        value.value,
+                        Value::Int { val: 0 },
+                        "failed transaction published a write"
+                    );
+                }
+                (s, m.interner.insert("x"))
+            });
+            node.execute_action(s, &[assign(x, 7)]).await.unwrap();
         }
     }
 }
@@ -264,15 +216,15 @@ fn import(reader: &mut Manager, service: &str, address: &Address) {
 
 /// Run `stmts` on `origin` in one transaction while `peers` serve
 async fn run_with<const N: usize>(
-    origin: &mut Manager,
+    origin: &mut TestNode,
     service: &str,
     stmts: &[ActionStmt],
-    peers: [&mut Manager; N],
+    peers: [&mut TestNode; N],
 ) -> Result<(), EvalError> {
-    let svc = origin.interner.insert(service);
+    let svc = origin.sym(service);
     tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(5), origin.execute_action(svc, stmts)) => result.expect("whole operation exceeded 5s (reply timeout is 15s)"),
-        _ = join_all(peers.into_iter().map(serve)) => unreachable!(),
+        _ = join_all(peers.into_iter().map(TestNode::serve)) => unreachable!(),
     }
 }
 
@@ -290,20 +242,19 @@ fn remote_do(address: &Address, service: &str, stmts: Vec<ActionStmt>) -> Action
 /// A node whose services' code is `source`, except that `remote`, at
 /// `address`, is imported: its declaration is in `source` only for the
 /// static checks and initialization
-async fn node_importing(source: &str, remote: &str, address: &Address) -> (Manager, Address) {
-    let (mut manager, own) = node_with(source).await;
-    let symbol = manager.interner.insert(remote);
-    manager.services.remove(&symbol);
-    import(&mut manager, remote, address);
-    (manager, own)
+async fn node_importing(source: &str, remote: &str, address: &Address) -> (TestNode, Address) {
+    let (mut node, own) = TestNode::listening(source).await;
+    let symbol = node.sym(remote);
+    node.with(|m| m.services.remove(&symbol));
+    node.import(remote, address);
+    (node, own)
 }
 
-fn parse_action(manager: &mut Manager, body: &str) -> Vec<ActionStmt> {
-    let ast = parse_string(
-        &format!("service tmp {{ pub def a = action {{ {body} }}; }}"),
-        &mut manager.interner,
-    )
-    .unwrap();
+fn parse_action(node: &mut TestNode, body: &str) -> Vec<ActionStmt> {
+    let source = format!("service tmp {{ pub def a = action {{ {body} }}; }}");
+    let ast = node
+        .with(|m| parse_string(&source, &mut m.interner))
+        .unwrap();
     let Stmt::Service { decls, .. } = &ast[0] else {
         unreachable!()
     };
@@ -322,26 +273,29 @@ fn parse_action(manager: &mut Manager, body: &str) -> Vec<ActionStmt> {
 /// the named error, and both nodes clean up
 #[tokio::test]
 async fn def_over_the_reader_is_rejected_as_a_read_back() {
-    let (mut a, a_address) = node("a").await;
+    let (mut a, a_address) = TestNode::listening("service a { var x = 0; }").await;
     let (mut b, b_address) = node_importing(
         "service a { var x = 0; } service e { pub def d = a.x + 1; }",
         "a",
         &a_address,
     )
     .await;
-    import(&mut a, "e", &b_address);
+    a.import("e", &b_address);
     let stmts = parse_action(&mut a, "assert(e.d == 1);");
     let error = run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap_err();
     assert!(
         matches!(&error, EvalError::RunningTransaction(m) if m.contains("read-back")),
         "{error}"
     );
-    assert!(a.pending_txns.is_empty() && b.pending_txns.is_empty());
-    let x = a.interner.insert("x");
-    assert!(matches!(
-        a.services[&a.interner.insert("a")].vars[&x].lock,
-        VarLock::Unlocked
-    ));
+    assert!(b.with(|b| b.txns.is_empty()));
+    let [a_svc, x] = a.syms(["a", "x"]);
+    a.with(|a| {
+        assert!(a.txns.is_empty());
+        assert!(matches!(
+            a.services[&a_svc].vars[&x].lock,
+            VarLock::Unlocked
+        ));
+    });
     let write = parse_action(&mut a, "x = 1;");
     run_with(&mut a, "a", &write, [&mut b]).await.unwrap();
 }
@@ -352,24 +306,27 @@ async fn def_over_the_reader_is_rejected_as_a_read_back() {
 /// the reader's commit stamp
 #[tokio::test]
 async fn remote_def_reflects_the_transaction_and_carries_its_history() {
-    let (mut a, _) = node("a").await;
-    let (mut b, b_address) = node_with("service e { var u = 0; pub def d = u + 1; }").await;
-    let e = b.interner.insert("e");
+    let (mut a, _) = TestNode::listening("service a { var x = 0; }").await;
+    let (mut b, b_address) =
+        TestNode::listening("service e { var u = 0; pub def d = u + 1; }").await;
+    let e = b.sym("e");
     let write = parse_action(&mut b, "u = 4;");
     b.execute_action(e, &write).await.unwrap();
-    import(&mut a, "e", &b_address);
-    let [a_svc, x, e, u] = ["a", "x", "e", "u"].map(|n| a.interner.insert(n));
+    a.import("e", &b_address);
+    let [a_svc, x, e, u] = a.syms(["a", "x", "e", "u"]);
 
     let stmts = parse_action(&mut a, "x = e.d + 1;");
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
-    let state = &a.services[&a_svc].vars[&x];
-    assert_eq!(state.value, Value::Int { val: 6 });
-    assert_eq!(state.vector_clock.get(&(e, u)), Some(&1));
+    a.with(|a| {
+        let state = &a.services[&a_svc].vars[&x];
+        assert_eq!(state.value, Value::Int { val: 6 });
+        assert_eq!(state.vector_clock.get(&(e, u)), Some(&1));
+    });
 
     let mut stmts = vec![remote_do(&b_address, "e", parse_action(&mut a, "u = 9;"))];
     stmts.extend(parse_action(&mut a, "x = e.d;"));
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
-    assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 10 });
+    assert_eq!(a.stored_value(a_svc, x), Value::Int { val: 10 });
 }
 
 /// A remote def's owner pairs it with what its evaluation read, so the
@@ -377,24 +334,26 @@ async fn remote_def_reflects_the_transaction_and_carries_its_history() {
 /// would for a local def (#304)
 #[tokio::test]
 async fn remote_def_brings_only_what_it_read_into_the_stamp() {
-    let (mut b, b_address) = node_with(
+    let (mut b, b_address) = TestNode::listening(
         "service e { var flag = true; var x = 1; var y = 0; pub def d = if flag then x else y; }",
     )
     .await;
-    let e = b.interner.insert("e");
+    let e = b.sym("e");
     for body in ["x = 3;", "y = 2;"] {
         let write = parse_action(&mut b, body);
         b.execute_action(e, &write).await.unwrap();
     }
-    let (mut a, _) = node("a").await;
-    import(&mut a, "e", &b_address);
+    let (mut a, _) = TestNode::listening("service a { var x = 0; }").await;
+    a.import("e", &b_address);
     let stmts = parse_action(&mut a, "x = e.d;");
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
-    let [a_svc, x, e, y] = ["a", "x", "e", "y"].map(|n| a.interner.insert(n));
-    let state = &a.services[&a_svc].vars[&x];
-    assert_eq!(state.value, Value::Int { val: 3 });
-    assert_eq!(state.vector_clock.get(&(e, x)), Some(&1));
-    assert_eq!(state.vector_clock.get(&(e, y)), None);
+    let [a_svc, x, e, y] = a.syms(["a", "x", "e", "y"]);
+    a.with(|a| {
+        let state = &a.services[&a_svc].vars[&x];
+        assert_eq!(state.value, Value::Int { val: 3 });
+        assert_eq!(state.vector_clock.get(&(e, x)), Some(&1));
+        assert_eq!(state.vector_clock.get(&(e, y)), None);
+    });
 }
 
 /// The race a computed def's pair once had: `seed` memoises `a`, and while
@@ -417,17 +376,14 @@ async fn check_initialization_delivery(attach_runtime: bool) {
         &owner_address,
     )
     .await;
-    let [r, s, mid, y, a, b] = ["r", "s", "mid", "y", "a", "b"].map(|v| m.interner.insert(v));
-    m.services
-        .get_mut(&mid)
-        .unwrap()
-        .vars
-        .get_mut(&y)
-        .unwrap()
-        .vector_clock = VClock::from([((r, s), 1)]);
-    let updates = inbox(&mut m);
+    let [r, s, mid, y, a, b] = m.syms(["r", "s", "mid", "y", "a", "b"]);
+    m.with(|m| {
+        let state = m.services.get_mut(&mid).unwrap().vars.get_mut(&y).unwrap();
+        state.vector_clock = VClock::from([((r, s), 1)]);
+    });
+    let updates = m.inbox();
     if attach_runtime {
-        m = crate::runtime::driver::Runtime::new(m).manager;
+        m.attach_runtime();
     }
     let script = async {
         let mut interner = Interner::new();
@@ -486,25 +442,20 @@ async fn check_initialization_delivery(attach_runtime: bool) {
     };
     let source = "service n { var flag = true; var x = 0; pub def a = if flag then x else mid.y;
                   pub def seed = a; pub def b = r.r + a + mid.y; }";
-    let created = async {
-        let ast = parse_string(source, &mut m.interner).unwrap();
-        let Stmt::Service { name, decls } = ast[0].clone() else {
-            unreachable!()
-        };
-        m.create_service(name, decls).await
+    let ast = m.with(|m| parse_string(source, &mut m.interner)).unwrap();
+    let Stmt::Service { name: n, decls } = ast[0].clone() else {
+        unreachable!()
     };
     tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(5), created) => result.unwrap().unwrap(),
+        result = tokio::time::timeout(Duration::from_secs(5), m.create_service(n, decls)) => result.unwrap().unwrap(),
         _ = script => unreachable!(),
     }
-    let n = m.interner.insert("n");
-    assert_eq!(m.services[&mid].vars[&y].value, Value::Int { val: 2 });
-    assert_eq!(m.services[&n].vars[&b].value, Value::Int { val: 12 });
-    assert!(!m.services[&n].vars[&a]
-        .sources
-        .as_ref()
-        .unwrap()
-        .contains(&(r, s)));
+    assert_eq!(m.stored_value(mid, y), Value::Int { val: 2 });
+    assert_eq!(m.stored_value(n, b), Value::Int { val: 12 });
+    m.with(|m| {
+        let sources = m.services[&n].vars[&a].sources.as_ref().unwrap();
+        assert!(!sources.contains(&(r, s)));
+    });
 }
 
 /// A def memoised on the originator and computed from a remote def is
@@ -513,7 +464,8 @@ async fn check_initialization_delivery(attach_runtime: bool) {
 /// The transaction's own buffered write survives the clearing
 #[tokio::test]
 async fn composed_action_refreshes_memoised_defs() {
-    let (mut b, b_address) = node_with("service e { var u = 0; pub def d = u + 1; }").await;
+    let (mut b, b_address) =
+        TestNode::listening("service e { var u = 0; pub def d = u + 1; }").await;
     let (mut a, _) = node_importing(
         "service e { var u = 0; pub def d = u + 1; }
          service a { var x = 0; var keep = 0; pub def w = e.d + 1; pub def z = w + 1; }",
@@ -525,16 +477,16 @@ async fn composed_action_refreshes_memoised_defs() {
     stmts.push(remote_do(&b_address, "e", parse_action(&mut a, "u = 9;")));
     stmts.extend(parse_action(&mut a, "x = z * 100 + z0; assert(keep == 3);"));
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
-    let [a_svc, x] = ["a", "x"].map(|n| a.interner.insert(n));
-    assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 1203 });
+    let [a_svc, x] = a.syms(["a", "x"]);
+    assert_eq!(a.stored_value(a_svc, x), Value::Int { val: 1203 });
 }
 
 /// A write made two hops away, `client -> mid -> rc`, reaches a def on the
 /// client over `rc` that the client memoised before the composed action
 #[tokio::test]
 async fn nested_composed_write_refreshes_a_memoised_def() {
-    let (mut c, c_address) = node_with("service rc { var r = 0; }").await;
-    let (mut b, b_address) = node_with("service mid { var y = 0; }").await;
+    let (mut c, c_address) = TestNode::listening("service rc { var r = 0; }").await;
+    let (mut b, b_address) = TestNode::listening("service mid { var y = 0; }").await;
     let (mut a, _) = node_importing(
         "service rc { var r = 0; } service a { var x = 0; pub def w = rc.r + 1; }",
         "rc",
@@ -548,8 +500,8 @@ async fn nested_composed_write_refreshes_a_memoised_def() {
     run_with(&mut a, "a", &stmts, [&mut b, &mut c])
         .await
         .unwrap();
-    let [a_svc, x] = ["a", "x"].map(|n| a.interner.insert(n));
-    assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 81 });
+    let [a_svc, x] = a.syms(["a", "x"]);
+    assert_eq!(a.stored_value(a_svc, x), Value::Int { val: 81 });
 }
 
 /// A participant's def over a second participant's var, read before and
@@ -557,23 +509,23 @@ async fn nested_composed_write_refreshes_a_memoised_def() {
 /// participant forgets what it memoised when the transaction returns (§3c)
 #[tokio::test]
 async fn participant_forgets_memoised_defs_when_the_transaction_returns() {
-    let (mut c, c_address) = node_with("service c { var w = 0; }").await;
+    let (mut c, c_address) = TestNode::listening("service c { var w = 0; }").await;
     let (mut b, b_address) = node_importing(
         "service c { var w = 0; } service b { pub def y = c.w + 1; }",
         "c",
         &c_address,
     )
     .await;
-    let (mut a, _) = node("a").await;
-    import(&mut a, "b", &b_address);
+    let (mut a, _) = TestNode::listening("service a { var x = 0; }").await;
+    a.import("b", &b_address);
     let mut stmts = parse_action(&mut a, "let y0 = b.y;");
     stmts.push(remote_do(&c_address, "c", parse_action(&mut a, "w = 5;")));
     stmts.extend(parse_action(&mut a, "x = b.y * 10 + y0;"));
     run_with(&mut a, "a", &stmts, [&mut b, &mut c])
         .await
         .unwrap();
-    let [a_svc, x] = ["a", "x"].map(|n| a.interner.insert(n));
-    assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 61 });
+    let [a_svc, x] = a.syms(["a", "x"]);
+    assert_eq!(a.stored_value(a_svc, x), Value::Int { val: 61 });
 }
 
 /// One snapshot under a concurrent delivery: `t = a + r.r + b`, with `a` and
@@ -597,11 +549,12 @@ async fn check_computation_delivery(attach_runtime: bool) {
         &owner_address,
     )
     .await;
-    let [q, b, t] = ["q", "b", "t"].map(|n| a.interner.insert(n));
-    let mut txn = Transaction::new(TxnId::new(a.node_id));
-    let updates = inbox(&mut a);
+    let [q, b, t] = a.syms(["q", "b", "t"]);
+    let tid = a.with(|a| TxnId::new(a.node_id));
+    let _execution = a.with(|a| a.enter_txn(&tid));
+    let updates = a.inbox();
     if attach_runtime {
-        a = crate::runtime::driver::Runtime::new(a).manager;
+        a.attach_runtime();
     }
     let script = async {
         let mut interner = Interner::new();
@@ -643,12 +596,12 @@ async fn check_computation_delivery(attach_runtime: bool) {
         std::future::pending::<()>().await;
     };
     let value = tokio::select! {
-        value = a.lookup(t, q, Some(&mut txn)) => value.unwrap(),
+        value = a.lookup(t, q, Some(&tid)) => value.unwrap(),
         _ = script => unreachable!(),
     };
     assert_eq!(value, Value::Int { val: 12 });
     assert_eq!(
-        a.services[&q].vars[&b].value,
+        a.stored_value(q, b),
         Value::Int { val: 100 },
         "the delivery must have arrived during the computation"
     );
@@ -661,7 +614,7 @@ async fn await_silent(
     address: &Address,
     request_id: u64,
 ) -> Result<MeerkatMessage, EvalError> {
-    let reply_to = m.local_reply_addr().await;
+    let reply_to = m.local_reply_addr();
     let request = MeerkatMessage::LookupRequest {
         request_id,
         service: "s".into(),
@@ -777,7 +730,7 @@ async fn outer_request_resumes_with_a_reply_that_arrived_during_a_nested_wait() 
     assert_eq!(request_id, outer_id);
     assert!(m.pending_replies.is_empty());
     assert!(
-        m.pending_txns.contains_key(&txn_id),
+        m.txns.contains_key(&txn_id),
         "the callback's cascaded lock request ran"
     );
 }
@@ -841,7 +794,7 @@ async fn expired_request_times_out_without_serving_queued_events() {
     let (_silent, address) = listening().await;
     let queue = inbox(&mut m);
     let id = Manager::next_request_id();
-    let reply_to = m.local_reply_addr().await;
+    let reply_to = m.local_reply_addr();
     let request = MeerkatMessage::LookupRequest {
         request_id: id,
         service: "s".into(),
@@ -851,7 +804,6 @@ async fn expired_request_times_out_without_serving_queued_events() {
     };
     let mut wait = m
         .send_request(address.clone(), request, id, "timed out".into())
-        .await
         .unwrap();
     wait.deadline = TimerInstant::now() - Duration::from_millis(1);
     let callback = MeerkatMessage::LockRequest {
@@ -879,19 +831,27 @@ async fn expired_request_times_out_without_serving_queued_events() {
 
 #[test]
 fn registration_lifecycle() {
-    let running = RunningTransactions::default();
+    let mut manager = Manager::default();
     let tid = TxnId::new(1);
-    let outer = running.enter(&tid);
+    let execution = manager.enter_txn(&tid);
+    assert_eq!(manager.txns[&tid].active_execs(), 1);
+    assert!(manager.is_txn_executing(&tid));
     {
-        let inner = running.enter(&tid);
-        assert!(running.doom(&tid));
-        assert!(inner.finish(Ok(())).is_err());
+        let execution = manager.enter_txn(&tid);
+        assert_eq!(manager.txns[&tid].active_execs(), 2);
+        assert!(manager.doom_running_txn(&tid));
+        assert!(manager.finish_txn(&tid, Ok(())).is_err());
+        drop(execution);
     }
-    assert!(running.contains(&tid));
-    assert!(outer.finish(Ok(())).is_err());
-    drop(outer);
-    assert!(!running.contains(&tid));
-    assert!(running.enter(&tid).finish(Ok(())).is_ok());
+    assert_eq!(manager.txns[&tid].active_execs(), 1);
+    assert!(manager.is_txn_executing(&tid));
+    assert!(manager.finish_txn(&tid, Ok(())).is_err());
+    manager.leave_and_remove_txn(&tid, execution);
+    assert!(!manager.txns.contains_key(&tid));
+    assert!(!manager.is_txn_executing(&tid));
+    let execution = manager.enter_txn(&tid);
+    assert!(manager.finish_txn(&tid, Ok(())).is_ok());
+    manager.leave_and_remove_txn(&tid, execution);
 }
 
 #[tokio::test]
@@ -929,25 +889,25 @@ async fn failed_nested_lock_request_preserves_outer_reservations() {
                 node_id: 1,
                 iteration: 0,
             };
-            let mut outer = manager.checkout_transaction(tid.clone());
+            let execution = manager.enter_txn(&tid);
             if outer_reads {
                 manager.acquire_read_lock(s, x, &tid).unwrap();
             } else {
                 manager.acquire_write_lock(s, x, &tid, false).unwrap();
             }
-            outer.locked.insert((manager.service_net_id_for_name(s), x));
+            let s_id = manager.service_net_id_for_name(s);
+            manager.txn_mut(&tid).locked.insert((s_id, x));
             manager.acquire_service_lock(held, &tid).unwrap();
-            outer
-                .service_locked
-                .insert(manager.service_net_id_for_name(held));
+            let held_id = manager.service_net_id_for_name(held);
+            manager.txn_mut(&tid).service_locked.insert(held_id);
             manager.acquire_write_lock(s, y, &foreign, false).unwrap();
             let member_group = |member: &str| LockGroup {
                 service_level_lock: false,
                 reads: HashSet::new(),
                 writes: HashSet::from([member.into()]),
             };
-            // A previous successful nested request has handed this reservation
-            // to the outer owner. A subsequent failure must not collect it.
+            // A previous successful nested request added this reservation to
+            // the shared entry. A subsequent failure must not release it.
             manager
                 .handle_lock_request(
                     tid.clone(),
@@ -1002,12 +962,13 @@ async fn failed_nested_lock_request_preserves_outer_reservations() {
             ));
             assert!(matches!(&manager.services[&s].vars[&y].lock,
                 VarLock::WriteLocked(owner) if owner == &foreign));
-            assert!(manager.pending_txns.is_empty());
-            assert!(manager.running.contains(&tid));
-            outer.finish(Ok(())).unwrap();
-            manager.release_all_locks(&outer);
-            drop(outer);
-            assert!(!manager.running.contains(&tid));
+            assert_eq!(manager.txns[&tid].active_execs(), 1);
+            assert!(manager.is_txn_executing(&tid));
+            manager.finish_txn(&tid, Ok(())).unwrap();
+            manager.release_all_locks(&tid);
+            manager.leave_and_remove_txn(&tid, execution);
+            assert!(!manager.txns.contains_key(&tid));
+            assert!(!manager.is_txn_executing(&tid));
             for member in [x, prior] {
                 assert!(matches!(
                     manager.services[&s].vars[&member].lock,
@@ -1033,7 +994,7 @@ async fn nested_wait_allows_later_network_lock_request() {
         node_id: 1,
         iteration: 0,
     };
-    let mut outer = manager.checkout_transaction(tid.clone());
+    let execution = manager.enter_txn(&tid);
     manager.acquire_write_lock(s, x, &foreign, false).unwrap();
     let group = |member: &str| {
         HashMap::from([(
@@ -1049,7 +1010,7 @@ async fn nested_wait_allows_later_network_lock_request() {
         manager.handle_lock_request(tid.clone(), group("x")).await,
         Err(EvalError::WaitOn(_))
     ));
-    assert!(!manager.running.rejects_locks(&tid));
+    assert!(!manager.refuses_work(&tid));
 
     // Exercise the dispatcher, whose abort guard is bypassed by direct calls
     // to handle_lock_request (including parked-request retries).
@@ -1089,11 +1050,16 @@ async fn nested_wait_allows_later_network_lock_request() {
         "{reply:?}"
     );
     assert!(manager.services[&s].vars[&y].lock.is_held_by(&tid));
-    assert!(manager.pending_txns.is_empty());
-    outer.finish(Ok(())).unwrap();
-    manager.release_all_locks(&outer);
-    drop(outer);
-    assert!(!manager.running.contains(&tid));
+    assert_eq!(manager.txns[&tid].active_execs(), 1);
+    assert!(manager
+        .txn(&tid)
+        .locked
+        .contains(&(manager.service_net_id_for_name(s), y)));
+    manager.finish_txn(&tid, Ok(())).unwrap();
+    manager.release_all_locks(&tid);
+    manager.leave_and_remove_txn(&tid, execution);
+    assert!(!manager.txns.contains_key(&tid));
+    assert!(!manager.is_txn_executing(&tid));
     assert!(matches!(
         manager.services[&s].vars[&y].lock,
         VarLock::Unlocked
@@ -1102,59 +1068,41 @@ async fn nested_wait_allows_later_network_lock_request() {
 
 #[tokio::test]
 async fn idle_participant_wait_preserves_prior_work() {
-    let mut manager = Manager::default();
-    let declarations = parse_string(
+    let mut manager = TestNode::new(
         "service s { var x = 0; var y = 0; def z = y; }
          service held { var v = 0; } service freshlock { var v = 0; }",
-        &mut manager.interner,
     )
-    .unwrap();
-    manager.unified_ast = declarations.clone();
-    for stmt in declarations {
-        let Stmt::Service { name, decls } = stmt else {
-            unreachable!()
-        };
-        manager.create_service(name, decls).await.unwrap();
-    }
-    let s = manager.interner.insert("s");
-    let x = manager.interner.insert("x");
-    let y = manager.interner.insert("y");
-    let z = manager.interner.insert("z");
-    let held = manager.interner.insert("held");
-    let fresh = manager.interner.insert("freshlock");
-    let tid = TxnId::new(manager.node_id);
+    .await;
+    let [s, x, y, z, held, fresh] = manager.syms(["s", "x", "y", "z", "held", "freshlock"]);
+    let tid = manager.with(|m| TxnId::new(m.node_id));
     let foreign = TxnId {
         timestamp: u128::MAX,
         node_id: 1,
         iteration: 0,
     };
     manager
-        .execute_action_participant(
-            s,
-            &[ActionStmt::Assign {
-                name: x,
-                expr: Expr::Literal {
-                    val: Value::Int { val: 7 },
-                },
-            }],
-            &[],
-            tid.clone(),
-        )
+        .execute_action_participant(s, &[assign(x, 7)], &[], tid.clone())
         .await
         .unwrap();
-    manager.acquire_service_lock(held, &tid).unwrap();
-    let held_id = manager.service_net_id_for_name(held);
-    let pending = manager.pending_txns.get_mut(&tid).unwrap();
-    pending.service_locked.insert(held_id);
-    // A previous composed operation owns these participants; waiting locally
-    // must not abort them or discard their buffered work.
-    pending.participants.insert(Address::new("remote:1234"));
-    let prior_locked = pending.locked.clone();
-    let prior_service_locked = pending.service_locked.clone();
-    let prior_participants = pending.participants.clone();
-    let prior_written = pending.written.clone();
-    let prior_read_cache = pending.read_cache.clone();
-    manager.acquire_write_lock(s, y, &foreign, false).unwrap();
+    let (prior_locked, prior_service_locked, prior_participants, prior_written, prior_read_cache) =
+        manager.with(|m| {
+            m.acquire_service_lock(held, &tid).unwrap();
+            let held_id = m.service_net_id_for_name(held);
+            let pending = m.txn_mut(&tid);
+            pending.service_locked.insert(held_id);
+            // A previous composed operation owns these participants; waiting
+            // locally must not abort them or discard their buffered work.
+            pending.participants.insert(Address::new("remote:1234"));
+            let prior = (
+                pending.locked.clone(),
+                pending.service_locked.clone(),
+                pending.participants.clone(),
+                pending.written.clone(),
+                pending.read_cache.clone(),
+            );
+            m.acquire_write_lock(s, y, &foreign, false).unwrap();
+            prior
+        });
     let result = manager
         .handle_lock_request(
             tid.clone(),
@@ -1179,50 +1127,52 @@ async fn idle_participant_wait_preserves_prior_work() {
         )
         .await;
     assert!(matches!(result, Err(EvalError::WaitOn(_))), "{result:?}");
-    assert!(manager.services[&s].vars[&x].lock.is_held_by(&tid));
-    assert_eq!(manager.services[&held].service_lock.as_ref(), Some(&tid));
-    assert!(manager.services[&fresh].service_lock.is_none());
-    assert!(matches!(
-        manager.services[&s].vars[&z].lock,
-        VarLock::Unlocked
-    ));
-    assert!(manager.services[&s].vars[&y].lock.is_held_by(&foreign));
-    let pending = &manager.pending_txns[&tid];
-    assert_eq!(pending.locked, prior_locked);
-    assert_eq!(pending.service_locked, prior_service_locked);
-    assert_eq!(pending.participants, prior_participants);
-    assert_eq!(pending.written, prior_written);
-    assert_eq!(pending.read_cache, prior_read_cache);
-    assert!(!manager.running.contains(&tid));
+    manager.with(|m| {
+        assert!(m.services[&s].vars[&x].lock.is_held_by(&tid));
+        assert_eq!(m.services[&held].service_lock.as_ref(), Some(&tid));
+        assert!(m.services[&fresh].service_lock.is_none());
+        assert!(matches!(m.services[&s].vars[&z].lock, VarLock::Unlocked));
+        assert!(m.services[&s].vars[&y].lock.is_held_by(&foreign));
+        let pending = m.txn(&tid);
+        assert_eq!(pending.locked, prior_locked);
+        assert_eq!(pending.service_locked, prior_service_locked);
+        assert_eq!(pending.participants, prior_participants);
+        assert_eq!(pending.written, prior_written);
+        assert_eq!(pending.read_cache, prior_read_cache);
+        assert!(!m.is_txn_executing(&tid));
+    });
     manager.abort_participant(&tid).await;
-    assert!(manager.pending_txns.is_empty());
-    assert!(matches!(
-        manager.services[&s].vars[&x].lock,
-        VarLock::Unlocked
-    ));
-    assert!(manager.services[&held].service_lock.is_none());
+    manager.with(|m| {
+        assert!(m.txns.is_empty());
+        assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+        assert!(m.services[&held].service_lock.is_none());
+    });
 }
 
 #[tokio::test]
 async fn update_reports_contention_without_exposing_wait_keys() {
     for whole_service in [false, true] {
-        let (mut manager, _) = node("s").await;
-        let s = manager.interner.insert("s");
-        let x = manager.interner.insert("x");
-        let tid = TxnId::new(manager.node_id);
+        let (mut manager, _) = test_node("s").await;
+        let [s, x] = manager.syms(["s", "x"]);
         let holder = TxnId {
             timestamp: u128::MAX,
             node_id: 1,
             iteration: 0,
         };
-        if whole_service {
-            manager.acquire_service_lock(s, &holder).unwrap();
-        } else {
-            manager.acquire_write_lock(s, x, &holder, false).unwrap();
-        }
-        let updates = parse_string("update s { var x = 7; }", &mut manager.interner).unwrap();
-        let error = crate::runtime::update::Transaction::new_with_id(tid.clone(), updates)
-            .apply(&mut manager)
+        let (tid, updates) = manager.with(|m| {
+            if whole_service {
+                m.acquire_service_lock(s, &holder).unwrap();
+            } else {
+                m.acquire_write_lock(s, x, &holder, false).unwrap();
+            }
+            let updates = parse_string("update s { var x = 7; }", &mut m.interner).unwrap();
+            (TxnId::new(m.node_id), updates)
+        });
+        let error = manager
+            .apply_update(&mut crate::runtime::update::Transaction::new_with_id(
+                tid.clone(),
+                updates,
+            ))
             .await
             .unwrap_err();
         let EvalError::RuntimeError(message) = error else {
@@ -1236,15 +1186,17 @@ async fn update_reports_contention_without_exposing_wait_keys() {
                 "Code update blocked waiting for 's.x'"
             }
         );
-        assert_eq!(manager.services[&s].vars[&x].value, Value::Int { val: 0 });
-        assert!(manager.pending_txns.is_empty());
-        assert!(!manager.running.contains(&tid));
-        if whole_service {
-            assert_eq!(manager.services[&s].service_lock.as_ref(), Some(&holder));
-        } else {
-            assert!(matches!(&manager.services[&s].vars[&x].lock,
-                VarLock::WriteLocked(owner) if owner == &holder));
-        }
+        manager.with(|m| {
+            assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 0 });
+            assert!(m.txns.is_empty());
+            assert!(!m.is_txn_executing(&tid));
+            if whole_service {
+                assert_eq!(m.services[&s].service_lock.as_ref(), Some(&holder));
+            } else {
+                assert!(matches!(&m.services[&s].vars[&x].lock,
+                    VarLock::WriteLocked(owner) if owner == &holder));
+            }
+        });
     }
 }
 
@@ -1396,33 +1348,32 @@ async fn peer_address(peer: &mut NetworkActor) -> String {
 #[tokio::test]
 async fn doomed_success_and_commit_boundary() {
     for late in [false, true] {
-        let mut c = Cluster::new().await;
-        let mut peer = c.peers.remove(0).network.take().unwrap();
-        let write = c.write(10);
-        let stmts = vec![write, c.call(0, vec![])];
-        let s = c.origin.interner.insert("s");
+        let (mut origin, _) = node("s").await;
+        let (mut peer, address) = listening().await;
+        let s = origin.interner.insert("s");
+        let x = origin.interner.insert("x");
+        let stmts = vec![assign(x, 10), remote_do(&address, "a", vec![])];
         let (result, _) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                c.origin.execute_action(s, &stmts),
+                origin.execute_action(s, &stmts),
                 abort_then_success(&mut peer, late)
             )
         })
         .await
         .expect("protocol probe timed out");
-        let x = c.origin.interner.insert("x");
         assert_eq!(result.is_ok(), late, "{result:?}");
         assert_eq!(
-            c.origin.services[&s].vars[&x].value,
+            origin.services[&s].vars[&x].value,
             Value::Int {
                 val: if late { 10 } else { 0 }
             }
         );
         assert!(matches!(
-            c.origin.services[&s].vars[&x].lock,
+            origin.services[&s].vars[&x].lock,
             VarLock::Unlocked
         ));
         // The deferred request becomes serviceable after the execution exits.
-        c.origin.serve_network_events().await;
+        origin.serve_network_events().await;
         let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut peer))
             .await
             .unwrap();
@@ -1440,48 +1391,52 @@ async fn doomed_success_and_commit_boundary() {
                 }
             ));
             // Discard the unrelated read's snapshot as the other originator would.
-            let tids: Vec<_> = c.origin.pending_txns.keys().cloned().collect();
+            let tids: Vec<_> = origin.txns.keys().cloned().collect();
             for tid in tids {
-                c.origin.abort_participant(&tid).await;
+                origin.abort_participant(&tid).await;
             }
         }
-        assert!(c.origin.pending_txns.is_empty());
+        assert!(origin.txns.is_empty());
     }
 }
 
 #[tokio::test]
 async fn dropped_future_and_doomed_park() {
-    let running = RunningTransactions::default();
+    let mut manager = Manager::default();
     let tid = TxnId::new(1);
-    let future = async {
-        let mut registration = running.checkout(Transaction::new(tid.clone()));
-        running.doom(&tid);
-        let wait = EvalError::WaitOn(WaitKey::Service(ServiceNetId("s".into())));
-        assert!(matches!(
-            registration.finish::<()>(Err(wait)),
-            Err(EvalError::RunningTransaction(_))
-        ));
-        assert!(matches!(
-            registration.finish::<()>(Err(EvalError::WaitDieAbort("conflict".into()))),
-            Err(EvalError::RunningTransaction(_))
-        ));
+    let execution = manager.enter_txn(&tid);
+    assert!(manager.doom_running_txn(&tid));
+    let wait = EvalError::WaitOn(WaitKey::Service(ServiceNetId("s".into())));
+    assert!(matches!(
+        manager.finish_txn::<()>(&tid, Err(wait)),
+        Err(EvalError::RunningTransaction(_))
+    ));
+    assert!(matches!(
+        manager.finish_txn::<()>(&tid, Err(EvalError::WaitDieAbort("conflict".into()))),
+        Err(EvalError::RunningTransaction(_))
+    ));
+    let future = async move {
+        let _execution = execution;
         std::future::pending::<()>().await;
     };
     assert!(tokio::time::timeout(Duration::from_millis(1), future)
         .await
         .is_err());
-    assert!(!running.contains(&tid));
-    assert!(running.enter(&tid).finish(Ok(())).is_ok());
+    assert!(!manager.is_txn_executing(&tid));
+    // Aborted state is retained for explicit cleanup, even after cancellation.
+    manager.abort_participant(&tid).await;
+    assert!(!manager.txns.contains_key(&tid));
+    let execution = manager.enter_txn(&tid);
+    assert!(manager.finish_txn(&tid, Ok(())).is_ok());
+    manager.leave_and_remove_txn(&tid, execution);
 }
 
 #[tokio::test]
 async fn cycle_between_idle_participants_during_abort() {
     let mut c = Cluster::new().await;
     let read_a = c.read_a();
-    let read_b = ActionStmt::Expr(Expr::ServiceAccess {
-        service: c.origin.interner.insert("b"),
-        member: c.origin.interner.insert("y"),
-    });
+    let [service, member] = c.origin.syms(["b", "y"]);
+    let read_b = ActionStmt::Expr(Expr::ServiceAccess { service, member });
     let stmts = vec![
         c.call(0, vec![read_b]),
         c.call(1, vec![read_a]),
@@ -1527,8 +1482,8 @@ async fn participant_parking_clears_registration() {
         manager.remote_read_participant(s, x, tid.clone()).await,
         Err(EvalError::WaitOn(_))
     ));
-    assert!(!manager.running.contains(&tid));
-    assert!(manager.pending_txns.contains_key(&tid));
+    assert!(!manager.is_txn_executing(&tid));
+    assert!(manager.txns.contains_key(&tid));
     assert!(matches!(
         manager
             .handle_lock_request(
@@ -1545,16 +1500,16 @@ async fn participant_parking_clears_registration() {
             .await,
         Err(EvalError::WaitOn(_))
     ));
-    assert!(!manager.running.contains(&tid));
-    assert!(manager.pending_txns.contains_key(&tid));
+    assert!(!manager.is_txn_executing(&tid));
+    assert!(manager.txns.contains_key(&tid));
     assert!(matches!(
         manager
             .execute_action_participant(s, &[stmt], &[], tid.clone())
             .await,
         Err(EvalError::WaitOn(_))
     ));
-    assert!(!manager.running.contains(&tid));
-    assert!(manager.pending_txns.contains_key(&tid));
+    assert!(!manager.is_txn_executing(&tid));
+    assert!(manager.txns.contains_key(&tid));
     manager
         .services
         .get_mut(&s)
@@ -1567,10 +1522,10 @@ async fn participant_parking_clears_registration() {
         .remote_read_participant(s, x, tid.clone())
         .await
         .unwrap();
-    assert!(!manager.running.contains(&tid));
+    assert!(!manager.is_txn_executing(&tid));
     manager.abort_participant(&tid).await;
-    assert!(!manager.running.contains(&tid));
-    assert!(manager.pending_txns.is_empty());
+    assert!(!manager.is_txn_executing(&tid));
+    assert!(manager.txns.is_empty());
 }
 
 /// Observational probe, NOT acceptance of prompt cleanup. Inject Abort through
@@ -1578,48 +1533,92 @@ async fn participant_parking_clears_registration() {
 /// and waiting until the child's lock is released; no code failure frees it.
 #[tokio::test]
 async fn abort_ack_precedes_cleanup_while_child_is_parked() {
-    let mut c = Cluster::new().await;
-    let write = c.write(10);
-    let stmts = vec![c.call(0, vec![write.clone(), c.call(1, vec![write])])];
-    let mut a = c.peers.remove(0);
-    let mut b = c.peers.remove(0);
-    let running = a.running.clone();
+    let (mut origin, _) = node("s").await;
+    let (mut a, a_address) = node("a").await;
+    let (mut b, b_address) = node("b").await;
+    let write = assign(origin.interner.insert("x"), 10);
+    let inner = remote_do(&b_address, "b", vec![write.clone()]);
+    let stmts = vec![remote_do(&a_address, "a", vec![write, inner])];
     let b_svc = b.interner.insert("b");
     let x = b.interner.insert("x");
-    let mut holder = Transaction::new(TxnId {
+    let holder = TxnId {
         timestamp: u128::MAX,
         node_id: 1,
         iteration: 0,
-    });
-    b.assign(b_svc, x, Value::Int { val: 1 }, &mut holder)
-        .unwrap();
+    };
+    let mut holder_execution = Some(b.enter_txn(&holder));
+    b.assign(b_svc, x, Value::Int { val: 1 }, &holder).unwrap();
     let (parked_tx, parked_rx) = oneshot::channel();
     let (ack_tx, mut ack_rx) = mpsc::unbounded_channel();
+    let (lock_tx, mut lock_rx) = mpsc::unbounded_channel();
+    let (read_tx, mut read_rx) = mpsc::unbounded_channel();
+    let (probe_tx, mut probe_rx) = oneshot::channel();
     let (release_tx, mut release_rx) = oneshot::channel();
     let b_server = async {
         let mut inject = Some((parked_tx, ack_tx));
+        let mut lock_probe = Some(lock_tx);
+        let mut read_probe = Some(read_tx);
+        let mut parked_tid = None;
         loop {
             b.serve_network_events().await;
             if !b.wait_queue.is_empty() {
                 if let Some((parked_tx, ack_tx)) = inject.take() {
                     let tid = b.wait_queue.values().next().unwrap()[0].tid().clone();
-                    b.keepalive_waiters().await;
+                    parked_tid = Some(tid.clone());
+                    b.keepalive_waiters();
                     b.pending_replies.insert(9002, ack_tx);
-                    let reply_to = b.local_reply_addr().await;
+                    let reply_to = b.local_reply_addr();
                     b.send_oneway(
-                        c.addresses[0].clone(),
+                        a_address.clone(),
                         MeerkatMessage::Abort {
                             request_id: 9002,
                             txn_id: tid.clone(),
                             reply_to,
                         },
-                    )
-                    .await;
+                    );
                     parked_tx.send(tid).unwrap();
+                }
+            }
+            if probe_rx.try_recv().is_ok() {
+                if let Some(tid) = parked_tid.clone() {
+                    let reply_to = b.local_reply_addr();
+                    if let Some(lock_tx) = lock_probe.take() {
+                        b.pending_replies.insert(9003, lock_tx);
+                        b.send_oneway(
+                            a_address.clone(),
+                            MeerkatMessage::LockRequest {
+                                request_id: 9003,
+                                txn_id: tid.clone(),
+                                services: HashMap::from([(
+                                    "a".into(),
+                                    LockGroup {
+                                        service_level_lock: false,
+                                        reads: HashSet::from(["x".into()]),
+                                        writes: HashSet::new(),
+                                    },
+                                )]),
+                                reply_to: reply_to.clone(),
+                            },
+                        );
+                    }
+                    if let Some(read_tx) = read_probe.take() {
+                        b.pending_replies.insert(9004, read_tx);
+                        b.send_oneway(
+                            a_address.clone(),
+                            MeerkatMessage::LookupRequest {
+                                request_id: 9004,
+                                service: "a".into(),
+                                member: "x".into(),
+                                reply_to,
+                                txn_id: Some(tid),
+                            },
+                        );
+                    }
                 }
             }
             if release_rx.try_recv().is_ok() {
                 b.release_all_locks(&holder);
+                b.leave_and_remove_txn(&holder, holder_execution.take().unwrap());
                 b.wake_freed().await;
             }
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -1631,18 +1630,36 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
             ack_rx.recv().await.unwrap(),
             MeerkatMessage::AbortResponse { request_id: 9002 }
         ));
-        assert!(running.check(&tid).is_err());
         tokio::time::sleep(Duration::from_millis(100)).await;
+        probe_tx.send(()).unwrap();
+        // A lock request for the doomed transaction is rejected immediately,
+        // proving `a` recorded `Aborted`.
+        assert!(matches!(
+            lock_rx.recv().await.unwrap(),
+            MeerkatMessage::LockResponse {
+                request_id: 9003,
+                success: false,
+                ..
+            }
+        ));
+        // A read-back is still rejected after 100ms, proving acknowledgement
+        // did not finish the waiting execution while `b` stayed parked.
         assert!(
-            running.contains(&tid),
-            "acknowledgement did not finish the waiting execution"
+            matches!(
+                read_rx.recv().await.unwrap(),
+                MeerkatMessage::LookupError {
+                    request_id: 9004,
+                    ref error
+                } if error.contains("read-back")
+            ),
+            "acknowledgement did not leave the waiting execution active"
         );
         release_tx.send(()).unwrap();
         tid
     };
-    let s = c.origin.interner.insert("s");
-    let driver = async { tokio::join!(c.origin.execute_action(s, &stmts), observer) };
-    let (result, tid) = tokio::select! {
+    let s = origin.interner.insert("s");
+    let driver = async { tokio::join!(origin.execute_action(s, &stmts), observer) };
+    let (result, _tid) = tokio::select! {
         result = tokio::time::timeout(Duration::from_secs(5), driver) => result.unwrap(),
         _ = serve(&mut a) => unreachable!(),
         _ = b_server => unreachable!(),
@@ -1651,9 +1668,8 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
         matches!(result, Err(EvalError::RunningTransaction(_))),
         "{result:?}"
     );
-    assert!(!running.contains(&tid));
     for manager in [&a, &b] {
-        assert!(manager.pending_txns.is_empty());
+        assert!(manager.txns.is_empty());
         for service in manager.services.values() {
             for var in service.vars.values() {
                 assert!(matches!(var.lock, VarLock::Unlocked));
@@ -1695,55 +1711,50 @@ async fn initialization_update_and_lock_request_lifetimes() {
             Outcome::AbortThenWaitDie,
             Outcome::Success,
         ] {
-            let (mut manager, _) = node("s").await;
-            let (mut remote, address) = node("r").await;
-            let (mut dependency, dependency_address) = node("t").await;
-            let t = manager.interner.insert("t");
-            manager
-                .remote_services
-                .insert(t, Address::new(format!("{}/t", dependency_address.0)));
-            let held = parse_string("service held { var x = 0; }", &mut manager.interner).unwrap();
+            let (mut manager, _) = test_node("s").await;
+            let (mut peer, address) = listening().await;
+            let (mut dependency, dependency_address) = test_node("t").await;
+            manager.import("t", &dependency_address);
+            let held = manager
+                .with(|m| parse_string("service held { var x = 0; }", &mut m.interner))
+                .unwrap();
             let Stmt::Service { name, decls } = held[0].clone() else {
                 unreachable!()
             };
             manager.create_service(name, decls).await.unwrap();
-            let mut peer = remote.network.take().unwrap();
-            let r = manager.interner.insert("r");
-            manager
-                .remote_services
-                .insert(r, Address::new(format!("{}/r", address.0)));
-            // Imported code for static checks; the service instance lives only
-            // on the peer, so evaluation and eager locks still use the wire.
-            let imported = parse_string("service r { var x = 0; }", &mut manager.interner).unwrap();
-            manager.unified_ast.extend(imported);
-            let updates = parse_string("update s { var x = r.x; }", &mut manager.interner).unwrap();
-            let init =
-                parse_string("service fresh { var x = r.x; }", &mut manager.interner).unwrap();
+            manager.import("r", &address);
+            let [s, x] = manager.syms(["s", "x"]);
+            let (updates, init, old_listeners, tid) = manager.with(|m| {
+                // Imported code for static checks; the service instance lives
+                // only on the peer, so evaluation and eager locks still use the
+                // wire.
+                let imported = parse_string("service r { var x = 0; }", &mut m.interner).unwrap();
+                m.unified_ast.extend(imported);
+                let updates = parse_string("update s { var x = r.x; }", &mut m.interner).unwrap();
+                let init = parse_string("service fresh { var x = r.x; }", &mut m.interner).unwrap();
+                if matches!(entry, Entry::Replacement) && !matches!(outcome, Outcome::Success) {
+                    m.services.get_mut(&s).unwrap().listeners.insert(
+                        x,
+                        HashSet::from([(ServiceNetId("existing-subscriber".into()), x)]),
+                    );
+                }
+                let old_listeners = m.services[&s].listeners.clone();
+                (updates, init, old_listeners, TxnId::new(m.node_id))
+            });
             let Stmt::Service { name: fresh, decls } = init[0].clone() else {
                 unreachable!()
             };
-            let s = manager.interner.insert("s");
-            if matches!(entry, Entry::Replacement) && !matches!(outcome, Outcome::Success) {
-                let x = manager.interner.insert("x");
-                manager.services.get_mut(&s).unwrap().listeners.insert(
-                    x,
-                    HashSet::from([(ServiceNetId("existing-subscriber".into()), x)]),
-                );
-            }
-            let old_listeners = manager.services[&s].listeners.clone();
-            let tid = TxnId::new(manager.node_id);
-            let running = manager.running.clone();
-            let running_peer = running.clone();
             let driver = async {
                 match entry {
                     Entry::Initialization => manager.create_service(fresh, decls).await,
                     Entry::Replacement => manager.create_service(s, decls).await,
-                    Entry::Update => {
-                        crate::runtime::update::Transaction::new_with_id(tid.clone(), updates)
-                            .apply(&mut manager)
-                            .await
-                            .map(|_| ())
-                    }
+                    Entry::Update => manager
+                        .apply_update(&mut crate::runtime::update::Transaction::new_with_id(
+                            tid.clone(),
+                            updates,
+                        ))
+                        .await
+                        .map(|_| ()),
                     Entry::Locks => {
                         let group = LockGroup {
                             service_level_lock: false,
@@ -1757,8 +1768,10 @@ async fn initialization_update_and_lock_request_lifetimes() {
                             )
                             .await;
                         if result.is_ok() {
-                            assert!(!running.contains(&tid));
-                            assert!(manager.pending_txns.contains_key(&tid));
+                            manager.with(|m| {
+                                assert!(!m.is_txn_executing(&tid));
+                                assert!(m.txns.contains_key(&tid));
+                            });
                             manager.abort_participant(&tid).await;
                         }
                         result
@@ -1782,7 +1795,6 @@ async fn initialization_update_and_lock_request_lifetimes() {
                     } => (request_id, txn_id, reply_to, true),
                     other => panic!("{entry:?}: unexpected request {other:?}"),
                 };
-                assert!(running_peer.contains(&tid));
                 let address = peer_address(&mut peer).await;
                 // An acyclic dependency can lock back into the running node.
                 // Its reservation must join the outer owner's commit/abort,
@@ -1874,7 +1886,33 @@ async fn initialization_update_and_lock_request_lifetimes() {
                         receive(&mut peer).await,
                         MeerkatMessage::AbortResponse { request_id: 9002 }
                     ));
-                    assert!(running_peer.check(&tid).is_err());
+                    // A doomed transaction rejects further lock requests.
+                    send(
+                        &mut peer,
+                        &reply_to,
+                        MeerkatMessage::LockRequest {
+                            request_id: 9004,
+                            txn_id: tid.clone(),
+                            services: HashMap::from([(
+                                "held".into(),
+                                LockGroup {
+                                    service_level_lock: false,
+                                    reads: HashSet::from(["x".into()]),
+                                    writes: HashSet::new(),
+                                },
+                            )]),
+                            reply_to: address.clone(),
+                        },
+                    )
+                    .await;
+                    assert!(matches!(
+                        receive(&mut peer).await,
+                        MeerkatMessage::LockResponse {
+                            request_id: 9004,
+                            success: false,
+                            ..
+                        }
+                    ));
                 }
                 let error = match outcome {
                     Outcome::Rejection => Some(error),
@@ -1908,10 +1946,34 @@ async fn initialization_update_and_lock_request_lifetimes() {
                         reply_to,
                         ..
                     } => {
-                        assert!(
-                            running_peer.contains(&tid),
-                            "cleanup must remain registered"
-                        );
+                        // Cleanup remains registered as aborting: a lock
+                        // request arriving during abort forwarding is refused.
+                        send(
+                            &mut peer,
+                            &reply_to,
+                            MeerkatMessage::LockRequest {
+                                request_id: 9005,
+                                txn_id: tid.clone(),
+                                services: HashMap::from([(
+                                    "held".into(),
+                                    LockGroup {
+                                        service_level_lock: false,
+                                        reads: HashSet::from(["x".into()]),
+                                        writes: HashSet::new(),
+                                    },
+                                )]),
+                                reply_to: address,
+                            },
+                        )
+                        .await;
+                        assert!(matches!(
+                            receive(&mut peer).await,
+                            MeerkatMessage::LockResponse {
+                                request_id: 9005,
+                                success: false,
+                                ..
+                            }
+                        ));
                         send(
                             &mut peer,
                             &reply_to,
@@ -1925,10 +1987,6 @@ async fn initialization_update_and_lock_request_lifetimes() {
                         ..
                     } => {
                         assert!(matches!(outcome, Outcome::Success));
-                        assert!(
-                            !running_peer.contains(&tid),
-                            "commit must not remain registered"
-                        );
                         // A late abort stays deferred until the commit finishes.
                         send(
                             &mut peer,
@@ -1958,7 +2016,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
             let (result, observed_tid) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::select! {
                     result = async { tokio::join!(driver, probe) } => result,
-                    _ = serve(&mut dependency) => unreachable!(),
+                    _ = dependency.serve() => unreachable!(),
                 }
             })
             .await
@@ -1971,16 +2029,6 @@ async fn initialization_update_and_lock_request_lifetimes() {
                     "{entry:?}/{outcome:?}: {result:?}"
                 );
             }
-            assert!(!running.contains(&observed_tid));
-            assert!(manager.pending_txns.is_empty());
-            if matches!(entry, Entry::Initialization) {
-                assert_eq!(
-                    manager.services.contains_key(&fresh),
-                    matches!(outcome, Outcome::Success)
-                );
-            }
-            let s = manager.interner.insert("s");
-            let x = manager.interner.insert("x");
             let expected = if matches!(
                 (entry, outcome),
                 (Entry::Update | Entry::Replacement, Outcome::Success)
@@ -1989,33 +2037,47 @@ async fn initialization_update_and_lock_request_lifetimes() {
             } else {
                 0
             };
-            assert_eq!(
-                manager.services[&s].vars[&x].value,
-                Value::Int { val: expected }
-            );
-            if matches!(entry, Entry::Replacement) && !matches!(outcome, Outcome::Success) {
-                assert_eq!(manager.services[&s].listeners, old_listeners);
-                let y = manager.interner.insert("y");
-                assert!(manager.services[&s].vars.contains_key(&y));
-            }
-            assert!(dependency.pending_txns.is_empty());
-            for service in manager
-                .services
-                .values()
-                .chain(dependency.services.values())
-            {
-                assert!(service.service_lock.is_none());
-                assert!(service
-                    .vars
-                    .values()
-                    .all(|v| matches!(v.lock, VarLock::Unlocked)));
-            }
+            let unlocked = |m: &Manager| {
+                for service in m.services.values() {
+                    assert!(service.service_lock.is_none());
+                    assert!(service
+                        .vars
+                        .values()
+                        .all(|v| matches!(v.lock, VarLock::Unlocked)));
+                }
+            };
+            let y = manager.sym("y");
+            manager.with(|m| {
+                assert!(!m.is_txn_executing(&observed_tid));
+                assert!(m.txns.is_empty());
+                if matches!(entry, Entry::Initialization) {
+                    assert_eq!(
+                        m.services.contains_key(&fresh),
+                        matches!(outcome, Outcome::Success)
+                    );
+                }
+                assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: expected });
+                if matches!(entry, Entry::Replacement) && !matches!(outcome, Outcome::Success) {
+                    assert_eq!(m.services[&s].listeners, old_listeners);
+                    assert!(m.services[&s].vars.contains_key(&y));
+                }
+                unlocked(m);
+            });
+            dependency.with(|m| {
+                assert!(m.txns.is_empty());
+                unlocked(m);
+            });
             if matches!(outcome, Outcome::Success) && !matches!(entry, Entry::Locks) {
-                manager.serve_network_events().await;
+                let reply = tokio::time::timeout(Duration::from_secs(2), async {
+                    tokio::select! {
+                        reply = receive(&mut peer) => reply,
+                        _ = manager.serve() => unreachable!(),
+                    }
+                })
+                .await
+                .unwrap();
                 assert!(matches!(
-                    tokio::time::timeout(Duration::from_secs(2), receive(&mut peer))
-                        .await
-                        .unwrap(),
+                    reply,
                     MeerkatMessage::AbortResponse { request_id: 9003 }
                 ));
             }
@@ -2030,19 +2092,15 @@ async fn failed_update_cleans_up_existing_and_initializer_participants() {
         "update s { var x = a.y; var y = 1 / 0; }",
     ] {
         let mut c = Cluster::new().await;
-        let a = c.origin.interner.insert("a");
-        c.origin
-            .remote_services
-            .insert(a, Address::new(format!("{}/a", c.addresses[0].0)));
-        let mut imported = parse_string(
-            "service a { var x = 0; var y = 0; }",
-            &mut c.origin.interner,
-        )
-        .unwrap();
-        imported.append(&mut c.origin.unified_ast);
-        c.origin.unified_ast = imported;
-        let tid = TxnId::new(c.origin.node_id);
-        let update = parse_string(source, &mut c.origin.interner).unwrap();
+        c.origin.import("a", &c.addresses[0]);
+        let (tid, update) = c.origin.with(|m| {
+            let mut imported =
+                parse_string("service a { var x = 0; var y = 0; }", &mut m.interner).unwrap();
+            imported.append(&mut m.unified_ast);
+            m.unified_ast = imported;
+            let update = parse_string(source, &mut m.interner).unwrap();
+            (TxnId::new(m.node_id), update)
+        });
         let driver = async {
             c.origin
                 .handle_lock_request(
@@ -2058,14 +2116,17 @@ async fn failed_update_cleans_up_existing_and_initializer_participants() {
                 )
                 .await
                 .unwrap();
-            assert!(c.origin.pending_txns.contains_key(&tid));
-            crate::runtime::update::Transaction::new_with_id(tid.clone(), update)
-                .apply(&mut c.origin)
+            assert!(c.origin.with(|m| m.txns.contains_key(&tid)));
+            c.origin
+                .apply_update(&mut crate::runtime::update::Transaction::new_with_id(
+                    tid.clone(),
+                    update,
+                ))
                 .await
         };
         let result = tokio::select! {
             result = tokio::time::timeout(Duration::from_secs(5), driver) => result.unwrap(),
-            _ = join_all(c.peers.iter_mut().map(serve)) => unreachable!(),
+            _ = join_all(c.peers.iter_mut().map(TestNode::serve)) => unreachable!(),
         };
         let error = result.unwrap_err().to_string();
         let expected = if source.contains("bool") {
@@ -2074,7 +2135,7 @@ async fn failed_update_cleans_up_existing_and_initializer_participants() {
             "Division by zero"
         };
         assert!(error.contains(expected), "{source}: {error}");
-        assert!(!c.origin.running.contains(&tid));
+        assert!(!c.origin.with(|m| m.is_txn_executing(&tid)));
         c.assert_clean().await;
     }
 }
@@ -2085,18 +2146,16 @@ async fn dropping_execution_unregisters_but_does_not_release_locks() {
     let s = manager.interner.insert("s");
     let x = manager.interner.insert("x");
     let tid = TxnId::new(manager.node_id);
-    let mut txn = manager.checkout_transaction(tid.clone());
-    manager
-        .assign(s, x, Value::Int { val: 10 }, &mut txn)
-        .unwrap();
+    let execution = manager.enter_txn(&tid);
+    manager.assign(s, x, Value::Int { val: 10 }, &tid).unwrap();
     let future = async move {
-        let _txn = txn;
+        let _execution = execution;
         std::future::pending::<()>().await;
     };
     assert!(tokio::time::timeout(Duration::from_millis(1), future)
         .await
         .is_err());
-    assert!(!manager.running.contains(&tid));
+    assert!(!manager.is_txn_executing(&tid));
     let value = &manager.services[&s].vars[&x];
     assert!(matches!(&value.lock, VarLock::WriteLocked(holder) if holder == &tid));
     assert_eq!(value.value, Value::Int { val: 0 });
@@ -2104,22 +2163,19 @@ async fn dropping_execution_unregisters_but_does_not_release_locks() {
 
 #[tokio::test]
 async fn update_aborts_before_retry_but_not_after_installation() {
-    let (mut manager, _) = node("s").await;
-    let (mut remote, address) = node("r").await;
-    let mut peer = remote.network.take().unwrap();
-    let r = manager.interner.insert("r");
-    manager
-        .remote_services
-        .insert(r, Address::new(format!("{}/r", address.0)));
-    let imported = parse_string("service r { var x = 0; }", &mut manager.interner).unwrap();
-    manager.unified_ast.extend(imported);
-    let updates = parse_string(
-        "update s { var x = 7; } update r { var x = 1; }",
-        &mut manager.interner,
-    )
-    .unwrap();
-    let tid = TxnId::new(manager.node_id);
-    let running = manager.running.clone();
+    let (mut manager, _) = test_node("s").await;
+    let (mut peer, address) = listening().await;
+    manager.import("r", &address);
+    let (updates, tid) = manager.with(|m| {
+        let imported = parse_string("service r { var x = 0; }", &mut m.interner).unwrap();
+        m.unified_ast.extend(imported);
+        let updates = parse_string(
+            "update s { var x = 7; } update r { var x = 1; }",
+            &mut m.interner,
+        )
+        .unwrap();
+        (updates, TxnId::new(m.node_id))
+    });
     let probe = async {
         for attempt in 0..=1 {
             let MeerkatMessage::LockRequest {
@@ -2132,7 +2188,6 @@ async fn update_aborts_before_retry_but_not_after_installation() {
                 panic!("expected lock attempt")
             };
             assert_eq!(txn_id.iteration, attempt);
-            assert!(running.contains(&txn_id));
             let error = (attempt == 0)
                 .then(|| EvalError::WaitDieAbort("test contention".into()).to_string());
             send(
@@ -2156,7 +2211,6 @@ async fn update_aborts_before_retry_but_not_after_installation() {
                     panic!("must abort abandoned attempt before retrying")
                 };
                 assert_eq!(aborted, txn_id);
-                assert!(running.contains(&txn_id));
                 // A participant can forward our abort back to us. This old
                 // attempt has already been discarded; its callback must not
                 // suppress the retry or trigger a second round of aborts.
@@ -2220,7 +2274,6 @@ async fn update_aborts_before_retry_but_not_after_installation() {
             panic!("expected update forwarding after installation")
         };
         assert_eq!(tid.iteration, 1);
-        assert!(!running.contains(&tid));
         send(
             &mut peer,
             &reply_to,
@@ -2240,7 +2293,6 @@ async fn update_aborts_before_retry_but_not_after_installation() {
             panic!("post-installation failure must not abort")
         };
         assert_eq!(txn_id, tid);
-        assert!(!running.contains(&tid));
         send(
             &mut peer,
             &reply_to,
@@ -2255,7 +2307,7 @@ async fn update_aborts_before_retry_but_not_after_installation() {
     };
     let mut update = crate::runtime::update::Transaction::new_with_id(tid.clone(), updates);
     let (result, retried) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(update.apply(&mut manager), probe)
+        tokio::join!(manager.apply_update(&mut update), probe)
     })
     .await
     .expect("retry/update forwarding timed out");
@@ -2263,16 +2315,14 @@ async fn update_aborts_before_retry_but_not_after_installation() {
         .unwrap_err()
         .to_string()
         .contains("test remote update failure"));
-    let s = manager.interner.insert("s");
-    let x = manager.interner.insert("x");
-    assert_eq!(manager.services[&s].vars[&x].value, Value::Int { val: 7 });
-    assert!(matches!(
-        manager.services[&s].vars[&x].lock,
-        VarLock::Unlocked
-    ));
-    assert!(!manager.running.contains(&tid));
-    assert!(!manager.running.contains(&retried));
-    assert!(manager.pending_txns.is_empty());
+    let [s, x] = manager.syms(["s", "x"]);
+    manager.with(|m| {
+        assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 7 });
+        assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+        assert!(!m.is_txn_executing(&tid));
+        assert!(!m.is_txn_executing(&retried));
+        assert!(m.txns.is_empty());
+    });
 }
 
 /// An otherwise idle driver wakes at each keepalive and at the held update's
@@ -2322,7 +2372,7 @@ async fn keepalives_cover_updates_being_applied() {
         reply_to: address.0.clone(),
     });
     assert!(manager.maintenance_due().is_some());
-    manager.keepalive_waiters().await;
+    manager.keepalive_waiters();
     assert!(matches!(
         receive(&mut peer).await,
         MeerkatMessage::WaitParked { request_id: 7 }
@@ -2431,6 +2481,7 @@ async fn runtime_remembers_network_closure_without_stopping_local_commands() {
         let (tx, mailbox) = mpsc::unbounded_channel();
         tx.send(terminal(9991)).unwrap();
         let mut wait = ReplyWait {
+            shutdown_deadline: None,
             mailbox,
             deadline: TimerInstant::now() + Duration::from_secs(60),
             timeout_msg: "unexpected timeout".into(),
@@ -2492,7 +2543,6 @@ async fn rpc_returns_its_reply_before_draining_later_commands() {
             9992,
             "timeout".into(),
         )
-        .await
         .unwrap();
     manager
         .network
@@ -2520,4 +2570,768 @@ async fn rpc_returns_its_reply_before_draining_later_commands() {
         runtime.manager.inbox.as_mut().unwrap().rx.try_recv(),
         Ok(Event::Command(_))
     ));
+}
+
+/// Shutdown's absolute deadline applies even while keepalives keep the RPC's
+/// ordinary inactivity deadline moving. It also prevents dispatch of callbacks
+/// left queued when the limit expires.
+#[tokio::test]
+async fn shutdown_deadline_bounds_rpc_keepalives_and_preserves_cleanup() {
+    let (mut manager, _) = node("a").await;
+    let (_silent, address) = listening().await;
+    let queue = inbox(&mut manager);
+    tokio::time::pause();
+    let start = TimerInstant::now();
+    manager.shutdown_deadline = Some(start + REPLY_TIMEOUT);
+    let id = Manager::next_request_id();
+    let send = async {
+        for _ in 0..4 {
+            tokio::time::sleep(KEEPALIVE_INTERVAL).await;
+            queue
+                .send(reply_event(MeerkatMessage::WaitParked { request_id: id }))
+                .unwrap();
+        }
+    };
+    let wait = async {
+        let result = await_silent(&mut manager, &address, id).await;
+        assert!(result.is_err());
+        assert!(TimerInstant::now() >= start + REPLY_TIMEOUT);
+        assert!(TimerInstant::now() < start + REPLY_TIMEOUT + Duration::from_millis(10));
+        assert!(manager.pending_replies.is_empty());
+    };
+    tokio::join!(send, wait);
+}
+
+/// A reply already received wins even after the shutdown deadline: a node
+/// shutting down must not turn an acknowledged commit into a failure. Without
+/// one, the expired deadline ends the wait at once, keepalive or not.
+#[tokio::test]
+async fn received_reply_wins_over_an_expired_shutdown_deadline() {
+    let (tx, mailbox) = mpsc::unbounded_channel();
+    tx.send(MeerkatMessage::CommitResponse {
+        request_id: 1,
+        success: true,
+        error: None,
+    })
+    .unwrap();
+    let mut wait = ReplyWait {
+        mailbox,
+        deadline: TimerInstant::now() + REPLY_TIMEOUT,
+        timeout_msg: "timed out".into(),
+        shutdown_deadline: Some(TimerInstant::now() - Duration::from_millis(1)),
+    };
+    assert!(matches!(
+        wait.reply().await,
+        Ok(MeerkatMessage::CommitResponse { success: true, .. })
+    ));
+    tx.send(MeerkatMessage::WaitParked { request_id: 1 })
+        .unwrap();
+    assert!(matches!(
+        wait.reply().await,
+        Err(EvalError::LocalDispatchFailed(message)) if message == "The node is shutting down"
+    ));
+}
+
+/// A held code update whose own deadline lies beyond the shutdown deadline is
+/// still answered before the network closes, as at its own deadline: here,
+/// with the error that it committed without its first values.
+#[tokio::test]
+async fn shutdown_answers_held_updates_before_closing() {
+    use crate::runtime::driver::Runtime;
+    let (mut manager, _) = node("s").await;
+    let (mut peer, address) = listening().await;
+    let missing = (
+        manager.interner.insert("missing"),
+        manager.interner.insert("x"),
+    );
+    manager.completing_updates.push(Completing {
+        request: UpdateRequest {
+            request_id: 31,
+            peer: "peer".into(),
+            reply_to: address.0.clone(),
+        },
+        defs: vec![missing],
+        deadline: TimerInstant::now() + 10 * REPLY_TIMEOUT,
+    });
+    let runtime = Runtime::new(manager);
+    runtime.handle().stop().unwrap();
+    tokio::time::pause();
+    let mut run = Box::pin(runtime.run());
+    assert!(futures::poll!(run.as_mut()).is_pending());
+    tokio::time::advance(REPLY_TIMEOUT).await;
+    tokio::time::resume();
+    run.await;
+    let reply = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match receive(&mut peer).await {
+                MeerkatMessage::WaitParked { .. } => {}
+                reply => break reply,
+            }
+        }
+    })
+    .await
+    .expect("the held update went unanswered");
+    assert!(
+        matches!(&reply, MeerkatMessage::UpdateServiceResponse { request_id: 31, error: Some(error) }
+            if error.contains("has not received consistent inputs yet")),
+        "{reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn failed_nested_request_preserves_callback_acquisitions() {
+    let (mut manager, address) =
+        node_with("service s { var x = 0; var y = 0; var z = 0; } service held { var x = 0; }")
+            .await;
+    let (mut dependency, dependency_addr) = node("dependency").await;
+    let (mut peer, peer_addr) = listening().await;
+    let s = manager.interner.insert("s");
+    let x = manager.interner.insert("x");
+    let y = manager.interner.insert("y");
+    let z = manager.interner.insert("z");
+    let held = manager.interner.insert("held");
+    let dep = manager.interner.insert("dependency");
+    manager.remote_services.insert(
+        dep,
+        Address::new(format!("{}/dependency", dependency_addr.0)),
+    );
+    let r = manager.interner.insert("r");
+    manager
+        .remote_services
+        .insert(r, Address::new(format!("{}/r", peer_addr.0)));
+    let tid = TxnId::new(manager.node_id);
+    let execution = manager.enter_txn(&tid);
+    manager.assign(s, x, Value::Int { val: 1 }, &tid).unwrap();
+    let group = |service: &str, member: &str| {
+        HashMap::from([(
+            service.into(),
+            LockGroup {
+                service_level_lock: false,
+                reads: HashSet::from([member.into()]),
+                writes: HashSet::new(),
+            },
+        )])
+    };
+    let mut callback = group("s", "y");
+    callback.extend(group("dependency", "x"));
+    callback.insert(
+        "held".into(),
+        LockGroup {
+            service_level_lock: true,
+            reads: HashSet::new(),
+            writes: HashSet::new(),
+        },
+    );
+    let mut request = group("r", "x");
+    request.extend(group("s", "z"));
+    let script = async {
+        let MeerkatMessage::LockRequest {
+            request_id, txn_id, ..
+        } = receive(&mut peer).await
+        else {
+            panic!("expected remote lock request");
+        };
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LockRequest {
+                request_id: 9900,
+                txn_id: txn_id.clone(),
+                services: callback,
+                reply_to: peer_addr.0.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::LockResponse {
+                request_id: 9900,
+                success: true,
+                ..
+            }
+        ));
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LockResponse {
+                request_id,
+                txn_id,
+                success: false,
+                error: Some("scripted rejection".into()),
+            },
+        )
+        .await;
+        let MeerkatMessage::Abort { request_id, .. } = receive(&mut peer).await else {
+            panic!("expected cleanup");
+        };
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::AbortResponse { request_id },
+        )
+        .await;
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = manager.handle_lock_request(tid.clone(), request) => result,
+            _ = script => unreachable!(),
+            _ = serve(&mut dependency) => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(manager.services[&s].vars[&x].lock.is_held_by(&tid));
+    assert!(
+        manager.services[&s].vars[&y].lock.is_held_by(&tid),
+        "successful callback's lock was released by another request's failure"
+    );
+    assert!(matches!(
+        manager.services[&s].vars[&z].lock,
+        VarLock::Unlocked
+    ));
+    assert_eq!(manager.services[&held].service_lock.as_ref(), Some(&tid));
+    assert_eq!(
+        manager.txn(&tid).participants,
+        HashSet::from([dependency_addr])
+    );
+    assert!(dependency.txns.contains_key(&tid));
+    drop(execution);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = manager.abort_participant(&tid) => {},
+            _ = serve(&mut dependency) => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(manager.txns.is_empty() && dependency.txns.is_empty());
+    assert!(matches!(
+        manager.services[&s].vars[&y].lock,
+        VarLock::Unlocked
+    ));
+    assert!(manager.services[&held].service_lock.is_none());
+}
+
+/// A callback can be granted a lock that the request it interrupted acquired.
+/// If that request then fails, the lock stays for the transaction's owner
+#[tokio::test]
+async fn failed_request_keeps_a_lock_a_callback_reused() {
+    let (mut manager, address) = node_with("service s { var z = 0; }").await;
+    let (mut peer, peer_addr) = listening().await;
+    let s = manager.interner.insert("s");
+    let z = manager.interner.insert("z");
+    let r = manager.interner.insert("r");
+    manager
+        .remote_services
+        .insert(r, Address::new(format!("{}/r", peer_addr.0)));
+    let tid = TxnId::new(manager.node_id);
+    let execution = manager.enter_txn(&tid);
+    let group = |service: &str, member: &str| {
+        HashMap::from([(
+            service.into(),
+            LockGroup {
+                service_level_lock: false,
+                reads: HashSet::from([member.into()]),
+                writes: HashSet::new(),
+            },
+        )])
+    };
+    let mut request = group("r", "x");
+    request.extend(group("s", "z"));
+    let script = async {
+        let MeerkatMessage::LockRequest {
+            request_id, txn_id, ..
+        } = receive(&mut peer).await
+        else {
+            panic!("expected remote lock request");
+        };
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LockRequest {
+                request_id: 9905,
+                txn_id: txn_id.clone(),
+                services: group("s", "z"),
+                reply_to: peer_addr.0.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::LockResponse {
+                request_id: 9905,
+                success: true,
+                ..
+            }
+        ));
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LockResponse {
+                request_id,
+                txn_id,
+                success: false,
+                error: Some("scripted rejection".into()),
+            },
+        )
+        .await;
+        let MeerkatMessage::Abort { request_id, .. } = receive(&mut peer).await else {
+            panic!("expected cleanup");
+        };
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::AbortResponse { request_id },
+        )
+        .await;
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = manager.handle_lock_request(tid.clone(), request) => result,
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert!(
+        manager.services[&s].vars[&z].lock.is_held_by(&tid),
+        "the callback was granted `s.z`, but the failed request released it"
+    );
+    manager.release_all_locks(&tid);
+    manager.leave_and_remove_txn(&tid, execution);
+    assert!(manager.txns.is_empty());
+    assert!(matches!(
+        manager.services[&s].vars[&z].lock,
+        VarLock::Unlocked
+    ));
+}
+
+#[tokio::test]
+async fn dropped_lock_request_leaves_no_active_execution() {
+    let (mut manager, _) = node("s").await;
+    let (_peer, peer_addr) = listening().await;
+    let r = manager.interner.insert("r");
+    manager
+        .remote_services
+        .insert(r, Address::new(format!("{}/r", peer_addr.0)));
+    let tid = TxnId::new(manager.node_id);
+    let services = HashMap::from([(
+        "r".into(),
+        LockGroup {
+            service_level_lock: false,
+            reads: HashSet::from(["x".into()]),
+            writes: HashSet::new(),
+        },
+    )]);
+    let mut request = Box::pin(manager.handle_lock_request(tid.clone(), services));
+    assert!(futures::poll!(request.as_mut()).is_pending());
+    drop(request);
+    assert!(
+        !manager.is_txn_executing(&tid),
+        "dropped execution is still registered as active"
+    );
+}
+
+/// An update under the ID of a transaction executing here is refused before
+/// it reads or installs anything, so the outer execution keeps its locks and
+/// buffered writes, and no value read from those writes is installed
+#[tokio::test]
+async fn nested_update_is_refused_and_preserves_outer_state() {
+    for source in [
+        "service t { var y = s.x; }",
+        "service t { var y = 1; }",
+        "service s { var x = 2; }",
+        "service s { var fresh = 3; }",
+        "service t { var y = 1 / 0; }",
+    ] {
+        let (mut manager, _) = node_with("service s { var x = 0; } service t { var y = 0; }").await;
+        let s = manager.interner.insert("s");
+        let x = manager.interner.insert("x");
+        let t = manager.interner.insert("t");
+        let y = manager.interner.insert("y");
+        let tid = TxnId::new(manager.node_id);
+        let execution = manager.enter_txn(&tid);
+        manager.assign(s, x, Value::Int { val: 1 }, &tid).unwrap();
+        manager.acquire_service_lock(s, &tid).unwrap();
+        let sid = manager.service_net_id_for_name(s);
+        manager.txn_mut(&tid).service_locked.insert(sid.clone());
+        let update = parse_string(source, &mut manager.interner).unwrap();
+        let result = crate::runtime::update::Transaction::new_with_id(tid.clone(), update)
+            .apply(&mut manager)
+            .await;
+        assert!(
+            matches!(result, Err(EvalError::RunningTransaction(_))),
+            "{source}: {result:?}"
+        );
+        assert_eq!(manager.services[&t].vars[&y].value, Value::Int { val: 0 });
+        assert!(!manager.services[&s]
+            .vars
+            .contains_key(&manager.interner.insert("fresh")));
+        assert!(manager.services[&s].vars[&x].lock.is_held_by(&tid));
+        assert_eq!(manager.services[&s].service_lock.as_ref(), Some(&tid));
+        assert_eq!(manager.txns[&tid].state, TxnState::Active);
+        assert_eq!(manager.txns[&tid].active_execs(), 1);
+        assert_eq!(
+            manager.txn(&tid).written[&(sid, x)],
+            BufferedWrite::Set(Value::Int { val: 1 })
+        );
+        manager.release_all_locks(&tid);
+        manager.leave_and_remove_txn(&tid, execution);
+        assert!(manager.txns.is_empty());
+    }
+}
+
+/// A commit has already selected its participants. Requests arriving in its
+/// RPC pump must not add work that will miss that decision.
+#[tokio::test]
+async fn committing_transaction_refuses_callbacks() {
+    let (mut manager, address) = test_node("s").await;
+    let (mut peer, peer_addr) = listening().await;
+    let [s, x, y] = manager.syms(["s", "x", "y"]);
+    let tid = manager.with(|m| {
+        let tid = TxnId::new(m.node_id);
+        let execution = m.enter_txn(&tid);
+        m.assign(s, x, Value::Int { val: 1 }, &tid).unwrap();
+        m.txn_mut(&tid).participants.insert(peer_addr.clone());
+        drop(execution);
+        tid
+    });
+    let script = async {
+        let MeerkatMessage::Commit {
+            request_id, txn_id, ..
+        } = receive(&mut peer).await
+        else {
+            panic!("expected commit");
+        };
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LockRequest {
+                request_id: 9901,
+                txn_id: txn_id.clone(),
+                reply_to: peer_addr.0.clone(),
+                services: HashMap::from([(
+                    "s".into(),
+                    LockGroup {
+                        service_level_lock: false,
+                        reads: HashSet::new(),
+                        writes: HashSet::from(["y".into()]),
+                    },
+                )]),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::LockResponse {
+                request_id: 9901,
+                success: false,
+                ..
+            }
+        ));
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::UpdateServiceRequest {
+                request_id: 9902,
+                txn_id: Some(txn_id.clone()),
+                service_name: "s".into(),
+                source: "service s { var y = 2; }".into(),
+                reply_to: peer_addr.0.clone(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::UpdateServiceResponse {
+                request_id: 9902,
+                error: Some(_),
+                ..
+            }
+        ));
+        // Deferred until after the commit, these would start a new
+        // participant under the committed ID
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LookupRequest {
+                request_id: 9903,
+                service: "s".into(),
+                member: "y".into(),
+                reply_to: peer_addr.0.clone(),
+                txn_id: Some(txn_id.clone()),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::LookupError {
+                request_id: 9903,
+                ..
+            }
+        ));
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::ActionRequest {
+                request_id: 9904,
+                service: "s".into(),
+                stmts: Vec::new(),
+                env: Vec::new(),
+                reply_to: peer_addr.0.clone(),
+                txn_id: Some(txn_id),
+            },
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::ActionResponse {
+                request_id: 9904,
+                success: false,
+                ..
+            }
+        ));
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::CommitResponse {
+                request_id,
+                success: true,
+                error: None,
+            },
+        )
+        .await;
+        std::future::pending::<()>().await;
+    };
+    let clock = VClock::from([((s, x), 1)]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = manager.commit_participant(&tid, &clock) => result.unwrap(),
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    manager.with(|m| {
+        assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 1 });
+        assert_eq!(m.services[&s].vars[&y].value, Value::Int { val: 0 });
+        assert!(m.txns.is_empty());
+        assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+        assert!(matches!(m.services[&s].vars[&y].lock, VarLock::Unlocked));
+    });
+}
+
+#[tokio::test]
+async fn dropping_abort_forwarding_does_not_leave_an_active_execution() {
+    let (mut manager, _) = node("s").await;
+    let (mut peer, peer_addr) = listening().await;
+    let tid = TxnId::new(manager.node_id);
+    let execution = manager.enter_txn(&tid);
+    manager.txn_mut(&tid).participants.insert(peer_addr);
+    drop(execution);
+    let mut abort = Box::pin(manager.abort_participant(&tid));
+    assert!(futures::poll!(abort.as_mut()).is_pending());
+    drop(abort);
+    assert_eq!(manager.txns[&tid].state, TxnState::Aborted);
+    assert_eq!(manager.txns[&tid].active_execs(), 0);
+    // Explicit cleanup can resume forwarding after the cancelled attempt.
+    let script = async {
+        loop {
+            let MeerkatMessage::Abort {
+                request_id,
+                reply_to,
+                ..
+            } = receive(&mut peer).await
+            else {
+                panic!("expected abort");
+            };
+            send(
+                &mut peer,
+                &reply_to,
+                MeerkatMessage::AbortResponse { request_id },
+            )
+            .await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            () = manager.abort_participant(&tid) => {},
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(manager.txns.is_empty());
+}
+
+#[tokio::test]
+async fn non_active_participant_refuses_reads_and_actions() {
+    for state in [TxnState::Committing, TxnState::Aborted] {
+        let (mut manager, _) = test_node("s").await;
+        let [s, x] = manager.syms(["s", "x"]);
+        let tid = manager.with(|m| {
+            let tid = TxnId::new(m.node_id);
+            let execution = m.enter_txn(&tid);
+            m.txns.get_mut(&tid).unwrap().state = state;
+            drop(execution);
+            tid
+        });
+
+        assert!(matches!(
+            manager.remote_read_participant(s, x, tid.clone()).await,
+            Err(EvalError::RunningTransaction(_))
+        ));
+        assert!(matches!(
+            manager
+                .execute_action_participant(s, &[assign(x, 7)], &[], tid.clone())
+                .await,
+            Err(EvalError::RunningTransaction(_))
+        ));
+        manager.with(|m| {
+            assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+            assert_eq!(m.txns[&tid].state, state);
+            assert_eq!(m.txns[&tid].active_execs(), 0);
+            assert!(m.txn(&tid).written.is_empty());
+        });
+    }
+}
+
+/// The owner of `r`, whose `y` reads `s.x`, locks `s.x` at the updating node
+/// when locking `r.y`: once for the update's lock group and again, under the
+/// same ID, when applying the forwarded code. By then the updating node is
+/// committing and must grant the lock it already holds, as before #350. Once
+/// commit recipients are fixed, neither reuse nor new reservations may join.
+#[tokio::test]
+async fn forwarded_update_closes_lock_admission_before_committing_participants() {
+    let (mut manager, address) = TestNode::listening("service s { var x = 0; }").await;
+    let (mut peer, peer_addr) = listening().await;
+    let (mut late, late_addr) = test_node("late").await;
+    manager.import("late", &late_addr);
+    let [s, x] = manager.syms(["s", "x"]);
+    manager.import("r", &peer_addr);
+    let update = manager.with(|m| {
+        let mut declared = parse_string("service r { pub def y = s.x; }", &mut m.interner).unwrap();
+        declared.append(&mut m.unified_ast);
+        m.unified_ast = declared;
+        parse_string("update r { pub def y = 1; }", &mut m.interner).unwrap()
+    });
+    let mut update = crate::runtime::update::Transaction::new(update);
+    let lock_input =
+        |request_id, txn_id: &TxnId, service: &str, member: &str| MeerkatMessage::LockRequest {
+            request_id,
+            txn_id: txn_id.clone(),
+            services: HashMap::from([(
+                service.into(),
+                LockGroup {
+                    service_level_lock: false,
+                    reads: HashSet::from([member.into()]),
+                    writes: HashSet::new(),
+                },
+            )]),
+            reply_to: peer_addr.0.clone(),
+        };
+    let script = async {
+        let MeerkatMessage::LockRequest {
+            request_id, txn_id, ..
+        } = receive(&mut peer).await
+        else {
+            panic!("expected the lock group's request for `r`");
+        };
+        send(&mut peer, &address.0, lock_input(9910, &txn_id, "s", "x")).await;
+        assert!(matches!(
+            receive(&mut peer).await,
+            MeerkatMessage::LockResponse {
+                request_id: 9910,
+                success: true,
+                ..
+            }
+        ));
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::LockResponse {
+                request_id,
+                txn_id: txn_id.clone(),
+                success: true,
+                error: None,
+            },
+        )
+        .await;
+        let MeerkatMessage::UpdateServiceRequest { request_id, .. } = receive(&mut peer).await
+        else {
+            panic!("expected the forwarded update");
+        };
+        send(&mut peer, &address.0, lock_input(9911, &txn_id, "s", "x")).await;
+        let reply = receive(&mut peer).await;
+        assert!(
+            matches!(
+                reply,
+                MeerkatMessage::LockResponse {
+                    request_id: 9911,
+                    success: true,
+                    ..
+                }
+            ),
+            "{reply:?}"
+        );
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::UpdateServiceResponse {
+                request_id,
+                error: None,
+            },
+        )
+        .await;
+        let MeerkatMessage::Commit { request_id, .. } = receive(&mut peer).await else {
+            panic!("expected the participant commit");
+        };
+        // The originator still holds its execution guard here. It must
+        // refuse both reuse and a new peer that would miss the commit list.
+        for (id, service) in [(9912, "late"), (9913, "s")] {
+            send(&mut peer, &address.0, lock_input(id, &txn_id, service, "x")).await;
+            assert!(matches!(
+                receive(&mut peer).await,
+                MeerkatMessage::LockResponse { request_id, success: false, .. }
+                    if request_id == id
+            ));
+        }
+        send(
+            &mut peer,
+            &address.0,
+            MeerkatMessage::CommitResponse {
+                request_id,
+                success: true,
+                error: None,
+            },
+        )
+        .await;
+        std::future::pending::<()>().await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = manager.apply_update(&mut update) => result,
+            _ = script => unreachable!(),
+            _ = late.serve() => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    manager.with(|m| {
+        assert!(m.txns.is_empty());
+        assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+    });
+    let [late_service, late_x] = late.syms(["late", "x"]);
+    late.with(|m| {
+        assert!(m.txns.is_empty());
+        assert!(matches!(
+            m.services[&late_service].vars[&late_x].lock,
+            VarLock::Unlocked
+        ));
+    });
 }

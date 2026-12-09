@@ -1,8 +1,9 @@
 use crate::ast::{BinOp, Expr, UnOp, Value};
 use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::Symbol;
-use crate::runtime::txn::{Transaction, WaitKey};
+use crate::runtime::txn::{TxnId, WaitKey};
 use crate::runtime::Manager;
+use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug)]
@@ -75,8 +76,64 @@ impl std::error::Error for EvalError {}
 pub struct EvalContext<'a> {
     pub manager: &'a mut Manager,
     pub service_name: Symbol,
-    /// Active transaction if evaluation is happening inside one
-    pub txn: Option<&'a mut Transaction>,
+    /// Active transaction ID if evaluation is happening inside one
+    pub txn: Option<&'a TxnId>,
+}
+
+/// How synchronous evaluation (`eval_now`) resolves service-member reads.
+#[derive(Clone, Copy)]
+pub(crate) enum Snapshot<'a> {
+    /// Propagation reads only its selected paired inputs; any other member is
+    /// `EvalError::InputNotReady`.
+    Inputs(&'a HashMap<(Symbol, Symbol), Value>),
+    /// Watch evaluation reads currently stored local values without locks and
+    /// rejects remote services immediately (#317).
+    Local,
+}
+
+enum EvalSource<'a> {
+    Live {
+        manager: &'a mut Manager,
+        txn: Option<&'a TxnId>,
+    },
+    Snapshot {
+        manager: &'a Manager,
+        policy: Snapshot<'a>,
+    },
+}
+
+struct EvalState<'a> {
+    source: EvalSource<'a>,
+    service_name: Symbol,
+}
+
+impl EvalState<'_> {
+    fn manager(&self) -> &Manager {
+        match &self.source {
+            EvalSource::Live { manager, .. } => manager,
+            EvalSource::Snapshot { manager, .. } => manager,
+        }
+    }
+
+    async fn lookup(&mut self, input: (Symbol, Symbol)) -> Result<Value, EvalError> {
+        match &mut self.source {
+            EvalSource::Snapshot {
+                manager,
+                policy: Snapshot::Inputs(inputs),
+            } => inputs.get(&input).cloned().ok_or_else(|| {
+                EvalError::InputNotReady(format!(
+                    "{}.{}",
+                    manager.interner.get(input.0),
+                    manager.interner.get(input.1)
+                ))
+            }),
+            EvalSource::Snapshot {
+                manager,
+                policy: Snapshot::Local,
+            } => manager.lookup_stored(input.0, input.1),
+            EvalSource::Live { manager, txn } => manager.lookup(input.1, input.0, *txn).await,
+        }
+    }
 }
 
 pub async fn eval(
@@ -84,38 +141,62 @@ pub async fn eval(
     env: &[(Symbol, Value)],
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, EvalError> {
-    eval_with_inputs(expr, env, ctx, None).await
+    let mut state = EvalState {
+        source: EvalSource::Live {
+            manager: ctx.manager,
+            txn: ctx.txn,
+        },
+        service_name: ctx.service_name,
+    };
+    eval_inner(expr, env, &mut state).await
 }
 
-/// A member read is answered by `inputs` alone when they are given: a checked
-/// evaluation must not read anything it did not receive as a paired input.
-async fn lookup_input(
-    input: (Symbol, Symbol),
-    ctx: &mut EvalContext<'_>,
-    inputs: Option<&HashMap<(Symbol, Symbol), Value>>,
+/// Evaluate `expr` synchronously under `snapshot`.
+///
+/// Polls the shared evaluator future once via `now_or_never`: `Snapshot`
+/// reads never await, so `Pending` is an invariant violation.
+pub(crate) fn eval_now(
+    expr: &Expr,
+    env: &[(Symbol, Value)],
+    manager: &Manager,
+    service_name: Symbol,
+    snapshot: Snapshot<'_>,
 ) -> Result<Value, EvalError> {
-    if let Some(inputs) = inputs {
-        return inputs.get(&input).cloned().ok_or_else(|| {
-            EvalError::InputNotReady(format!(
-                "{}.{}",
-                ctx.manager.interner.get(input.0),
-                ctx.manager.interner.get(input.1)
-            ))
-        });
-    }
-    ctx.manager
-        .lookup(input.1, input.0, ctx.txn.as_deref_mut())
-        .await
+    let mut state = EvalState {
+        source: EvalSource::Snapshot {
+            manager,
+            policy: snapshot,
+        },
+        service_name,
+    };
+    eval_inner(expr, env, &mut state)
+        .now_or_never()
+        .expect("snapshot evaluation must not suspend")
+}
+
+fn capture_env(
+    env: &[(Symbol, Value)],
+    free_vars: &HashSet<Symbol>,
+    manager: &Manager,
+    service_name: Symbol,
+) -> Vec<(Symbol, Value)> {
+    let service = manager.services.get(&service_name);
+    env.iter()
+        .filter(|(name, _)| {
+            free_vars.contains(name)
+                && !service.is_some_and(|s| s.vars.contains_key(name) || s.defs.contains_key(name))
+        })
+        .cloned()
+        .collect()
 }
 
 // async_recursion adds a bare #[must_use] to a fn that returns a boxed Future.
 #[allow(clippy::double_must_use)]
-#[async_recursion::async_recursion]
-pub(crate) async fn eval_with_inputs(
+#[async_recursion::async_recursion(?Send)]
+async fn eval_inner(
     expr: &Expr,
     env: &[(Symbol, Value)],
-    ctx: &mut EvalContext<'_>,
-    inputs: Option<&HashMap<(Symbol, Symbol), Value>>,
+    state: &mut EvalState<'_>,
 ) -> Result<Value, EvalError> {
     match expr {
         Expr::Literal { val } => Ok(val.clone()),
@@ -130,61 +211,42 @@ pub(crate) async fn eval_with_inputs(
             // recomputed by propagation when a dependency changes.
             let mut values = Vec::new();
             for e in template.embedded_exprs() {
-                values.push(eval_with_inputs(e, env, ctx, inputs).await?);
+                values.push(eval_inner(e, env, state).await?);
             }
-            template.render(&values).map(Value::Html).ok_or_else(|| {
-                EvalError::RuntimeError("html render: value count mismatch".to_string())
-            })
+            template
+                .render(&values, &state.manager().interner)
+                .map(Value::Html)
+                .ok_or_else(|| {
+                    EvalError::RuntimeError("html render: value count mismatch".to_string())
+                })
         }
 
         Expr::Call { func, args } => {
-            let func_val = eval_with_inputs(func, env, ctx, inputs).await?;
+            let func_val = eval_inner(func, env, state).await?;
+            // Check arity before evaluating the arguments, so a wrong-arity
+            // call fails with this error rather than one an argument raises
+            // (#330). `call_closure` checks again for the calls `fold` makes.
+            if let Value::Closure { params, .. } = &func_val {
+                if params.len() != args.len() {
+                    return Err(EvalError::TypeError(format!(
+                        "closure expects {} argument(s), got {}",
+                        params.len(),
+                        args.len()
+                    )));
+                }
+            }
             let mut arg_vals = Vec::new();
             for arg in args {
-                arg_vals.push(eval_with_inputs(arg, env, ctx, inputs).await?);
+                arg_vals.push(eval_inner(arg, env, state).await?);
             }
-            match func_val {
-                Value::Closure {
-                    params,
-                    body,
-                    env: closure_env,
-                    service_name: closure_svc,
-                    ..
-                } => {
-                    let mut new_env = closure_env.clone();
-                    for (param, arg_val) in params.iter().zip(arg_vals) {
-                        new_env.push((param.name, arg_val));
-                    }
-                    eval_with_inputs(
-                        &body,
-                        &new_env,
-                        &mut EvalContext {
-                            manager: ctx.manager,
-                            service_name: closure_svc,
-                            txn: ctx.txn.as_deref_mut(),
-                        },
-                        inputs,
-                    )
-                    .await
-                }
-                _ => Err(EvalError::TypeError(
-                    "Attempting to call a non-function value".to_string(),
-                )),
-            }
+            call_closure(&func_val, arg_vals, state).await
         }
 
-        &Expr::Variable { name } => {
-            for (var_name, var_val) in env.iter().rev() {
-                if *var_name == name {
-                    return Ok(var_val.clone());
-                }
-            }
-            lookup_input((ctx.service_name, name), ctx, inputs).await
-        }
+        &Expr::Variable { name } => lookup_name(name, env, state).await,
 
         Expr::Binop { op, expr1, expr2 } => {
-            let val1 = eval_with_inputs(expr1, env, ctx, inputs).await?;
-            let val2 = eval_with_inputs(expr2, env, ctx, inputs).await?;
+            let val1 = eval_inner(expr1, env, state).await?;
+            let val2 = eval_inner(expr2, env, state).await?;
             if *op == BinOp::Eq {
                 match (&val1, &val2) {
                     (Value::List { vals: v1 }, Value::List { vals: v2 }) => {
@@ -251,14 +313,16 @@ pub(crate) async fn eval_with_inputs(
                     Ok(Value::Bool { val: *v1 || *v2 })
                 }
                 _ => Err(EvalError::TypeError(format!(
-                    "Type error in binary operation: {:?} on {:?} and {:?}",
-                    op, val1, val2
+                    "Type error in binary operation: {} on {} and {}",
+                    op,
+                    val1.display(&state.manager().interner),
+                    val2.display(&state.manager().interner)
                 ))),
             }
         }
 
         Expr::Unop { op, expr } => {
-            let val = eval_with_inputs(expr, env, ctx, inputs).await?;
+            let val = eval_inner(expr, env, state).await?;
             match (op, val) {
                 (UnOp::Neg, Value::Int { val: v }) => Ok(Value::Int { val: -v }),
                 (UnOp::Not, Value::Bool { val: v }) => Ok(Value::Bool { val: !v }),
@@ -269,10 +333,10 @@ pub(crate) async fn eval_with_inputs(
         }
 
         Expr::If { cond, expr1, expr2 } => {
-            let cond_val = eval_with_inputs(cond, env, ctx, inputs).await?;
+            let cond_val = eval_inner(cond, env, state).await?;
             match cond_val {
-                Value::Bool { val: true } => eval_with_inputs(expr1, env, ctx, inputs).await,
-                Value::Bool { val: false } => eval_with_inputs(expr2, env, ctx, inputs).await,
+                Value::Bool { val: true } => eval_inner(expr1, env, state).await,
+                Value::Bool { val: false } => eval_inner(expr2, env, state).await,
                 _ => Err(EvalError::TypeError(
                     "Condition must be boolean".to_string(),
                 )),
@@ -286,65 +350,38 @@ pub(crate) async fn eval_with_inputs(
         } => {
             let var_binded: HashSet<Symbol> = params.iter().map(|p| p.name).collect();
             let free_vars = free_var(body, &var_binded);
-            let captured_env: Vec<(Symbol, Value)> = env
-                .iter()
-                .filter(|(name, _)| {
-                    free_vars.contains(name)
-                        && !ctx
-                            .manager
-                            .services
-                            .get(&ctx.service_name)
-                            .map(|s| s.vars.contains_key(name) || s.defs.contains_key(name))
-                            .unwrap_or(false)
-                })
-                .cloned()
-                .collect();
+            let captured_env = capture_env(env, &free_vars, state.manager(), state.service_name);
             Ok(Value::Closure {
                 params: params.clone(),
                 body: body.clone(),
                 env: captured_env,
-                service_name: ctx.service_name,
+                service_name: state.service_name,
                 return_ty: return_ty.clone(),
             })
         }
 
         Expr::Action(stmts) => {
             // Use `free_var` on the `Action` expression itself to find
-            // free variables
-            // Service `vars` or `defs` are looked up fresh via the
-            // `manager` at execution time
+            // free variables; service `vars` or `defs` are looked up fresh via
+            // the `manager` at execution time.
             let action_expr = Expr::Action(stmts.clone());
             let free_vars = free_var(&action_expr, &HashSet::new());
-            let captured_env: Vec<(Symbol, Value)> = env
-                .iter()
-                .filter(|(name, _)| {
-                    free_vars.contains(name)
-                        && !ctx
-                            .manager
-                            .services
-                            .get(&ctx.service_name)
-                            .map(|s| s.vars.contains_key(name) || s.defs.contains_key(name))
-                            .unwrap_or(false)
-                })
-                .cloned()
-                .collect();
+            let captured_env = capture_env(env, &free_vars, state.manager(), state.service_name);
             Ok(Value::ActionClosure {
                 stmts: stmts.clone(),
                 env: captured_env,
                 // Stamp the action with its owning service's identity
                 // (which embeds this node's address), so it stays
                 // executable wherever the `closure` travels
-                service_net_id: ctx.manager.service_net_id_for_name(ctx.service_name),
+                service_net_id: state.manager().service_net_id_for_name(state.service_name),
             })
         }
 
         &Expr::FieldAccess { var, field } => {
-            let recv = lookup_name(var, env, ctx).await?;
+            let recv = lookup_name(var, env, state).await?;
             record_field(&recv, field)
         }
-        &Expr::ServiceAccess { service, member } => {
-            lookup_input((service, member), ctx, inputs).await
-        }
+        &Expr::ServiceAccess { service, member } => state.lookup((service, member)).await,
         // Unresolved `x.f`. Remains only for the update and REPL paths.
         &Expr::MemberAccess {
             service_name,
@@ -355,38 +392,38 @@ pub(crate) async fn eval_with_inputs(
                     return record_field(var_val, member_name);
                 }
             }
-            lookup_input((service_name, member_name), ctx, inputs).await
+            state.lookup((service_name, member_name)).await
         }
-        Expr::Tuple { val } => eval_tuple(val, env, ctx).await,
+        Expr::Tuple { val } => eval_tuple(val, env, state).await,
         Expr::KeyVal { name, value } => {
-            let v = eval_with_inputs(value, env, ctx, inputs).await?;
+            let v = eval_inner(value, env, state).await?;
             Ok(Value::Record {
                 fields: vec![(*name, v)],
             })
         }
-        Expr::Select { .. } | Expr::Table { .. } => Err(EvalError::NotImplemented),
+        Expr::Table { .. } => Err(EvalError::NotImplemented),
         Expr::Fold {
             table_name,
             column_name,
             operation,
             identity,
-        } => eval_fold(*table_name, *column_name, operation, identity, env, ctx).await,
+        } => eval_fold(*table_name, *column_name, operation, identity, env, state).await,
         Expr::Map {
             var,
             table_name,
             where_clause,
             body,
-        } => eval_map(*var, *table_name, where_clause, body, env, ctx).await,
+        } => eval_map(*var, *table_name, where_clause, body, env, state).await,
         Expr::List(exprs) => {
             let mut vals = Vec::new();
             for expr in exprs {
-                vals.push(eval_with_inputs(expr, env, ctx, inputs).await?);
+                vals.push(eval_inner(expr, env, state).await?);
             }
             Ok(Value::List { vals })
         }
         Expr::Range { start, end } => {
-            let start_val = eval_with_inputs(start, env, ctx, inputs).await?;
-            let end_val = eval_with_inputs(end, env, ctx, inputs).await?;
+            let start_val = eval_inner(start, env, state).await?;
+            let end_val = eval_inner(end, env, state).await?;
             match (start_val, end_val) {
                 (Value::Int { val: s }, Value::Int { val: e }) => {
                     Ok(Value::Range { start: s, end: e })
@@ -415,7 +452,7 @@ fn record_field(val: &Value, field: Symbol) -> Result<Value, EvalError> {
 async fn eval_tuple(
     elems: &[Expr],
     env: &[(Symbol, Value)],
-    ctx: &mut EvalContext<'_>,
+    state: &mut EvalState<'_>,
 ) -> Result<Value, EvalError> {
     let all_keyvals = elems.iter().all(|e| matches!(e, Expr::KeyVal { .. }));
     if all_keyvals && !elems.is_empty() {
@@ -424,13 +461,13 @@ async fn eval_tuple(
             let Expr::KeyVal { name, value } = e else {
                 unreachable!();
             };
-            fields.push((*name, eval(value, env, ctx).await?));
+            fields.push((*name, eval_inner(value, env, state).await?));
         }
         return Ok(Value::Record { fields });
     }
     let mut vals = Vec::new();
     for e in elems {
-        vals.push(eval(e, env, ctx).await?);
+        vals.push(eval_inner(e, env, state).await?);
     }
     Ok(Value::List { vals })
 }
@@ -438,22 +475,20 @@ async fn eval_tuple(
 async fn lookup_name(
     name: Symbol,
     env: &[(Symbol, Value)],
-    ctx: &mut EvalContext<'_>,
+    state: &mut EvalState<'_>,
 ) -> Result<Value, EvalError> {
     for (var_name, var_val) in env.iter().rev() {
         if *var_name == name {
             return Ok(var_val.clone());
         }
     }
-    ctx.manager
-        .lookup(name, ctx.service_name, ctx.txn.as_deref_mut())
-        .await
+    state.lookup((state.service_name, name)).await
 }
 
 async fn call_closure(
     func: &Value,
     args: Vec<Value>,
-    ctx: &mut EvalContext<'_>,
+    state: &mut EvalState<'_>,
 ) -> Result<Value, EvalError> {
     let Value::Closure {
         params,
@@ -467,21 +502,22 @@ async fn call_closure(
             "Attempting to call a non-function value".to_string(),
         ));
     };
+    if params.len() != args.len() {
+        return Err(EvalError::TypeError(format!(
+            "closure expects {} argument(s), got {}",
+            params.len(),
+            args.len()
+        )));
+    }
     // Extend a copy of the captured environment. The body stays borrowed.
     let mut call_env = closure_env.clone();
     for (param, arg_val) in params.iter().zip(args) {
         call_env.push((param.name, arg_val));
     }
-    eval(
-        body,
-        &call_env,
-        &mut EvalContext {
-            manager: ctx.manager,
-            service_name: *closure_svc,
-            txn: ctx.txn.as_deref_mut(),
-        },
-    )
-    .await
+    let prev_service = std::mem::replace(&mut state.service_name, *closure_svc);
+    let result = eval_inner(body, &call_env, state).await;
+    state.service_name = prev_service;
+    result
 }
 
 async fn eval_fold(
@@ -490,9 +526,9 @@ async fn eval_fold(
     operation: &Expr,
     identity: &Expr,
     env: &[(Symbol, Value)],
-    ctx: &mut EvalContext<'_>,
+    state: &mut EvalState<'_>,
 ) -> Result<Value, EvalError> {
-    let table = lookup_name(table_name, env, ctx).await?;
+    let table = lookup_name(table_name, env, state).await?;
     let rows = match table {
         Value::List { vals } => vals,
         _ => {
@@ -501,17 +537,17 @@ async fn eval_fold(
             ))
         }
     };
-    let op = eval(operation, env, ctx).await?;
-    let mut acc = eval(identity, env, ctx).await?;
+    let op = eval_inner(operation, env, state).await?;
+    let mut acc = eval_inner(identity, env, state).await?;
     for row in rows {
         let item = record_field(&row, column_name)?;
         acc = match &op {
             Value::Closure { params, .. } if params.len() == 2 => {
-                call_closure(&op, vec![acc, item], ctx).await?
+                call_closure(&op, vec![acc, item], state).await?
             }
             Value::Closure { params, .. } if params.len() == 1 => {
-                let inner = call_closure(&op, vec![acc], ctx).await?;
-                call_closure(&inner, vec![item], ctx).await?
+                let inner = call_closure(&op, vec![acc], state).await?;
+                call_closure(&inner, vec![item], state).await?
             }
             _ => {
                 return Err(EvalError::TypeError(
@@ -529,9 +565,9 @@ async fn eval_map(
     where_clause: &Expr,
     body: &Expr,
     env: &[(Symbol, Value)],
-    ctx: &mut EvalContext<'_>,
+    state: &mut EvalState<'_>,
 ) -> Result<Value, EvalError> {
-    let table = lookup_name(table_name, env, ctx).await?;
+    let table = lookup_name(table_name, env, state).await?;
     let rows = match table {
         Value::List { vals } => vals,
         _ => {
@@ -546,8 +582,8 @@ async fn eval_map(
     let row_idx = row_env.len() - 1;
     for row in rows {
         row_env[row_idx] = (var, row);
-        match eval(where_clause, &row_env, ctx).await? {
-            Value::Bool { val: true } => out.push(eval(body, &row_env, ctx).await?),
+        match eval_inner(where_clause, &row_env, state).await? {
+            Value::Bool { val: true } => out.push(eval_inner(body, &row_env, state).await?),
             Value::Bool { val: false } => {}
             _ => {
                 return Err(EvalError::TypeError(
@@ -635,6 +671,40 @@ mod tests {
         };
         let result = eval(&call_expr, &[], &mut ctx).await.unwrap();
         assert_eq!(result, Value::Int { val: 15 });
+    }
+
+    /// Calling a closure with a different number of arguments than it has parameters must be a TypeError
+    #[tokio::test]
+    async fn test_closure_arity_mismatch_is_error() {
+        let mut manager = Manager::new(Interner::new());
+        let x = manager.interner.insert("x");
+        let missing = manager.interner.insert("missing");
+        let mut ctx = EvalContext {
+            manager: &mut manager,
+            service_name: Symbol::empty(),
+            txn: None,
+        };
+        let func_expr = Expr::Func {
+            params: vec![Param { name: x, ty: None }],
+            body: Box::new(Expr::Variable { name: x }),
+            return_ty: None,
+        };
+        let call_expr = Expr::Call {
+            func: Box::new(func_expr),
+            args: vec![
+                Expr::Literal {
+                    val: Value::Int { val: 5 },
+                },
+                Expr::Variable { name: missing },
+            ],
+        };
+        let result = eval(&call_expr, &[], &mut ctx).await;
+        match result {
+            Err(EvalError::TypeError(message)) => {
+                assert_eq!(message, "closure expects 1 argument(s), got 2")
+            }
+            other => panic!("arity mismatch should be a TypeError, got {:?}", other),
+        }
     }
 
     /// Verify that evaluating an action statement block produces an action `Value::ActionClosure`
@@ -985,6 +1055,47 @@ mod tests {
         };
         let result = eval(&curried, &env, &mut ctx).await.unwrap();
         assert_eq!(result, Value::Int { val: 23 });
+
+        let wrong_arity_curried = Expr::Fold {
+            table_name: tasks,
+            column_name: minutes,
+            operation: Box::new(Expr::Func {
+                params: vec![Param {
+                    name: acc,
+                    ty: None,
+                }],
+                body: Box::new(Expr::Func {
+                    params: vec![
+                        Param {
+                            name: item,
+                            ty: None,
+                        },
+                        Param {
+                            name: extra,
+                            ty: None,
+                        },
+                    ],
+                    body: Box::new(Expr::Literal {
+                        val: Value::Int { val: 0 },
+                    }),
+                    return_ty: None,
+                }),
+                return_ty: None,
+            }),
+            identity: Box::new(Expr::Literal {
+                val: Value::Int { val: 0 },
+            }),
+        };
+        let result = eval(&wrong_arity_curried, &env, &mut ctx).await;
+        match result {
+            Err(EvalError::TypeError(message)) => {
+                assert_eq!(message, "closure expects 2 argument(s), got 1")
+            }
+            other => panic!(
+                "fold closure arity mismatch should be a TypeError, got {:?}",
+                other
+            ),
+        }
     }
 
     /// #39: an html template evaluates to a Value::Html whose rendered markup
@@ -1008,5 +1119,213 @@ mod tests {
             Value::Html(html) => assert_eq!(html.as_str(), "The count is 2."),
             other => panic!("expected Value::Html, got {:?}", other),
         }
+    }
+
+    /// Snapshot::Inputs must be enforced through every evaluator helper:
+    /// FieldAccess, Tuple (record and positional), Fold (table, op, identity,
+    /// 2-arg and curried reducers), Map (table, where, body), and Call.
+    /// None may fall through to Manager::lookup even when the member exists.
+    #[tokio::test]
+    async fn snapshot_inputs_enforced_across_all_helpers() {
+        use crate::runtime::txn::VarState;
+
+        let mut manager = Manager::new(Interner::new());
+        let [s, rec, tbl, f, missing, col, a, b, row, k] = [
+            "s", "rec", "tbl", "f", "missing", "col", "a", "b", "row", "k",
+        ]
+        .map(|name| manager.interner.insert(name));
+
+        manager.create_service(s, vec![]).await.unwrap();
+        let svc = manager.services.get_mut(&s).unwrap();
+        svc.vars.insert(
+            rec,
+            VarState::new(Value::Record {
+                fields: vec![(col, Value::Int { val: 99 })],
+            }),
+        );
+        let rows = Value::List {
+            vals: vec![Value::Record {
+                fields: vec![(col, Value::Int { val: 2 })],
+            }],
+        };
+        svc.vars.insert(tbl, VarState::new(rows.clone()));
+        svc.vars
+            .insert(missing, VarState::new(Value::Int { val: 7 }));
+        let closure_reading_missing = Value::Closure {
+            params: vec![Param { name: a, ty: None }],
+            body: Box::new(Expr::Variable { name: missing }),
+            env: vec![],
+            service_name: s,
+            return_ty: None,
+        };
+        svc.vars
+            .insert(f, VarState::new(closure_reading_missing.clone()));
+
+        let empty = HashMap::new();
+        let with_tbl = HashMap::from([((s, tbl), rows)]);
+        let with_f = HashMap::from([((s, f), closure_reading_missing)]);
+
+        let assert_not_ready = |expr: &Expr, inputs: &HashMap<(Symbol, Symbol), Value>, what| {
+            let res = eval_now(expr, &[], &manager, s, Snapshot::Inputs(inputs));
+            assert!(
+                matches!(res, Err(EvalError::InputNotReady(_))),
+                "{what}: expected InputNotReady, got {res:?}"
+            );
+        };
+
+        // FieldAccess on a service member record
+        assert_not_ready(
+            &Expr::FieldAccess {
+                var: rec,
+                field: col,
+            },
+            &empty,
+            "FieldAccess",
+        );
+
+        // Tuple: record form and positional form
+        assert_not_ready(
+            &Expr::Tuple {
+                val: vec![Expr::KeyVal {
+                    name: k,
+                    value: Box::new(Expr::Variable { name: missing }),
+                }],
+            },
+            &empty,
+            "record Tuple",
+        );
+        assert_not_ready(
+            &Expr::Tuple {
+                val: vec![Expr::Variable { name: missing }],
+            },
+            &empty,
+            "positional Tuple",
+        );
+
+        // Call closure path
+        assert_not_ready(
+            &Expr::Call {
+                func: Box::new(Expr::Variable { name: f }),
+                args: vec![Expr::Literal {
+                    val: Value::Int { val: 1 },
+                }],
+            },
+            &with_f,
+            "Call closure reading missing member",
+        );
+
+        // Fold: missing table, missing identity, 2-arg reducer, curried 1-arg reducer
+        let ok_op2 = Expr::Func {
+            params: vec![Param { name: a, ty: None }, Param { name: b, ty: None }],
+            body: Box::new(Expr::Variable { name: a }),
+            return_ty: None,
+        };
+        assert_not_ready(
+            &Expr::Fold {
+                table_name: tbl,
+                column_name: col,
+                operation: Box::new(ok_op2.clone()),
+                identity: Box::new(Expr::Literal {
+                    val: Value::Int { val: 0 },
+                }),
+            },
+            &empty,
+            "Fold missing table",
+        );
+        assert_not_ready(
+            &Expr::Fold {
+                table_name: tbl,
+                column_name: col,
+                operation: Box::new(ok_op2),
+                identity: Box::new(Expr::Variable { name: missing }),
+            },
+            &with_tbl,
+            "Fold missing identity",
+        );
+        assert_not_ready(
+            &Expr::Fold {
+                table_name: tbl,
+                column_name: col,
+                operation: Box::new(Expr::Func {
+                    params: vec![Param { name: a, ty: None }, Param { name: b, ty: None }],
+                    body: Box::new(Expr::Variable { name: missing }),
+                    return_ty: None,
+                }),
+                identity: Box::new(Expr::Literal {
+                    val: Value::Int { val: 0 },
+                }),
+            },
+            &with_tbl,
+            "Fold 2-arg reducer reading missing member",
+        );
+        assert_not_ready(
+            &Expr::Fold {
+                table_name: tbl,
+                column_name: col,
+                operation: Box::new(Expr::Func {
+                    params: vec![Param { name: a, ty: None }],
+                    body: Box::new(Expr::Func {
+                        params: vec![Param { name: b, ty: None }],
+                        body: Box::new(Expr::Variable { name: missing }),
+                        return_ty: None,
+                    }),
+                    return_ty: None,
+                }),
+                identity: Box::new(Expr::Literal {
+                    val: Value::Int { val: 0 },
+                }),
+            },
+            &with_tbl,
+            "Fold curried reducer reading missing member",
+        );
+
+        // Map: missing table, missing where, missing body
+        assert_not_ready(
+            &Expr::Map {
+                var: row,
+                table_name: tbl,
+                where_clause: Box::new(Expr::Literal {
+                    val: Value::Bool { val: true },
+                }),
+                body: Box::new(Expr::FieldAccess {
+                    var: row,
+                    field: col,
+                }),
+            },
+            &empty,
+            "Map missing table",
+        );
+        assert_not_ready(
+            &Expr::Map {
+                var: row,
+                table_name: tbl,
+                where_clause: Box::new(Expr::Binop {
+                    op: BinOp::Eq,
+                    expr1: Box::new(Expr::FieldAccess {
+                        var: row,
+                        field: col,
+                    }),
+                    expr2: Box::new(Expr::Variable { name: missing }),
+                }),
+                body: Box::new(Expr::FieldAccess {
+                    var: row,
+                    field: col,
+                }),
+            },
+            &with_tbl,
+            "Map where reading missing member",
+        );
+        assert_not_ready(
+            &Expr::Map {
+                var: row,
+                table_name: tbl,
+                where_clause: Box::new(Expr::Literal {
+                    val: Value::Bool { val: true },
+                }),
+                body: Box::new(Expr::Variable { name: missing }),
+            },
+            &with_tbl,
+            "Map body reading missing member",
+        );
     }
 }

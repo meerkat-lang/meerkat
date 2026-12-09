@@ -349,23 +349,6 @@ impl<'a> AstPrinter<'a> {
                     self.format_symbol(member)
                 );
             }
-            Expr::Select {
-                table_name,
-                column_names,
-                where_clause,
-            } => {
-                let table_name = *table_name;
-                let cols_str: Vec<String> = column_names
-                    .iter()
-                    .map(|c| self.format_symbol(*c))
-                    .collect();
-                println!(
-                    "Select: {{ table_name: {}, column_names: {:?} }}",
-                    self.format_symbol(table_name),
-                    cols_str
-                );
-                self.print_expr(where_clause, indent + 1);
-            }
             Expr::Table { schema, records } => {
                 println!("Table:");
                 for field in schema {

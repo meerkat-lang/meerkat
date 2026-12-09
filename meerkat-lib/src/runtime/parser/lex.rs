@@ -208,10 +208,6 @@ pub enum Token<'a> {
     TABLE_KW,
     #[token("insert")]
     INSERT_KW,
-    #[token("select")]
-    SELECT_KW,
-    #[token("from")]
-    FROM_KW,
     #[token("where")]
     WHERE_KW,
     #[token("into")]

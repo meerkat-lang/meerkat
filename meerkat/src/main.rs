@@ -3,21 +3,27 @@ mod repl;
 use clap::Parser;
 use meerkat_lib::net::types::NodeType;
 use meerkat_lib::net::NetworkActor;
-use meerkat_lib::net::{
-    codec, Address, MeerkatMessage, NetworkCommand, NetworkEvent, NetworkReply, ServiceNetId,
-};
-use meerkat_lib::runtime::ast::{AstPrinter, Stmt};
+use meerkat_lib::net::{Address, NetworkCommand, NetworkReply};
+use meerkat_lib::runtime::ast::{AstPrinter, Expr, Stmt};
+use meerkat_lib::runtime::driver::{Command, Output, Runtime, RuntimeHandle};
 use meerkat_lib::runtime::interner::Symbol;
+use meerkat_lib::runtime::interpreter::EvalError;
 #[cfg(test)]
 use meerkat_lib::runtime::parser;
 use meerkat_lib::runtime::{Manager, Node};
+use repl::CONSOLE;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
+use tokio::sync::mpsc;
 
 #[cfg(debug_assertions)]
 use meerkat_lib::net::types::LockGroup;
 #[cfg(debug_assertions)]
-use meerkat_lib::runtime::interner::Interner;
+use meerkat_lib::net::MeerkatMessage;
+#[cfg(debug_assertions)]
+use meerkat_lib::net::NetworkEvent;
+#[cfg(debug_assertions)]
+use meerkat_lib::runtime::limits::REPLY_TIMEOUT;
 #[cfg(debug_assertions)]
 use meerkat_lib::runtime::txn::TxnId;
 
@@ -119,6 +125,12 @@ struct Args {
     #[arg(long = "watch", default_value_t = false)]
     watch: bool,
 
+    /// Read REPL input after starting the input file. A server keeps serving
+    /// while a line is partly typed, and after input ends; a client exits
+    /// when input ends
+    #[arg(long = "interactive", default_value_t = false)]
+    interactive: bool,
+
     /// Run lock group cascade test client (debug builds only).
     /// Accepts a test case name; requires -i flags to resolve
     /// remote service addresses.
@@ -146,14 +158,9 @@ fn remote_url_map(import_urls: &[String]) -> HashMap<String, String> {
 
 pub fn main() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
-    // Slice E moves blocking REPL input to its own thread. Until then keep
-    // the legacy clients' worker threads so readline cannot stop the swarm.
-    let mut builder = if args.server {
-        tokio::runtime::Builder::new_current_thread()
-    } else {
-        tokio::runtime::Builder::new_multi_thread()
-    };
-    builder
+    // One thread runs the runtime and the swarm; REPL input blocks on a
+    // thread of its own
+    tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(tokio::task::LocalSet::new().run_until(run(args)))
@@ -175,6 +182,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     };
     env_logger::Builder::from_default_env()
         .filter_level(log_level)
+        .target(env_logger::Target::Pipe(Box::new(repl::LogWriter)))
         .init();
 
     let mut remote_url_map = remote_url_map(&args.import_urls);
@@ -199,34 +207,19 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let mut opt_server_addr: Option<String> = None;
 
             if args.server {
-                let identity_keypair = match args.identity.as_ref() {
-                    Some(path) => Some(load_or_create_identity(path)?),
-                    None => None,
-                };
-                let mut net =
-                    NetworkActor::new_with_identity(NodeType::Server, identity_keypair).await?;
-                let listen_ip = if args.local { "127.0.0.1" } else { "0.0.0.0" };
-                let listen_addr = Address::new(format!("/ip4/{}/tcp/{}", listen_ip, args.port));
-                let reply = net
-                    .handle_command(NetworkCommand::Listen { addr: listen_addr })
-                    .await;
-                let actual_addr = listen_success_addr(reply)?;
-
-                let dummy_manager = Manager::new(node.interner.clone());
-                let node_ip = if args.local {
-                    "127.0.0.1".to_string()
-                } else {
-                    dummy_manager.get_node_ip()
-                };
-                let peer_id = net.local_peer_id();
-                let actual_addr_str = actual_addr
-                    .0
-                    .replace("0.0.0.0", &node_ip)
-                    .replace("127.0.0.1", &node_ip);
-                let full_addr = format!("{}/p2p/{}", actual_addr_str, peer_id);
-
+                // #151: a persistent identity keeps the Peer ID stable
+                let identity = args
+                    .identity
+                    .as_deref()
+                    .map(load_or_create_identity)
+                    .transpose()?;
+                let mut net = NetworkActor::new_with_identity(NodeType::Server, identity).await?;
+                let mut probe = Manager::default();
+                probe.local = args.local;
+                let listen_addr = format!("/ip4/{}/tcp/{}", listen_ip(args.local), args.port);
+                let node_ip = probe.get_node_ip();
+                opt_server_addr = Some(listen(&mut net, listen_addr, &node_ip).await?);
                 opt_server_net = Some(net);
-                opt_server_addr = Some(full_addr);
             }
 
             // Perform static validation checks on the parsed program
@@ -261,28 +254,24 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
                 return Ok(());
             }
 
-            if args.server {
-                let server_net = opt_server_net
-                    .expect("Server network should be initialized when args.server is true");
-                let server_addr = opt_server_addr
-                    .expect("Server address should be initialized when args.server is true");
-
-                run_server(
-                    node,
-                    prog,
-                    file,
-                    remote_url_map,
-                    ServerConfig {
+            match (opt_server_net, opt_server_addr) {
+                (Some(net), Some(full_addr)) => {
+                    let config = ServerConfig {
                         port: args.port,
                         ws_port: args.ws_port,
                         local: args.local,
-                        identity: args.identity,
-                    },
-                    Some((server_net, server_addr)),
-                )
-                .await
-            } else {
-                run_client(node, prog, remote_url_map, args.local, args.watch).await
+                        interactive: args.interactive,
+                    };
+                    run_server(node, prog, file, remote_url_map, config, net, full_addr).await
+                }
+                _ => {
+                    let client = ClientConfig {
+                        local: args.local,
+                        watch: args.watch,
+                        interactive: args.interactive,
+                    };
+                    run_client(node, prog, remote_url_map, client).await
+                }
             }
         }
         None => {
@@ -293,9 +282,57 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             }
             let mut manager = node.start();
             manager.local = args.local;
-            repl::run_repl(manager, remote_url_map).await
+            if !remote_url_map.is_empty() {
+                connect(&mut manager).await?;
+            }
+            let mut runtime = Runtime::new(manager).with_import_urls(remote_url_map);
+            let outputs = runtime.attach(CONSOLE);
+            serve(runtime, outputs, true, true, None).await?;
+            Ok(())
         }
     }
+}
+
+fn listen_ip(local: bool) -> &'static str {
+    if local {
+        "127.0.0.1"
+    } else {
+        "0.0.0.0"
+    }
+}
+
+/// Listen on `addr`, returning the address peers dial to reach it there:
+/// with `node_ip` in place of a loopback or unspecified IP, and the Peer ID
+async fn listen(
+    net: &mut NetworkActor,
+    addr: String,
+    node_ip: &str,
+) -> Result<String, Box<dyn Error>> {
+    let reply = net
+        .handle_command(NetworkCommand::Listen {
+            addr: Address::new(addr),
+        })
+        .await;
+    let actual = listen_success_addr(reply)?
+        .0
+        .replace("0.0.0.0", node_ip)
+        .replace("127.0.0.1", node_ip);
+    Ok(format!("{}/p2p/{}", actual, net.local_peer_id()))
+}
+
+/// Give a client a network listening on an ephemeral port, so that peers can
+/// answer it and send it updates
+async fn connect(manager: &mut Manager) -> Result<(), Box<dyn Error>> {
+    let mut net = NetworkActor::new(NodeType::Server)
+        .await
+        .map_err(|e| format!("Network error: {}", e))?;
+    let addr = format!("/ip4/{}/tcp/0", listen_ip(manager.local));
+    let address = listen(&mut net, addr, &manager.get_node_ip()).await?;
+    manager.network = Some(net);
+    // A canonical address keeps service identities stable for the life of
+    // the process
+    manager.set_local_address(address);
+    Ok(())
 }
 
 fn listen_success_addr(reply: NetworkReply) -> Result<Address, Box<dyn Error>> {
@@ -314,44 +351,83 @@ struct ServerConfig {
     port: u16,
     ws_port: Option<u16>,
     local: bool,
-    identity: Option<std::path::PathBuf>,
+    interactive: bool,
 }
 
-/// Populate a server `Manager` with the program's services: the unified AST,
-/// the configured remote services and the locally resolved imports, then the
-/// services this program declares itself, in program order.
+struct ClientConfig {
+    local: bool,
+    watch: bool,
+    interactive: bool,
+}
+
+/// Start a program through the runtime's command entry point: install it
+/// with everything it imports, register the `-i` remotes, instantiate the
+/// imports this node runs, then run its declarations and, with `tests`, its
+/// `@test` blocks, in program order.
 ///
-/// Split out of `run_server` so that this sequence can be tested without
-/// standing up a network or entering the event loop. It is the part of server
-/// startup that has no network dependency of its own -- the caller wires the
-/// network into `manager` first, because instantiating a service may issue a
-/// remote lookup.
+/// Its own function so that startup can be tested without standing up a
+/// network or serving. Attach the network to `runtime` first: instantiating a
+/// service may issue a remote lookup.
 ///
 /// `full_ast` is the dependency-ordered AST of this program plus everything it
 /// imports, and must be kept distinct from `prog`. Server mode once passed the
 /// program alone whenever any `-i` flag was present, which silently dropped
 /// every import and left services that read one failing with `ServiceNotFound`.
 /// `imports` is the part of it this node runs, `Node::local_imports`.
-async fn init_server_services(
-    manager: &mut Manager,
+async fn start_program(
+    mut runtime: Runtime,
     full_ast: Vec<Stmt>,
-    imports: &[Stmt],
+    imports: Vec<Stmt>,
     prog: &[Stmt],
-    remote_url_map: &std::collections::HashMap<String, String>,
-) -> Result<(), Box<dyn Error>> {
-    // `register_and_instantiate_imports` walks this, and runtime updates
-    // against remote services resolve their targets through it.
-    manager.install_unified_ast(full_ast);
-
-    manager
-        .register_and_instantiate_imports(imports, prog, remote_url_map)
+    remote_url_map: HashMap<String, String>,
+    tests: bool,
+) -> Result<Runtime, Box<dyn Error>> {
+    let bootstrap = Command::Imports {
+        ast: full_ast,
+        imports,
+        program: prog.to_vec(),
+        remotes: remote_url_map,
+    };
+    runtime = runtime
+        .bootstrap(CONSOLE, bootstrap)
         .await
         .map_err(|e| format!("Import service error: {}", e))?;
 
+    let mut session = CONSOLE;
     for stmt in prog {
-        manager.run_declaration(stmt).await?;
+        match stmt {
+            Stmt::Service { .. } | Stmt::Update { .. } | Stmt::Atomic { .. } => {
+                let declaration = Command::Declaration(stmt.clone());
+                runtime = runtime
+                    .bootstrap(CONSOLE, declaration)
+                    .await
+                    .map_err(|e| match e {
+                        EvalError::RuntimeError(message) => message,
+                        e => e.to_string(),
+                    })?;
+            }
+            Stmt::Test {
+                service_name,
+                stmts,
+            } if tests => {
+                // A session of its own: the block starts with no bindings
+                // and an empty clock
+                session += 1;
+                let test = Command::Statements {
+                    service: *service_name,
+                    statements: stmts.clone(),
+                };
+                let name = runtime.manager().interner.get(*service_name).to_string();
+                runtime = runtime
+                    .bootstrap(session, test)
+                    .await
+                    .map_err(|e| format!("Test failed in '{}': {}", name, e))?;
+                println!("@test({}) passed", name);
+            }
+            _ => {}
+        }
     }
-    Ok(())
+    Ok(runtime)
 }
 
 /// The services this node advertises a `Service URL` for.
@@ -396,9 +472,10 @@ async fn run_server(
     node: Node,
     prog: Vec<Stmt>,
     input_file: &str,
-    remote_url_map: std::collections::HashMap<String, String>,
+    remote_url_map: HashMap<String, String>,
     config: ServerConfig,
-    pre_init: Option<(NetworkActor, String)>,
+    mut net: NetworkActor,
+    full_addr: String,
 ) -> Result<(), Box<dyn Error>> {
     // #39: the directory the server was started from is the root for serving
     // `.mkt` files: a ServiceCodeRequest names a file by path, which is
@@ -412,39 +489,6 @@ async fn run_server(
     manager.local = config.local;
     manager.served_base_dir = Some(served_base_dir);
 
-    let (mut net, full_addr) = match pre_init {
-        Some(pair) => pair,
-        None => {
-            // #151: when an identity file is configured, load (or create) a
-            // persistent keypair so the Peer ID is stable across restarts.
-            let identity_keypair = match config.identity {
-                Some(ref path) => Some(load_or_create_identity(path)?),
-                None => None,
-            };
-            let mut net =
-                NetworkActor::new_with_identity(NodeType::Server, identity_keypair).await?;
-            let node_ip = manager.get_node_ip();
-            let listen_ip = if config.local { "127.0.0.1" } else { "0.0.0.0" };
-            let listen_addr = Address::new(format!("/ip4/{}/tcp/{}", listen_ip, config.port));
-            let reply = net
-                .handle_command(NetworkCommand::Listen { addr: listen_addr })
-                .await;
-            let actual_addr = listen_success_addr(reply)?;
-
-            let peer_id = net.local_peer_id();
-            // Replace loopback/unspecified with actual node IP
-            let actual_addr_str = actual_addr
-                .0
-                .replace("0.0.0.0", &node_ip)
-                .replace("127.0.0.1", &node_ip);
-            let full_addr = format!("{}/p2p/{}", actual_addr_str, peer_id);
-            (net, full_addr)
-        }
-    };
-
-    let node_ip = manager.get_node_ip();
-    let listen_ip = if config.local { "127.0.0.1" } else { "0.0.0.0" };
-    let peer_id = net.local_peer_id();
     println!("Server listening at: {}", full_addr);
 
     // #39: browser (wasm) clients can only speak WebSocket, so listen on a
@@ -457,18 +501,8 @@ async fn run_server(
             .checked_add(1)
             .ok_or("port 65535 has no room for a default WebSocket port; pass --ws-port")?,
     };
-    let ws_listen_addr = Address::new(format!("/ip4/{}/tcp/{}/ws", listen_ip, ws_port));
-    let ws_reply = net
-        .handle_command(NetworkCommand::Listen {
-            addr: ws_listen_addr,
-        })
-        .await;
-    let actual_ws_addr = listen_success_addr(ws_reply)?;
-    let actual_ws_addr_str = actual_ws_addr
-        .0
-        .replace("0.0.0.0", &node_ip)
-        .replace("127.0.0.1", &node_ip);
-    let ws_full_addr = format!("{}/p2p/{}", actual_ws_addr_str, peer_id);
+    let ws_addr = format!("/ip4/{}/tcp/{}/ws", listen_ip(config.local), ws_port);
+    let ws_full_addr = listen(&mut net, ws_addr, &manager.get_node_ip()).await?;
     println!("Browser clients connect at: {}", ws_full_addr);
 
     // Wire network into manager so server can also do remote lookups
@@ -477,185 +511,261 @@ async fn run_server(
     // the advertised Service URLs below.
     manager.set_local_address(full_addr.clone());
 
-    // Called after the network is wired, so that remote lookups during
-    // service initialization work correctly.
-    init_server_services(
-        &mut manager,
+    // The runtime receives from here on, serving what arrives during service
+    // initialization's remote lookups
+    let mut runtime = Runtime::new(manager);
+    let outputs = runtime.attach(CONSOLE);
+    let runtime = start_program(
+        runtime,
         node.unified_ast,
-        &node.local_imports,
+        node.local_imports,
         &prog,
-        &remote_url_map,
+        remote_url_map,
+        false,
     )
     .await?;
 
-    print_service_urls(&manager, &full_addr);
+    print_service_urls(runtime.manager(), &full_addr);
 
-    println!("Server running, press Ctrl+C to stop...");
+    let ready = "Server running, press Ctrl+C to stop...";
+    serve(runtime, outputs, config.interactive, false, Some(ready)).await?;
+    Ok(())
+}
 
-    meerkat_lib::runtime::driver::Runtime::new(manager)
-        .run()
-        .await;
+/// Serve until the runtime stops: with REPL input if `interactive`,
+/// otherwise printing what the console session is shown, such as `--watch`
+/// changes. With `stop_at_end`, the end of REPL input stops the runtime;
+/// otherwise the process serves until it is ended.
+async fn serve(
+    runtime: Runtime,
+    mut outputs: mpsc::UnboundedReceiver<Output>,
+    interactive: bool,
+    stop_at_end: bool,
+    ready: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    // Announce readiness only once a signal would reach the shutdown path
+    stop_on_signal(runtime.handle())?;
+    if let Some(ready) = ready {
+        println!("{ready}");
+    }
+    if interactive {
+        let frontend = repl::run(runtime.handle(), outputs, stop_at_end);
+        let ((), result) = tokio::join!(runtime.run(), frontend);
+        result?;
+    } else {
+        let print = async {
+            while let Some(output) = outputs.recv().await {
+                repl::print(output);
+            }
+        };
+        tokio::join!(runtime.run(), print);
+    }
+    Ok(())
+}
+
+/// Ctrl-C outside the line editor, or SIGTERM, shuts the runtime down as
+/// `Runtime::run` describes, finishing what peers are owed. A second signal
+/// exits at once. The handlers are registered before this returns; while
+/// rustyline is editing, Ctrl-C only clears the line.
+fn stop_on_signal(handle: RuntimeHandle) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let (mut interrupt, mut terminate) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        )
+    };
+    tokio::task::spawn_local(async move {
+        for first in [true, false] {
+            #[cfg(unix)]
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+            #[cfg(not(unix))]
+            let _ = tokio::signal::ctrl_c().await;
+            if first {
+                eprintln!("Shutting down; press Ctrl+C again to exit now");
+                let _ = handle.stop();
+            }
+        }
+        std::process::exit(130);
+    });
     Ok(())
 }
 
 async fn run_client(
     node: Node,
     prog: Vec<Stmt>,
-    remote_url_map: std::collections::HashMap<String, String>,
-    local: bool,
-    watch: bool,
+    remote_url_map: HashMap<String, String>,
+    config: ClientConfig,
 ) -> Result<(), Box<dyn Error>> {
     let mut manager = Manager::new(node.interner);
-    manager.local = local;
-    // Pre-populate unified_ast with the full AST (including remote imports)
-    // so that runtime updates against remote services can successfully find
-    // the target service definitions to patch against and type-check.
-    manager.install_unified_ast(node.unified_ast);
-
-    // Start the network if we have remote imports, or always in watch mode
-    // (watch needs the network to receive change notifications).
-    let mut net: Option<NetworkActor> = None;
-    let mut local_full_addr: Option<String> = None;
-    if watch || !remote_url_map.is_empty() {
-        let mut n = NetworkActor::new(NodeType::Server)
-            .await
-            .map_err(|e| format!("Network error: {}", e))?;
-        let listen_ip = if local { "127.0.0.1" } else { "0.0.0.0" };
-        let listen_addr = Address::new(format!("/ip4/{}/tcp/0", listen_ip));
-        let reply = n
-            .handle_command(NetworkCommand::Listen { addr: listen_addr })
-            .await;
-        let addr = listen_success_addr(reply)?;
-        let node_ip = manager.get_node_ip();
-        let peer_id = n.local_peer_id();
-        let addr_str = if local {
-            addr.0.clone()
-        } else {
-            addr.0
-                .replace("0.0.0.0", &node_ip)
-                .replace("127.0.0.1", &node_ip)
-        };
-        local_full_addr = Some(format!("{}/p2p/{}", addr_str, peer_id));
-        net = Some(n);
+    manager.local = config.local;
+    // Watch mode needs the network to receive change notifications
+    if config.watch || !remote_url_map.is_empty() {
+        connect(&mut manager).await?;
     }
+    let mut runtime = Runtime::new(manager);
+    let outputs = runtime.attach(CONSOLE);
+    // Watch mode only observes; it does not run @test actions
+    let mut runtime = start_program(
+        runtime,
+        node.unified_ast,
+        node.local_imports,
+        &prog,
+        remote_url_map,
+        !config.watch,
+    )
+    .await?;
 
-    // Wire network actor into manager
-    if let Some(n) = net {
-        manager.network = Some(n);
-    }
-    // Record the canonical address (if networked) so service identities are
-    // stable for the life of the process.
-    if let Some(addr) = local_full_addr {
-        manager.set_local_address(addr);
-    }
-
-    // Register the -i remotes and run the imports, before any of this
-    // program's own statements.
-    manager
-        .register_and_instantiate_imports(&node.local_imports, &prog, &remote_url_map)
-        .await
-        .map_err(|e| format!("Import service error: {}", e))?;
-
-    for stmt in &prog {
-        match stmt {
-            Stmt::Service { .. } | Stmt::Update { .. } | Stmt::Atomic { .. } => {
-                manager.run_declaration(stmt).await?;
-            }
-            &Stmt::Test {
-                service_name,
-                ref stmts,
-            } => {
-                // Watch mode only observes; it does not run @test actions.
-                if !watch {
-                    manager
-                        .execute_test_block(service_name, stmts)
-                        .await
-                        .map_err(|e| {
-                            format!(
-                                "Test failed in '{}': {}",
-                                manager.interner.get(service_name),
-                                e
-                            )
-                        })?;
-                    println!("@test({}) passed", manager.interner.get(service_name));
-                }
-            }
-            Stmt::Import { path, .. } => {
-                // Remote services were registered, and local imports
-                // instantiated, before this loop started.
-                let _ = path;
-            }
-            &Stmt::ActionStmt(_) | &Stmt::Connect { .. } | &Stmt::Watch { .. } => {}
+    let mut ready = None;
+    if config.watch {
+        ready = Some("Watching for changes, press Ctrl+C to stop...");
+        for expr in watched(&prog, runtime.manager()) {
+            runtime = runtime.bootstrap(CONSOLE, Command::Watch(expr)).await?;
         }
+    } else if !config.interactive {
+        // Done: shut down, finishing what peers are owed and what was sent
+        runtime.handle().stop()?;
+        runtime.run().await;
+        return Ok(());
     }
+    serve(runtime, outputs, config.interactive, true, ready).await?;
+    Ok(())
+}
 
-    if watch {
-        println!("Watching for changes, press Ctrl+C to stop...");
-        let mut last_keepalive = tokio::time::Instant::now();
-        loop {
-            if last_keepalive.elapsed() >= meerkat_lib::runtime::limits::KEEPALIVE_INTERVAL {
-                manager.keepalive_waiters().await;
-                last_keepalive = tokio::time::Instant::now();
-            }
-            manager.complete_code_updates().await;
-            manager.wake_freed().await;
-            let msg = manager.try_recv_event().and_then(|ev| match ev {
-                NetworkEvent::MessageReceived { msg, .. } => Some(msg),
-                _ => None,
-            });
-            let msg = match msg {
-                Some(msg) => manager.serve_request(msg).await,
-                None => None,
-            };
-            if let Some(MeerkatMessage::Update {
-                listener_service,
-                listener_def,
-                source_service,
-                member,
-                value,
-                clock,
-                sources,
-            }) = msg
-            {
-                if let Ok(parsed) = codec::decode_value(value.clone(), &mut manager.interner) {
-                    println!("[update] {}.{} = {:?}", source_service, member, parsed);
-                }
-                let lid = ServiceNetId(listener_service);
-                // #24: validate + intern wire names through codec; skip on bad
-                // input. The clock's dimension names are interned here too, so
-                // a bad one drops the whole message.
-                let (def_sym, source_sym, member_sym, vclock, sources) = match codec::decode_update(
-                    &listener_def,
-                    &source_service,
-                    &member,
-                    &mut manager.interner,
-                    clock,
-                    sources,
-                ) {
-                    Ok(syms) => syms,
-                    Err(_) => continue,
-                };
-                manager
-                    .handle_update(
-                        lid.clone(),
-                        def_sym,
-                        (source_sym, member_sym),
-                        value,
-                        vclock,
-                        sources,
-                    )
-                    .await;
-                if let Some((_, svc)) = manager.services.iter().find(|(_, s)| s.id == lid) {
-                    if let Some(vs) = svc.vars.get(&def_sym) {
-                        println!("          -> {} = {:?}", listener_def, vs.value);
+/// What `--watch` shows: each def of the program's services, and each of its
+/// `watch` statements
+fn watched(prog: &[Stmt], manager: &Manager) -> Vec<Expr> {
+    let mut watched = Vec::new();
+    for stmt in prog {
+        match stmt {
+            Stmt::Service { name, .. } => {
+                if let Some(service) = manager.services.get(name) {
+                    let mut members: Vec<_> = service.defs.keys().copied().collect();
+                    members.sort_by_key(|member| manager.interner.get(*member));
+                    for member in members {
+                        watched.push(Expr::ServiceAccess {
+                            service: *name,
+                            member,
+                        });
                     }
                 }
             }
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+            Stmt::Watch { expr } => watched.push(expr.clone()),
+            _ => {}
         }
     }
+    watched
+}
 
-    Ok(())
+/// Sends the lock-group cascade suite's lock requests and awaits each
+/// response (debug builds only). It holds no `Manager`: only a network that
+/// peers can answer, and the import URLs naming the cluster's services.
+#[cfg(debug_assertions)]
+struct LockClient {
+    net: NetworkActor,
+    reply_to: String,
+    urls: HashMap<String, String>,
+    next_request: u64,
+}
+
+#[cfg(debug_assertions)]
+impl LockClient {
+    async fn new(import_urls: &[String]) -> Result<Self, Box<dyn Error>> {
+        let mut net = NetworkActor::new(NodeType::Server).await?;
+        let reply_to = listen(&mut net, "/ip4/127.0.0.1/tcp/0".into(), "127.0.0.1").await?;
+        Ok(Self {
+            net,
+            reply_to,
+            urls: remote_url_map(import_urls),
+            next_request: 0,
+        })
+    }
+
+    /// The address of the node serving `service`
+    fn node(&self, service: &str) -> Result<Address, Box<dyn Error>> {
+        let url = self
+            .urls
+            .get(service)
+            .ok_or_else(|| format!("Remote service '{service}' not found"))?;
+        Ok(Address::new(url.as_str()).node_address(service))
+    }
+
+    /// Ask the node serving `service` to lock `member` for `txn_id`, for
+    /// writing if `write`, and return the error of a refusal. A parked
+    /// request's keepalives (`WaitParked`) need no answer
+    async fn lock(
+        &mut self,
+        txn_id: &TxnId,
+        service: &str,
+        member: &str,
+        write: bool,
+    ) -> Result<Result<(), String>, Box<dyn Error>> {
+        self.next_request += 1;
+        let request_id = self.next_request;
+        let member = HashSet::from([member.to_string()]);
+        let (reads, writes) = if write {
+            (HashSet::new(), member)
+        } else {
+            (member, HashSet::new())
+        };
+        let services = HashMap::from([(
+            service.to_string(),
+            LockGroup {
+                service_level_lock: false,
+                reads,
+                writes,
+            },
+        )]);
+        println!("Sending LockRequest for {txn_id:?} to {service}: {services:?}");
+        let msg = MeerkatMessage::LockRequest {
+            request_id,
+            txn_id: txn_id.clone(),
+            services,
+            reply_to: self.reply_to.clone(),
+        };
+        self.net.send_message(self.node(service)?, msg)?;
+        // As `send_and_await_reply`: a `WaitParked` keepalive for this request
+        // means its owner parked it and still holds it, so it moves the deadline
+        let mut deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
+        loop {
+            let event = tokio::time::timeout_at(deadline, self.net.recv_event())
+                .await
+                .map_err(|_| format!("Timeout waiting for lock response from Node {service}"))?;
+            match event {
+                Some(NetworkEvent::MessageReceived {
+                    msg:
+                        MeerkatMessage::LockResponse {
+                            request_id: id,
+                            success,
+                            error,
+                            ..
+                        },
+                    ..
+                }) if id == request_id => {
+                    return Ok(if success {
+                        Ok(())
+                    } else {
+                        Err(error.unwrap_or_default())
+                    });
+                }
+                Some(NetworkEvent::MessageReceived {
+                    msg: MeerkatMessage::WaitParked { request_id: id },
+                    ..
+                }) if id == request_id => {
+                    deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
+                }
+                Some(NetworkEvent::SendFailed { error, .. }) => {
+                    return Err(format!("LockRequest to {service} failed: {error:?}").into())
+                }
+                Some(_) => {}
+                None => return Err("network closed".into()),
+            }
+        }
+    }
 }
 
 /// Lock group cascade integration test client (debug builds only).
@@ -677,312 +787,68 @@ async fn run_lock_test_client(
     import_urls: &[String],
 ) -> Result<(), Box<dyn Error>> {
     println!("Starting lock test client for case: {}", test_case);
-
-    let mut net = NetworkActor::new(NodeType::Server).await?;
-    let mut manager = Manager::new(Interner::new());
-    manager.local = true;
-
-    // Listen on an ephemeral port so we have a valid reply address.
-    let listen_addr = Address::new("/ip4/127.0.0.1/tcp/0");
-    let reply = net
-        .handle_command(NetworkCommand::Listen { addr: listen_addr })
-        .await;
-    let actual_addr = listen_success_addr(reply)?;
-    let peer_id = net.local_peer_id();
-    let full_addr = format!("{}/p2p/{}", actual_addr.0, peer_id);
-    manager.set_local_address(full_addr);
-
-    manager.network = Some(net);
-
-    // Register all remote service urls from the -i flags so the
-    // manager can resolve service names to network addresses. This client
-    // runs no program of its own, so no slug can collide with a local
-    // declaration.
-    manager.register_remote_services(&remote_url_map(import_urls), &HashSet::new());
+    let mut client = LockClient::new(import_urls).await?;
+    // A's `read_bc` reads B and C, which cascade through D and E down to F
+    let txn = |timestamp| TxnId {
+        timestamp,
+        node_id: 1,
+        iteration: 0,
+    };
 
     match test_case {
-        // Test: cascade_lock_success
-        // Verifies that a LockRequest arriving at Node A cascades
-        // transitively through B/C, D/E, and down to F, and that
-        // all transitive members are successfully read-locked.
+        // A LockRequest arriving at Node A cascades transitively through
+        // B/C, D/E, and down to F, read-locking every transitive member.
         "cascade_lock_success" => {
-            let svc_a_sym = manager.interner.insert("A");
-            let addr_a = manager.remote_addr(svc_a_sym)?;
-
-            let txn_id = TxnId::new(manager.node_id);
-            let mut services = HashMap::new();
-            services.insert(
-                "A".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::from(["read_bc".to_string()]),
-                    writes: HashSet::new(),
-                },
-            );
-
-            println!("Sending LockRequest to Node A: {:?}", services);
-            let reply_to = manager.local_reply_addr().await;
-            let reply = manager
-                .send_and_await_reply(
-                    addr_a,
-                    MeerkatMessage::LockRequest {
-                        request_id: 1,
-                        txn_id: txn_id.clone(),
-                        services,
-                        reply_to,
-                    },
-                    1,
-                    "Timeout waiting for lock response from Node A".to_string(),
-                )
-                .await?;
-
-            // Defensive post-condition: assert LockResponse was
-            // received and indicates successful lock acquisition.
-            match reply {
-                MeerkatMessage::LockResponse { success, error, .. } => {
-                    assert!(success, "Lock request failed: {:?}", error);
-                    println!("PASS: lock cascaded successfully!");
-                }
-                other => panic!("Unexpected reply: {:?}", other),
-            }
+            let response = client.lock(&txn(1000), "A", "read_bc", false).await?;
+            assert!(response.is_ok(), "Lock request failed: {response:?}");
+            println!("PASS: lock cascaded successfully!");
         }
 
-        // Test: cascade_abort_wait_die
-        // Verifies that a younger transaction starting a cascading
-        // LockRequest immediately aborts (dies) when an older
-        // transaction already holds a conflicting write lock on
+        // A younger transaction's cascading LockRequest dies at once when
+        // an older transaction already holds a conflicting write lock on
         // Node F, per the wait-die deadlock prevention protocol.
         "cascade_abort_wait_die" => {
-            let svc_f_sym = manager.interner.insert("F");
-            let addr_f = manager.remote_addr(svc_f_sym)?;
-
-            // Phase 1: Establish a high-priority (old) conflicting
-            // write lock on Node F.
-            let conflict_txn_id = TxnId {
-                timestamp: 1,
-                node_id: 999,
-                iteration: 0,
-            };
-            let mut services_f = HashMap::new();
-            services_f.insert(
-                "F".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::new(),
-                    writes: HashSet::from(["val_f".to_string()]),
-                },
-            );
-
-            println!("Acquiring conflict write-lock on F...");
-            let reply_to = manager.local_reply_addr().await;
-            let reply = manager
-                .send_and_await_reply(
-                    addr_f.clone(),
-                    MeerkatMessage::LockRequest {
-                        request_id: 1,
-                        txn_id: conflict_txn_id.clone(),
-                        services: services_f,
-                        reply_to,
-                    },
-                    1,
-                    "Timeout write-locking val_f on F".to_string(),
-                )
-                .await?;
-            // Defensive pre-condition: conflict lock must succeed
-            // before testing that wait-die correctly aborts the
-            // younger conflicting transaction.
-            assert!(matches!(
-                reply,
-                MeerkatMessage::LockResponse { success: true, .. }
-            ));
-
-            // Phase 2: Start a low-priority (young) transaction on
-            // Node A. It should cascade to F and abort immediately.
-            let txn_id = TxnId {
-                timestamp: 1000,
-                node_id: 1,
-                iteration: 0,
-            };
-            let svc_a_sym = manager.interner.insert("A");
-            let addr_a = manager.remote_addr(svc_a_sym)?;
-
-            let mut services_a = HashMap::new();
-            services_a.insert(
-                "A".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::from(["read_bc".to_string()]),
-                    writes: HashSet::new(),
-                },
-            );
-
-            println!(
-                "Sending LockRequest to A (should conflict and \
-                 wait-die)..."
-            );
-            let reply_to = manager.local_reply_addr().await;
-            let reply = manager
-                .send_and_await_reply(
-                    addr_a,
-                    MeerkatMessage::LockRequest {
-                        request_id: 2,
-                        txn_id: txn_id.clone(),
-                        services: services_a,
-                        reply_to,
-                    },
-                    2,
-                    "Timeout waiting for lock response from Node A".to_string(),
-                )
-                .await?;
-
-            // Defensive post-condition: assert the younger txn
-            // was rejected with a wait-die abort error string.
-            match reply {
-                MeerkatMessage::LockResponse { success, error, .. } => {
-                    assert!(
-                        !success,
-                        "Lock request should have failed due to \
-                         wait-die"
-                    );
-                    let err_str = error.unwrap();
-                    println!("Lock response failed as expected: {}", err_str);
-                    assert!(err_str.contains("died contending"));
-                    println!(
-                        "PASS: lock cascaded and aborted \
-                         successfully via wait-die!"
-                    );
-                }
-                other => panic!("Unexpected reply: {:?}", other),
-            }
+            println!("Acquiring older conflicting write-lock on F...");
+            assert_eq!(client.lock(&txn(1), "F", "val_f", true).await?, Ok(()));
+            println!("Sending LockRequest to A (should conflict and wait-die)...");
+            let error = client
+                .lock(&txn(1000), "A", "read_bc", false)
+                .await?
+                .expect_err("Lock request should have failed due to wait-die");
+            println!("Lock response failed as expected: {}", error);
+            assert!(error.contains("died contending"));
+            println!("PASS: lock cascaded and aborted successfully via wait-die!");
         }
 
-        // Test: cascade_lock_wait
-        // Verifies that an older transaction that blocks on a
-        // younger transaction's lock correctly parks and is woken
-        // when the younger transaction commits.
+        // An older transaction blocking on a younger transaction's lock
+        // parks, and is woken when the younger transaction commits.
         "cascade_lock_wait" => {
-            let svc_f_sym = manager.interner.insert("F");
-            let addr_f = manager.remote_addr(svc_f_sym)?;
-
-            // Phase 1: Establish a low-priority (young) write lock
-            // on Node F to create the blocking condition.
-            let conflict_txn_id = TxnId {
-                timestamp: 10000,
-                node_id: 1,
-                iteration: 0,
-            };
-            let mut services_f = HashMap::new();
-            services_f.insert(
-                "F".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::new(),
-                    writes: HashSet::from(["val_f".to_string()]),
-                },
-            );
-
             println!("Acquiring younger write-lock on F...");
-            let reply_to = manager.local_reply_addr().await;
-            let reply = manager
-                .send_and_await_reply(
-                    addr_f.clone(),
-                    MeerkatMessage::LockRequest {
-                        request_id: 1,
-                        txn_id: conflict_txn_id.clone(),
-                        services: services_f,
-                        reply_to,
-                    },
-                    1,
-                    "Timeout write-locking val_f on F".to_string(),
-                )
-                .await?;
-            // Defensive pre-condition: conflict lock must be held
-            // before the older transaction attempts to cascade.
-            assert!(matches!(
-                reply,
-                MeerkatMessage::LockResponse { success: true, .. }
-            ));
+            let younger = txn(10000);
+            assert_eq!(client.lock(&younger, "F", "val_f", true).await?, Ok(()));
 
-            // Phase 2: Start a high-priority (old) transaction on
-            // Node A that cascades to F and parks waiting.
-            let txn_id = TxnId {
-                timestamp: 5,
-                node_id: 1,
-                iteration: 0,
+            // Commit the younger transaction after a delay, releasing the
+            // lock and waking the parked older one. It only holds a lock,
+            // so there is nothing to stamp
+            let commit = MeerkatMessage::Commit {
+                request_id: 99,
+                txn_id: younger,
+                reply_to: client.reply_to.clone(),
+                clock: Vec::new(),
             };
-            let svc_a_sym = manager.interner.insert("A");
-            let addr_a = manager.remote_addr(svc_a_sym)?;
-
-            let mut services_a = HashMap::new();
-            services_a.insert(
-                "A".to_string(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::from(["read_bc".to_string()]),
-                    writes: HashSet::new(),
-                },
-            );
-
-            // Phase 3: Spawn a background task that commits the
-            // conflict transaction on F after a delay, releasing
-            // the lock and waking the parked older transaction.
-            let addr_f_clone = addr_f.clone();
-            let conflict_txn_id_clone = conflict_txn_id.clone();
-            let reply_to_addr = manager.local_reply_addr().await;
+            let addr_f = client.node("F")?;
             tokio::spawn(async move {
                 tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                println!(
-                    "Background task: committing conflict \
-                     transaction on F to wake older lock request..."
-                );
-                if let Ok(mut temp_net) = NetworkActor::new(NodeType::Server).await {
-                    // The conflict transaction only holds a lock: nothing to stamp
-                    let msg = MeerkatMessage::Commit {
-                        request_id: 99,
-                        txn_id: conflict_txn_id_clone,
-                        reply_to: reply_to_addr,
-                        clock: Vec::new(),
-                    };
-                    let _ = temp_net
-                        .handle_command(NetworkCommand::SendMessage {
-                            addr: addr_f_clone,
-                            msg,
-                        })
-                        .await;
+                println!("Background task: committing the younger transaction on F...");
+                if let Ok(temp_net) = NetworkActor::new(NodeType::Server).await {
+                    let _ = temp_net.send_message(addr_f, commit);
                 }
             });
 
-            println!(
-                "Sending LockRequest to A (should block on F, \
-                 then get woken up and succeed)..."
-            );
-            let reply_to = manager.local_reply_addr().await;
-            let reply = manager
-                .send_and_await_reply(
-                    addr_a,
-                    MeerkatMessage::LockRequest {
-                        request_id: 2,
-                        txn_id: txn_id.clone(),
-                        services: services_a,
-                        reply_to,
-                    },
-                    2,
-                    "Timeout waiting for lock response from Node A".to_string(),
-                )
-                .await?;
-
-            // Defensive post-condition: the older transaction must
-            // have been woken successfully and its lock acquired.
-            match reply {
-                MeerkatMessage::LockResponse { success, error, .. } => {
-                    assert!(success, "Lock request failed: {:?}", error);
-                    println!(
-                        "PASS: lock cascaded and succeeded after \
-                         wait/wake!"
-                    );
-                }
-                other => panic!("Unexpected reply: {:?}", other),
-            }
+            println!("Sending LockRequest to A (should block on F, then be woken)...");
+            let response = client.lock(&txn(5), "A", "read_bc", false).await?;
+            assert!(response.is_ok(), "Lock request failed: {response:?}");
+            println!("PASS: lock cascaded and succeeded after wait/wake!");
         }
 
         _ => return Err(format!("Unknown lock test case: {}", test_case).into()),
@@ -998,6 +864,60 @@ mod tests {
     use meerkat_lib::runtime::interner::Interner;
     use meerkat_lib::runtime::manager::ParkedRequest;
     use meerkat_lib::runtime::txn::{TxnId, WaitKey};
+
+    #[cfg(debug_assertions)]
+    /// `LockClient::lock` against events the test injects, at paused time:
+    /// a `WaitParked` keepalive with `keepalive_for` as its request at 10s,
+    /// then the response at 20s, after the first 15s deadline
+    async fn lock_with_late_reply(keepalive_for: u64) -> Result<(), String> {
+        let mut client = LockClient::new(&[]).await.unwrap();
+        // The request goes to the client itself, so no peer is needed
+        let own = client.reply_to.clone();
+        client.urls.insert("A".into(), format!("{own}/A"));
+        let (events, received) = mpsc::unbounded_channel();
+        let _network = std::mem::replace(&mut client.net.event_rx, received);
+        let txn_id = TxnId::new(1);
+        let script = {
+            let txn_id = txn_id.clone();
+            async move {
+                for msg in [
+                    MeerkatMessage::WaitParked {
+                        request_id: keepalive_for,
+                    },
+                    MeerkatMessage::LockResponse {
+                        request_id: 1,
+                        txn_id,
+                        success: true,
+                        error: None,
+                    },
+                ] {
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    let event = NetworkEvent::MessageReceived {
+                        peer: "A".into(),
+                        msg,
+                    };
+                    if events.send(event).is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        let (result, ()) = tokio::join!(client.lock(&txn_id, "A", "x", false), script);
+        result.map_err(|e| e.to_string())?
+    }
+
+    #[cfg(debug_assertions)]
+    /// A keepalive for the request moves its deadline, so a reply after the
+    /// first deadline still arrives; one for another request does not
+    #[tokio::test(start_paused = true)]
+    async fn lock_client_waits_while_its_request_is_kept_alive() {
+        assert_eq!(lock_with_late_reply(1).await, Ok(()));
+        let error = lock_with_late_reply(2).await.unwrap_err();
+        assert!(
+            error.contains("Timeout waiting for lock response"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn listen_success_addr_returns_bound_address() {
@@ -1051,7 +971,7 @@ mod tests {
     /// locally, not only for the services its own file declares.
     ///
     /// The regression this guards: `run_server` listed the root program while
-    /// `init_server_services` went on creating the imports too, so an
+    /// its startup went on creating the imports too, so an
     /// imported service was served and reachable but never announced.
     /// `scripts/mkn.py` discovers a node's services from those lines alone, so
     /// a topology whose server hosts a service via its own `import` stopped
@@ -1063,14 +983,10 @@ mod tests {
         let app = interner.insert("app");
         let dep = interner.insert("dep");
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(&mut manager, full, &imports, &prog, &HashMap::new())
-            .await
-            .expect("server startup succeeds");
+        let runtime = started(interner, full, imports, &prog, HashMap::new()).await;
 
         assert_eq!(
-            advertised_services(&manager),
+            advertised_services(runtime.manager()),
             vec![dep, app],
             "both the import and the program's own service are served here, \
              and in dependency order"
@@ -1097,20 +1013,31 @@ mod tests {
         let mut remotes = HashMap::new();
         remotes.insert("dep".to_string(), "/ip4/127.0.0.1/tcp/9000/dep".to_string());
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(&mut manager, full, &[], &prog, &remotes)
-            .await
-            .expect("server startup succeeds");
+        let runtime = started(interner, full, Vec::new(), &prog, remotes).await;
 
         assert_eq!(
-            advertised_services(&manager),
+            advertised_services(runtime.manager()),
             vec![app],
             "a service the peer serves must not be advertised at this node"
         );
     }
 
-    /// Build the three ASTs `init_server_services` takes: the dependency-ordered
+    /// Start `prog` as a server does, without a network
+    async fn started(
+        interner: Interner,
+        full: Vec<Stmt>,
+        imports: Vec<Stmt>,
+        prog: &[Stmt],
+        remotes: HashMap<String, String>,
+    ) -> Runtime {
+        let mut manager = Manager::new(interner);
+        manager.local = true;
+        start_program(Runtime::new(manager), full, imports, prog, remotes, false)
+            .await
+            .expect("server startup succeeds")
+    }
+
+    /// Build the three ASTs `start_program` takes: the dependency-ordered
     /// program-plus-imports AST, the imports this node runs, and the root
     /// program on its own.
     fn server_asts(interner: &mut Interner) -> (Vec<Stmt>, Vec<Stmt>, Vec<Stmt>) {
@@ -1133,29 +1060,19 @@ mod tests {
     /// services in `prog`, so `app`'s read of `dep` failed with
     /// `ServiceNotFound` before the server ever reached its event loop.
     #[tokio::test]
-    async fn init_server_services_instantiates_locally_resolved_imports() {
+    async fn server_startup_instantiates_locally_resolved_imports() {
         let mut interner = Interner::new();
         let (full, imports, prog) = server_asts(&mut interner);
         let app = interner.insert("app");
         let dep = interner.insert("dep");
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(
-            &mut manager,
-            full,
-            &imports,
-            &prog,
-            &std::collections::HashMap::new(),
-        )
-        .await
-        .expect("server startup succeeds");
+        let runtime = started(interner, full, imports, &prog, HashMap::new()).await;
 
         assert!(
-            manager.services.contains_key(&dep),
+            runtime.manager().services.contains_key(&dep),
             "the imported service must be instantiated"
         );
-        assert!(manager.services.contains_key(&app));
+        assert!(runtime.manager().services.contains_key(&app));
     }
 
     /// The same, with an unrelated `-i` flag present.
@@ -1165,22 +1082,18 @@ mod tests {
     /// AST, dropping every import. A flag naming some other service must not
     /// change which services this program brings up.
     #[tokio::test]
-    async fn init_server_services_keeps_imports_when_an_unrelated_remote_is_configured() {
+    async fn server_startup_keeps_imports_when_an_unrelated_remote_is_configured() {
         let mut interner = Interner::new();
         let (full, imports, prog) = server_asts(&mut interner);
         let dep = interner.insert("dep");
 
-        let mut remotes = std::collections::HashMap::new();
+        let mut remotes = HashMap::new();
         remotes.insert("far".to_string(), "/ip4/127.0.0.1/tcp/9000/far".to_string());
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(&mut manager, full, &imports, &prog, &remotes)
-            .await
-            .expect("server startup succeeds");
+        let runtime = started(interner, full, imports, &prog, remotes).await;
 
         assert!(
-            manager.services.contains_key(&dep),
+            runtime.manager().services.contains_key(&dep),
             "an unrelated -i flag must not strip the program's imports"
         );
     }
@@ -1188,7 +1101,7 @@ mod tests {
     /// Server mode runs the program's own startup `update` statements, not
     /// only its `service` declarations
     #[tokio::test]
-    async fn init_server_services_runs_the_programs_startup_updates() {
+    async fn server_startup_runs_the_programs_startup_updates() {
         let mut interner = Interner::new();
         let full = parser::parse_string(
             "service dep { var x = 1; } service app { def y = dep.x + 1; } update app { pub def z = y + 1; }",
@@ -1205,22 +1118,19 @@ mod tests {
         let app = interner.insert("app");
         let z = interner.insert("z");
 
-        let mut manager = Manager::new(interner);
-        manager.local = true;
-        init_server_services(
-            &mut manager,
-            full,
-            &imports,
-            &prog,
-            &std::collections::HashMap::new(),
-        )
-        .await
-        .expect("server startup succeeds");
+        let runtime = started(interner, full, imports, &prog, HashMap::new()).await;
 
         assert_eq!(
-            manager.services[&app].vars[&z].value,
+            runtime.manager().services[&app].vars[&z].value,
             meerkat_lib::ast::Value::Int { val: 3 },
             "the startup update must be applied"
+        );
+        assert!(
+            watched(&prog, runtime.manager()).contains(&Expr::ServiceAccess {
+                service: app,
+                member: z,
+            }),
+            "--watch must include defs introduced by startup updates"
         );
     }
 
@@ -1308,7 +1218,7 @@ mod tests {
     /// read of `foo.x` that killed it.
     #[tokio::test]
     async fn test_terminal_participant_lookup_wakes_parked_requests() {
-        use meerkat_lib::runtime::txn::{Transaction, VarLock};
+        use meerkat_lib::runtime::txn::{Transaction, TxnEntry, VarLock};
 
         let mut manager = manager_from("service foo { var x = 0; var y = 0; }").await;
         let foo = manager.interner.insert("foo");
@@ -1330,7 +1240,7 @@ mod tests {
         vars.get_mut(&y).unwrap().lock = VarLock::WriteLocked(mine.clone());
         let mut txn = Transaction::new(mine.clone());
         txn.locked.insert((foo_sid.clone(), y));
-        manager.pending_txns.insert(mine.clone(), txn);
+        manager.txns.insert(mine.clone(), TxnEntry::new(txn));
 
         let key = WaitKey::Member(foo_sid, y);
         let parked = parked_lookup(&manager, foo, y);

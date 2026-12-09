@@ -17,7 +17,9 @@ Purpose:
     9. Gracefully shuts down all child processes on Ctrl+C.
 """
 
+import glob
 import os
+import re
 import sys
 import time
 import socket
@@ -28,6 +30,57 @@ import platform
 import webbrowser
 
 PROCS = []
+
+# The dashboard server's node alias in manifest-server.json. mkn.py writes its
+# stdout to tmp/logs/mkn/<session>/servers/<alias>.log.
+DASHBOARD_ALIAS = "dashboard_server"
+DASHBOARD_LOG_GLOB = os.path.join("tmp", "logs", "mkn", "*", "servers", f"{DASHBOARD_ALIAS}.log")
+
+_LISTEN_RE = re.compile(r"^Server listening at:\s+(\S+)\s*$", re.MULTILINE)
+
+def peer_id_from_listen_log(text: str):
+    """Return the server's peer ID from its `Server listening at:` line.
+
+    The peer ID depends on the server's identity key, which is not committed
+    (`**/*.key` is ignored), so it must be read from the running server.
+
+    Args:
+        text: Output of a Meerkat server (its stdout or log file).
+
+    Returns:
+        The peer ID string, or None if no listen line is present.
+    """
+    match = _LISTEN_RE.search(text)
+    if not match:
+        return None
+    peer_ids = re.findall(r"/p2p/([^/\s]+)", match.group(1))
+    return peer_ids[-1] if peer_ids else None
+
+def wait_for_dashboard_peer_id(previous_logs: set, timeout: float = 40.0):
+    """Poll the dashboard server's log for a session started after `previous_logs`.
+
+    Args:
+        previous_logs: Log paths that existed before the server was launched,
+            so logs from earlier runs (which may hold a different peer ID) are ignored.
+        timeout: Maximum seconds to wait.
+
+    Returns:
+        The dashboard peer ID, or None if it did not appear in time.
+    """
+    start = time.time()
+    while time.time() - start < timeout:
+        for path in glob.glob(DASHBOARD_LOG_GLOB):
+            if path in previous_logs:
+                continue
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    peer_id = peer_id_from_listen_log(f.read())
+            except OSError:
+                continue
+            if peer_id:
+                return peer_id
+        time.sleep(0.25)
+    return None
 
 def cleanup():
     """Terminate all background processes spawned by this orchestrator."""
@@ -131,6 +184,7 @@ def main():
     # 4. Start Meerkat server network
     manifest_path = os.path.join("demos", "demo-2", "manifest-server.json")
     print(f"[demo-2] Starting Meerkat server via {manifest_path}...")
+    logs_before = set(glob.glob(DASHBOARD_LOG_GLOB))
     mkn_proc = subprocess.Popen([sys.executable, "scripts/mkn.py", manifest_path])
     PROCS.append(mkn_proc)
 
@@ -138,13 +192,22 @@ def main():
     print("[demo-2] Waiting for dashboard WebSocket port 9241 to initialize...")
     if wait_for_port("127.0.0.1", 9241, timeout=40.0):
         print("[demo-2] Dashboard WebSocket port 9241 is online!")
-        target_url = "http://localhost:8000/?peer_id=12D3KooWSrbdDG8vbm4z3e1XLMzFAatPQc1VdkVDRHYG5SZbBGVk&path=dashboard.mkt"
-        print(f"[demo-2] Opening browser: {target_url}")
-        # webbrowser.open is platform-agnostic: works on macOS, Linux, and Windows
-        webbrowser.open(target_url)
     else:
         print("[demo-2] Error: Timed out waiting for port 9241.")
         sys.exit(1)
+
+    # The peer ID comes from the running server, since the identity key is
+    # generated per clone and is not committed.
+    dashboard_peer = wait_for_dashboard_peer_id(logs_before, timeout=10.0)
+    if dashboard_peer is None:
+        print("[demo-2] Error: Could not read the dashboard peer ID from the server log.")
+        sys.exit(1)
+    print(f"[demo-2] Dashboard peer ID: {dashboard_peer}")
+
+    target_url = f"http://localhost:8000/?peer_id={dashboard_peer}&path=dashboard.mkt"
+    print(f"[demo-2] Opening browser: {target_url}")
+    # webbrowser.open is platform-agnostic: works on macOS, Linux, and Windows
+    webbrowser.open(target_url)
 
     # 6. Live Countdown Sequence
     print("\n[demo-2] ==========================================================")
@@ -159,7 +222,6 @@ def main():
     print("\n[demo-2] Triggering live OTA update now over P2P network...")
 
     # 7. Execute controller client update node targeting inverter, battery, and home on port 9240
-    dashboard_peer = "12D3KooWSrbdDG8vbm4z3e1XLMzFAatPQc1VdkVDRHYG5SZbBGVk"
     controller_cmd = [
         "cargo", "run", "-p", "meerkat", "--", "--local",
         "-f", "demos/demo-2/controller.mkt",

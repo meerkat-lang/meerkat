@@ -19,55 +19,20 @@
 //! statement, which is the first test below.
 
 use meerkat_lib::net::{
-    codec, Address, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply,
-    NodeType, ServiceNetId,
+    codec, Address, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, ServiceNetId,
 };
 use meerkat_lib::runtime::ast::{ActionStmt, BinOp, Expr, Value};
 use meerkat_lib::runtime::interner::Symbol;
 use meerkat_lib::runtime::interpreter::EvalError;
-use meerkat_lib::runtime::parser::parse_string;
+use meerkat_lib::runtime::testing::{listening, TestNode};
 use meerkat_lib::runtime::txn::{TxnId, VarLock};
-use meerkat_lib::runtime::{Interner, Manager, Node};
-use std::collections::HashMap;
-
-/// Bring a `NetworkActor` up on an ephemeral loopback port and return it with
-/// its dialable address.
-async fn listening_node() -> (NetworkActor, Address) {
-    let mut net = NetworkActor::new(NodeType::Server)
-        .await
-        .expect("network actor");
-    let reply = net
-        .handle_command(NetworkCommand::Listen {
-            addr: Address::new("/ip4/127.0.0.1/tcp/0"),
-        })
-        .await;
-    let addr = match reply {
-        NetworkReply::ListenSuccess { addr } => addr,
-        other => panic!("expected ListenSuccess, got {:?}", other),
-    };
-    let full = Address::new(format!("{}/p2p/{}", addr.0, net.local_peer_id()));
-    (net, full)
-}
-
-async fn manager_for(code: &str, net: Option<NetworkActor>) -> Manager {
-    let mut interner = Interner::new();
-    let ast = parse_string(code, &mut interner).expect("valid syntax");
-    let mut node = Node::new();
-    node.interner = interner;
-    node.unified_ast = ast.clone();
-    node.static_checks().expect("static checks must pass");
-    let local_ast = node.unified_ast.clone();
-    node.on_manager_startup(true, net, HashMap::new(), &local_ast)
-        .await
-        .expect("service init must succeed")
-}
 
 /// The node under test, the child it composes onto, and the stand-in peer's
 /// network layer. `guard` is the member the tests contend so the action parks
 /// at a chosen point.
 struct Setup {
-    mid: Manager,
-    child: Manager,
+    mid: TestNode,
+    child: TestNode,
     peer_net: NetworkActor,
     peer_addr: Address,
     /// The transaction id of every composed request the child served
@@ -81,14 +46,11 @@ struct Setup {
 
 impl Setup {
     async fn new() -> Self {
-        let (mid_net, _) = listening_node().await;
-        let (peer_net, peer_addr) = listening_node().await;
-        let mut mid = manager_for("service mid { var guard = 0; }", Some(mid_net)).await;
+        let (peer_net, peer_addr) = listening().await;
+        let (mut mid, _) = TestNode::listening("service mid { var guard = 0; }").await;
         // `cv` records how many times a composed increment was applied
-        let child = manager_for("service rc { var cv = 1; }", None).await;
-        let mid_sym = mid.interner.insert("mid");
-        let guard = mid.interner.insert("guard");
-        let cv = mid.interner.insert("cv");
+        let child = TestNode::new("service rc { var cv = 1; }").await;
+        let [mid_sym, guard, cv] = mid.syms(["mid", "guard", "cv"]);
         Setup {
             mid,
             child,
@@ -105,20 +67,23 @@ impl Setup {
     /// process is about to mint, wait-die resolves the conflict by waiting,
     /// which is the `WaitOn` that parks the action.
     fn lock_guard(&mut self, lock: VarLock) {
-        self.mid
-            .services
-            .get_mut(&self.mid_sym)
-            .unwrap()
-            .vars
-            .get_mut(&self.guard)
-            .unwrap()
-            .lock = lock;
+        let (mid, guard) = (self.mid_sym, self.guard);
+        self.mid.with(|m| {
+            m.services
+                .get_mut(&mid)
+                .unwrap()
+                .vars
+                .get_mut(&guard)
+                .unwrap()
+                .lock = lock
+        });
     }
 
     fn contend_guard(&mut self) {
+        let node_id = self.mid.with(|m| m.node_id);
         self.lock_guard(VarLock::WriteLocked(TxnId {
             timestamp: u128::MAX,
-            node_id: self.mid.node_id,
+            node_id,
             iteration: 0,
         }));
     }
@@ -130,7 +95,7 @@ impl Setup {
 
     /// Run one participant action to completion on `mid`, with the stand-in
     /// child serving whatever it composes. Calling this again with the same
-    /// statements and id is what the server loop does for a parked request.
+    /// statements and id is what the runtime does for a parked request.
     async fn run_action(&mut self, stmts: &[ActionStmt], tid: &TxnId) -> Result<(), EvalError> {
         tokio::select! {
             biased;
@@ -144,16 +109,16 @@ impl Setup {
     /// What the child has buffered for `rc.cv` under `tid`, or its committed
     /// value if the transaction buffered nothing.
     fn child_cv(&mut self, tid: &TxnId) -> i32 {
-        let rc = self.child.interner.insert("rc");
-        let cv = self.child.interner.insert("cv");
-        let sid = self.child.service_net_id_for_name(rc);
-        let committed = &self.child.services[&rc].vars[&cv].value;
-        let buffered = self
-            .child
-            .pending_txns
-            .get(tid)
-            .and_then(|t| t.written.get(&(sid, cv)));
-        let value = buffered.map_or_else(|| committed.clone(), |write| write.read(committed));
+        let [rc, cv] = self.child.syms(["rc", "cv"]);
+        let value = self.child.with(|m| {
+            let sid = m.service_net_id_for_name(rc);
+            let committed = &m.services[&rc].vars[&cv].value;
+            let buffered = m
+                .txns
+                .get(tid)
+                .and_then(|entry| entry.txn.written.get(&(sid, cv)));
+            buffered.map_or_else(|| committed.clone(), |write| write.read(committed))
+        });
         match value {
             Value::Int { val } => val,
             other => panic!("rc.cv should be an Int, got {:?}", other),
@@ -213,9 +178,9 @@ impl Setup {
 
 /// Stand in for the node that owns `rc`: serve each `ActionRequest` and `Abort`
 /// against a real `Manager` under the shared transaction id, exactly as the
-/// server loop does. Records the id of every action request it served. Runs
+/// runtime does. Records the id of every action request it served. Runs
 /// until cancelled.
-async fn child_peer(net: &mut NetworkActor, child: &mut Manager, served: &mut Vec<TxnId>) {
+async fn child_peer(net: &mut NetworkActor, child: &mut TestNode, served: &mut Vec<TxnId>) {
     loop {
         let (reply_to, response) = match net.event_rx.try_recv() {
             Ok(NetworkEvent::MessageReceived {
@@ -230,22 +195,26 @@ async fn child_peer(net: &mut NetworkActor, child: &mut Manager, served: &mut Ve
                     },
                 ..
             }) => {
-                let svc = child.interner.insert(&service);
-                let local: Vec<ActionStmt> = stmts
-                    .into_iter()
-                    .map(|s| codec::decode_action_stmt(s, &mut child.interner).expect("decodable"))
-                    .collect();
+                let svc = child.sym(&service);
+                let local: Vec<ActionStmt> = child.with(|m| {
+                    stmts
+                        .into_iter()
+                        .map(|s| codec::decode_action_stmt(s, &mut m.interner).expect("decodable"))
+                        .collect()
+                });
                 let tid = txn_id.expect("a composed action carries the shared transaction id");
                 served.push(tid.clone());
                 let outcome = child
                     .execute_action_participant(svc, &local, &[], tid.clone())
                     .await;
                 let (history, writes) = if outcome.is_ok() {
-                    let (history, writes) = child.transaction_history(&child.pending_txns[&tid]);
-                    (
-                        codec::encode_clock(&history, &child.interner),
-                        codec::encode_sources(&writes, &child.interner),
-                    )
+                    child.with(|m| {
+                        let (history, writes) = m.transaction_history(&m.txns[&tid].txn);
+                        (
+                            codec::encode_clock(&history, &m.interner),
+                            codec::encode_sources(&writes, &m.interner),
+                        )
+                    })
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -292,13 +261,13 @@ async fn child_peer(net: &mut NetworkActor, child: &mut Manager, served: &mut Ve
 /// member. The first attempt runs the composed action (the child buffers
 /// `cv = 2`) and then parks. When the lock frees the action is re-dispatched
 /// from its first statement. Re-sending the composed action under the same
-/// transaction id would have the child resume the same `pending_txns` entry,
+/// transaction id would have the child resume the same `txns` entry,
 /// read its own buffered `2` and buffer `3`, with no error anywhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_parked_action_applies_its_composed_child_action_exactly_once() {
     let mut s = Setup::new().await;
     let stmts = vec![s.bump(), s.touch_guard()];
-    let tid = TxnId::new(s.mid.node_id);
+    let tid = s.mid.with(|m| TxnId::new(m.node_id));
 
     s.run_until_parked(&stmts, &tid).await;
     assert_eq!(s.served.len(), 1, "the composed action ran once so far");
@@ -334,7 +303,7 @@ async fn test_a_parked_action_applies_its_composed_child_action_exactly_once() {
 async fn test_a_parked_action_replays_every_composed_action_it_completed() {
     let mut s = Setup::new().await;
     let stmts = vec![s.bump(), s.bump(), s.touch_guard()];
-    let tid = TxnId::new(s.mid.node_id);
+    let tid = s.mid.with(|m| TxnId::new(m.node_id));
 
     s.run_until_parked(&stmts, &tid).await;
     assert_eq!(
@@ -363,7 +332,7 @@ async fn test_a_parked_action_replays_every_composed_action_it_completed() {
 async fn test_a_second_composed_action_under_the_same_transaction_still_dispatches() {
     let mut s = Setup::new().await;
     let stmts = vec![s.bump()];
-    let tid = TxnId::new(s.mid.node_id);
+    let tid = s.mid.with(|m| TxnId::new(m.node_id));
 
     // Nothing is contended here: both actions run straight through
     for _ in 0..2 {
@@ -385,7 +354,7 @@ async fn test_a_second_composed_action_under_the_same_transaction_still_dispatch
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_replay_that_dispatches_a_different_action_to_the_same_target_fails() {
     let mut s = Setup::new().await;
-    let tid = TxnId::new(s.mid.node_id);
+    let tid = s.mid.with(|m| TxnId::new(m.node_id));
     s.run_until_parked(&[s.bump(), s.touch_guard()], &tid).await;
 
     s.release_guard();
@@ -399,7 +368,7 @@ async fn test_a_replay_that_dispatches_a_different_action_to_the_same_target_fai
         other => panic!("a diverging replay must fail the transaction, got: {other:?}"),
     }
     assert_eq!(s.served.len(), 1, "the diverging action must not be sent");
-    assert!(!s.mid.pending_txns.contains_key(&tid));
+    assert!(!s.mid.with(|m| m.txns.contains_key(&tid)));
     assert_eq!(s.child_cv(&tid), 1, "the child was told to abort");
 }
 
@@ -408,7 +377,7 @@ async fn test_a_replay_that_dispatches_a_different_action_to_the_same_target_fai
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_replay_that_dispatches_to_a_different_target_fails() {
     let mut s = Setup::new().await;
-    let tid = TxnId::new(s.mid.node_id);
+    let tid = s.mid.with(|m| TxnId::new(m.node_id));
     s.run_until_parked(&[s.bump(), s.touch_guard()], &tid).await;
 
     s.release_guard();
@@ -428,7 +397,7 @@ async fn test_a_replay_that_dispatches_to_a_different_target_fails() {
         other => panic!("a diverging replay must fail the transaction, got: {other:?}"),
     }
     assert_eq!(s.served.len(), 1, "the diverging action must not be sent");
-    assert!(!s.mid.pending_txns.contains_key(&tid));
+    assert!(!s.mid.with(|m| m.txns.contains_key(&tid)));
     assert_eq!(s.child_cv(&tid), 1, "the child was told to abort");
 }
 
@@ -442,7 +411,7 @@ async fn test_a_replay_that_dispatches_to_a_different_target_fails() {
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_replay_that_skips_a_recorded_dispatch_fails() {
     let mut s = Setup::new().await;
-    let tid = TxnId::new(s.mid.node_id);
+    let tid = s.mid.with(|m| TxnId::new(m.node_id));
     s.run_action(&[s.bump()], &tid)
         .await
         .expect("an uncontended composed action must succeed");
@@ -458,6 +427,6 @@ async fn test_a_replay_that_skips_a_recorded_dispatch_fails() {
         ),
         other => panic!("a replay that skips a recorded dispatch must fail, got: {other:?}"),
     }
-    assert!(!s.mid.pending_txns.contains_key(&tid));
+    assert!(!s.mid.with(|m| m.txns.contains_key(&tid)));
     assert_eq!(s.child_cv(&tid), 1, "the child was told to abort");
 }

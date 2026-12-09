@@ -311,8 +311,8 @@ A table is a var that holds a list of records (#298). Its type, the table
 type, is a list of records with the declared schema, which is how the type
 checker already represents it. `table t { n: int, };` declares a var of that
 type that starts empty, and `table t { … } = e;` gives it an initializer like
-any var's. `insert e into t` is a write that appends a row, `map`, `fold` and
-`select` are reads, and a table has Sources like any var.
+any var's. `insert e into t` is a write that appends a row, `map` and `fold`
+are reads, and a table has Sources like any var.
 
 So a table step in an update is a var step, with no rules of its own:
 
@@ -324,7 +324,7 @@ So a table step in an update is a var step, with no rules of its own:
   block: bind the old rows with a `let` before the re-declaration, then
   `insert` them after it.
 - **A schema change is a type change.** Retained code that uses the old
-  columns (`fold`, `select`, `map` bodies, field access, and `insert` in
+  columns (`fold`, `map` bodies, field access, and `insert` in
   retained actions, including action values stored in vars) is checked
   against the new schema, and the open requirement on values from old
   versions applies ("Relation to the formal semantics").
@@ -334,7 +334,7 @@ So a table step in an update is a var step, with no rules of its own:
   a table that becomes a def loses its writers, including `insert`.
 
 #298 makes the language match this: today, name resolution treats a table as
-a separate kind of member, so `insert`, `map`, `fold` and `select` accept
+a separate kind of member, so `insert`, `map` and `fold` accept
 only a declared table, and a table declaration has no initializer. Table steps
 in updates depend on that change.
 

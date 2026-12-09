@@ -4,7 +4,9 @@ use crate::net::{Address, ServiceNetId};
 use crate::runtime::ast::Value;
 use crate::runtime::interner::Symbol;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Mutex;
 use web_time::{SystemTime, UNIX_EPOCH};
 
@@ -306,13 +308,11 @@ impl BufferedWrite {
     }
 }
 
-/// Per-transaction state represented by `Transaction`
+/// Per-transaction state held inside a `TxnEntry` in `Manager::txns`.
 ///
-/// Owned by the code executing a transaction and passed around
-/// during execution rather than stored on the `Manager`
-///
-/// A single `Manager` may eventually run multiple transactions
-/// concurrently, so transaction state must not live on the `Manager`
+/// Multiple transactions may live concurrently in `Manager::txns`, keyed by
+/// `TxnId`, and executions reference their transaction by `TxnId` rather than
+/// taking it out of the table.
 #[derive(Debug)]
 pub struct Transaction {
     /// Globally unique transaction identifier
@@ -397,6 +397,120 @@ impl Transaction {
             composed_seq: 0,
             computing: Vec::new(),
         }
+    }
+}
+
+/// Lifecycle state of an entry in `Manager::txns`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxnState {
+    /// Active: either executing (`active_execs > 0`) or an idle participant
+    /// holding its writes and locks until `Commit` or `Abort` (`active_execs == 0`).
+    Active,
+    /// Committing: local writes are being installed and participants committed.
+    /// Late `Abort`s do not doom or roll back a committing transaction.
+    Committing,
+    /// Aborted: doomed while running, or actively forwarding aborts.
+    /// Rejects new lock requests and prevents commit or parking.
+    Aborted,
+}
+
+/// One entry in `Manager::txns`, combining the transaction's state, buffered
+/// work, and active-execution counter.
+#[derive(Debug)]
+pub struct TxnEntry {
+    pub txn: Transaction,
+    pub state: TxnState,
+    /// Number of active executions currently operating on this transaction on
+    /// this node (including nested `LockRequest`s and abort forwarding).
+    active_execs: Rc<Cell<usize>>,
+    /// Locks that a completed lock request found already held and reported
+    /// as granted. A request still waiting may have acquired one of them;
+    /// if it then fails, it must leave them for the transaction's owner.
+    pub(crate) adopted: HashSet<WaitKey>,
+    /// Set before copying the commit recipients. No lock callback may add
+    /// reservations or participants after that boundary, even if its owner
+    /// is still executing while it waits for commit acknowledgements.
+    pub(crate) participants_frozen: bool,
+}
+
+impl TxnEntry {
+    pub fn new(txn: Transaction) -> Self {
+        Self {
+            txn,
+            state: TxnState::Active,
+            active_execs: Rc::default(),
+            adopted: HashSet::new(),
+            participants_frozen: false,
+        }
+    }
+
+    /// Number of executions still alive on this node, including abort forwarding.
+    pub fn active_execs(&self) -> usize {
+        self.active_execs.get()
+    }
+
+    /// Whether new reads, actions and updates may join.
+    pub fn accepts_work(&self) -> bool {
+        self.state == TxnState::Active
+    }
+
+    /// Whether a lock request may join: while active, or while its owner
+    /// still forwards work under this ID, before freezing the commit recipients.
+    /// Forwarded updates can re-lock their inputs during that phase. An idle
+    /// participant's commit and an aborted transaction admit no lock requests.
+    pub fn accepts_locks(&self) -> bool {
+        self.accepts_work()
+            || (self.state == TxnState::Committing
+                && !self.participants_frozen
+                && self.active_execs() > 0)
+    }
+
+    /// Whether an execution is running before commit, or forwarding aborts.
+    /// Read-backs into it are rejected until #213 PR 4c.
+    pub fn is_executing(&self) -> bool {
+        self.active_execs() > 0 && self.state != TxnState::Committing
+    }
+
+    /// Whether a peer's `Abort` can discard it now: nothing executes on it
+    /// and its commit has not started.
+    pub fn can_abort(&self) -> bool {
+        self.active_execs() == 0 && self.state != TxnState::Committing
+    }
+
+    /// Whether a peer's `Commit` can apply it now: nothing executes on it
+    /// and no decision has been made.
+    pub fn can_commit(&self) -> bool {
+        self.active_execs() == 0 && self.state == TxnState::Active
+    }
+
+    pub(crate) fn enter(&self) -> TxnExecution {
+        let nested = self.active_execs() > 0;
+        self.active_execs.set(self.active_execs() + 1);
+        TxnExecution {
+            active_execs: self.active_execs.clone(),
+            nested,
+        }
+    }
+}
+
+/// Registers an execution until completion or cancellation. The guard owns
+/// no transaction data and never borrows the manager on drop.
+/// Locks and participants remain in the table for explicit cleanup.
+#[must_use = "keep the execution guard alive until the operation finishes"]
+pub(crate) struct TxnExecution {
+    active_execs: Rc<Cell<usize>>,
+    nested: bool,
+}
+
+impl TxnExecution {
+    pub(crate) fn is_nested(&self) -> bool {
+        self.nested
+    }
+}
+
+impl Drop for TxnExecution {
+    fn drop(&mut self) {
+        self.active_execs.set(self.active_execs.get() - 1);
     }
 }
 

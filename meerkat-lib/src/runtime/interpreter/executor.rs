@@ -2,7 +2,7 @@ use super::evaluator::{eval, EvalContext, EvalError};
 use super::located::located_action;
 use crate::ast::{ActionStmt, Value};
 use crate::runtime::interner::Symbol;
-use crate::runtime::txn::Transaction;
+use crate::runtime::txn::TxnId;
 use crate::runtime::Manager;
 
 /// The effect produced by executing a single statement using `ExecuteEffect`
@@ -30,11 +30,11 @@ pub async fn execute_seq(
     env: &mut Vec<(Symbol, Value)>,
     manager: &mut Manager,
     service_name: Symbol,
-    txn: &mut Transaction,
+    tid: &TxnId,
 ) -> Result<(), EvalError> {
     for stmt in stmts {
         if let ExecuteEffect::Binding(name, val) =
-            execute(stmt, env, manager, service_name, txn).await?
+            execute(stmt, env, manager, service_name, tid).await?
         {
             env.push((name, val));
         }
@@ -44,43 +44,30 @@ pub async fn execute_seq(
 
 // async_recursion adds a bare #[must_use] to a fn that returns a boxed Future.
 #[allow(clippy::double_must_use)]
-#[async_recursion::async_recursion]
+#[async_recursion::async_recursion(?Send)]
 pub async fn execute(
     stmt: &ActionStmt,
     env: &[(Symbol, Value)],
     manager: &mut Manager,
     service_name: Symbol,
-    txn: &mut Transaction,
+    tid: &TxnId,
 ) -> Result<ExecuteEffect, EvalError> {
+    let mut ctx = EvalContext {
+        manager,
+        service_name,
+        txn: Some(tid),
+    };
     match stmt {
         ActionStmt::Assign { name, expr } => {
-            let value = eval(
-                expr,
-                env,
-                &mut EvalContext {
-                    manager,
-                    service_name,
-                    txn: Some(txn),
-                },
-            )
-            .await?;
-            manager.assign(service_name, *name, value, txn)?;
+            let value = eval(expr, env, &mut ctx).await?;
+            ctx.manager.assign(service_name, *name, value, tid)?;
             Ok(ExecuteEffect::None)
         }
         ActionStmt::Do(expr) | ActionStmt::DoAt { expr, .. } => {
             let val = if let ActionStmt::DoAt { service, .. } = stmt {
-                located_action(*service, expr, env, manager, txn).await?
+                located_action(*service, expr, env, ctx.manager, tid).await?
             } else {
-                eval(
-                    expr,
-                    env,
-                    &mut EvalContext {
-                        manager,
-                        service_name,
-                        txn: Some(txn),
-                    },
-                )
-                .await?
+                eval(expr, env, &mut ctx).await?
             };
             match val {
                 Value::ActionClosure {
@@ -94,17 +81,17 @@ pub async fn execute(
                     // For remote, we ship to the owning node using the address
                     // embedded in the `ServiceNetId`, so it runs even if not
                     // imported into this scope
-                    match manager.service_name_for_net_id(&service_net_id) {
+                    match ctx.manager.service_name_for_net_id(&service_net_id) {
                         Some(svc_name) => {
                             let mut exec_env = closure_env;
-                            execute_seq(&stmts, &mut exec_env, manager, svc_name, txn).await?;
+                            execute_seq(&stmts, &mut exec_env, ctx.manager, svc_name, tid).await?;
                         }
                         None => {
                             // Ship to its owning node under the shared
                             // transaction; the remote node executes
                             // and holds until our `commit` or `abort`
-                            manager
-                                .remote_action(&service_net_id, stmts, closure_env, Some(txn))
+                            ctx.manager
+                                .remote_action(&service_net_id, stmts, closure_env, Some(tid))
                                 .await?;
                         }
                     }
@@ -114,16 +101,7 @@ pub async fn execute(
             }
         }
         ActionStmt::Assert(expr, text) => {
-            let val = eval(
-                expr,
-                env,
-                &mut EvalContext {
-                    manager,
-                    service_name,
-                    txn: Some(txn),
-                },
-            )
-            .await?;
+            let val = eval(expr, env, &mut ctx).await?;
             match val {
                 Value::Bool { val: true } => Ok(ExecuteEffect::None),
                 Value::Bool { val: false } => Err(EvalError::AssertionError(text.clone())),
@@ -140,51 +118,25 @@ pub async fn execute(
             }
         }
         ActionStmt::Let { name, ty: _, expr } => {
-            let val = eval(
-                expr,
-                env,
-                &mut EvalContext {
-                    manager,
-                    service_name,
-                    txn: Some(txn),
-                },
-            )
-            .await?;
+            let val = eval(expr, env, &mut ctx).await?;
             Ok(ExecuteEffect::Binding(*name, val))
         }
         ActionStmt::Expr(expr) => {
-            let val = eval(
-                expr,
-                env,
-                &mut EvalContext {
-                    manager,
-                    service_name,
-                    txn: Some(txn),
-                },
-            )
-            .await?;
+            let val = eval(expr, env, &mut ctx).await?;
             Ok(ExecuteEffect::ExprValue(val))
         }
         ActionStmt::Insert { row, table_name } => {
-            let row_val = eval(
-                row,
-                env,
-                &mut EvalContext {
-                    manager,
-                    service_name,
-                    txn: Some(txn),
-                },
-            )
-            .await?;
-            let names = manager
+            let row_val = eval(row, env, &mut ctx).await?;
+            let names = ctx
+                .manager
                 .table_field_names(service_name, *table_name)
                 .unwrap_or_default();
             let record = row_to_record(row_val, &names)?;
-            manager.append_table_row(
+            ctx.manager.append_table_row(
                 service_name,
                 *table_name,
                 Value::Record { fields: record },
-                txn,
+                tid,
             )?;
             Ok(ExecuteEffect::None)
         }
@@ -193,17 +145,8 @@ pub async fn execute(
             iterable,
             body,
         } => {
-            let iterable_val = eval(
-                iterable,
-                env,
-                &mut EvalContext {
-                    manager,
-                    service_name,
-                    txn: Some(txn),
-                },
-            )
-            .await?;
-            let elements: Box<dyn Iterator<Item = Value> + Send> = match iterable_val {
+            let iterable_val = eval(iterable, env, &mut ctx).await?;
+            let elements: Box<dyn Iterator<Item = Value>> = match iterable_val {
                 Value::List { vals } => Box::new(vals.into_iter()),
                 Value::Range { start, end } => {
                     Box::new((start..end).map(|v| Value::Int { val: v }))
@@ -219,7 +162,7 @@ pub async fn execute(
             for elem in elements {
                 loop_env.truncate(base_len);
                 loop_env.push((*var, elem));
-                execute_seq(body, &mut loop_env, manager, service_name, txn).await?;
+                execute_seq(body, &mut loop_env, ctx.manager, service_name, tid).await?;
             }
             Ok(ExecuteEffect::None)
         }

@@ -8,14 +8,15 @@
 use meerkat_lib::net::ast::NetValue;
 use meerkat_lib::net::{
     Address, ClockEntry, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply,
-    NodeType, ServiceNetId,
+    ServiceNetId,
 };
 use meerkat_lib::runtime::{
     ast::{ActionStmt, Expr, Stmt, Value},
-    interpreter::{eval, EvalContext},
+    interpreter::EvalError,
     limits::MAX_PENDING_UPDATES_PER_PEER,
     parser::parse_string,
-    txn::{Transaction as LockTxn, TxnId, VarLock},
+    testing::{listening, TestNode},
+    txn::{TxnId, VarLock},
     update::Transaction,
     Interner, Manager, Node, Symbol,
 };
@@ -31,38 +32,30 @@ fn set_int(name: Symbol, n: i32) -> ActionStmt {
     }
 }
 
-/// Helper function to create an initialized test `Manager` instance
+/// Helper function to create an initialized test node
 ///
 /// Builds a default running environment containing service `s1` with
 /// initial state `var x = 10` and `pub def y = (x * 2)`
 ///
-/// Args:
-///     `interner` (`&mut Interner`): String interner reference
-///
 /// Returns:
-///     `meerkat_lib::runtime::Manager`: Ready test `Manager` instance
-async fn setup_test_manager(interner: &mut Interner) -> meerkat_lib::runtime::Manager {
-    let initial_code = "
+///     `TestNode`: Ready test node
+async fn setup_test_node() -> TestNode {
+    TestNode::new(
+        "
         service s1 {
             var x = 10;
             pub def y = (x * 2);
         }
-    ";
+    ",
+    )
+    .await
+}
 
-    let initial_ast = parse_string(initial_code, interner).unwrap();
-    let mut node = Node::new();
-    node.interner = interner.clone();
-    node.unified_ast = initial_ast;
-    node.static_checks().unwrap();
-
-    let local_ast = node.unified_ast.clone();
-    let manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .unwrap();
-
-    *interner = manager.interner.clone();
-    manager
+/// Parse `code` on `node` and apply it as a code update, waiting for the
+/// first values of what it introduces
+async fn update_service_code(node: &mut TestNode, code: &str) -> Result<(), EvalError> {
+    let ast = node.with(|m| parse_string(code, &mut m.interner).unwrap());
+    node.poll_update(&mut Transaction::new(ast)).await
 }
 
 /// Verify Step 1: Malformed update syntax is rejected during parsing
@@ -93,33 +86,27 @@ async fn test_step1_receive_and_limits_syntax_error() {
 ///     `()`
 #[tokio::test]
 async fn test_step2_locking_conflict() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
+    let [s1_sym, x_sym] = node.syms(["s1", "x"]);
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-
-    let lock_txn_id = TxnId::new(manager.node_id);
-    if let Some(service) = manager.services.get_mut(&s1_sym) {
-        if let Some(var_state) = service.vars.get_mut(&x_sym) {
-            var_state.lock = VarLock::WriteLocked(lock_txn_id);
+    node.with(|m| {
+        let lock_txn_id = TxnId::new(m.node_id);
+        if let Some(service) = m.services.get_mut(&s1_sym) {
+            if let Some(var_state) = service.vars.get_mut(&x_sym) {
+                var_state.lock = VarLock::WriteLocked(lock_txn_id);
+            }
         }
-    }
+    });
 
     let update_code = "
         update s1 {
             var x = 99;
         }
     ";
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, update_code).await;
     assert!(poll_res.is_err());
 
-    let service = manager.services.get(&s1_sym).unwrap();
-    let var_state = service.vars.get(&x_sym).unwrap();
-    assert_eq!(var_state.value, Value::Int { val: 10 });
+    assert_eq!(node.stored_value(s1_sym, x_sym), Value::Int { val: 10 });
 }
 
 /// Verify Step 3: Non-existent target service update rejection
@@ -131,27 +118,18 @@ async fn test_step2_locking_conflict() {
 ///     `()`
 #[tokio::test]
 async fn test_step3_nonexistent_service_rejection() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
 
     let invalid_update_code = "
         update nonexistent_service {
             var x = 99;
         }
     ";
-    let update_ast = parse_string(invalid_update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, invalid_update_code).await;
     assert!(poll_res.is_err());
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-    let service = manager.services.get(&s1_sym).unwrap();
-    assert_eq!(
-        service.vars.get(&x_sym).unwrap().value,
-        Value::Int { val: 10 }
-    );
+    let [s1_sym, x_sym] = node.syms(["s1", "x"]);
+    assert_eq!(node.stored_value(s1_sym, x_sym), Value::Int { val: 10 });
 }
 
 /// Verify Step 4 & 5: Static validation rejection untaints state
@@ -163,27 +141,18 @@ async fn test_step3_nonexistent_service_rejection() {
 ///     `()`
 #[tokio::test]
 async fn test_step4_and_5_static_validation_rejection() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
 
     let ill_typed_update_code = "
         update s1 {
             var x = \"string_value_instead_of_int\";
         }
     ";
-    let update_ast = parse_string(ill_typed_update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, ill_typed_update_code).await;
     assert!(poll_res.is_err());
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-    let service = manager.services.get(&s1_sym).unwrap();
-    assert_eq!(
-        service.vars.get(&x_sym).unwrap().value,
-        Value::Int { val: 10 }
-    );
+    let [s1_sym, x_sym] = node.syms(["s1", "x"]);
+    assert_eq!(node.stored_value(s1_sym, x_sym), Value::Int { val: 10 });
 }
 
 /// Verify Step 6: Old-state evaluation constraint failure aborts
@@ -195,27 +164,18 @@ async fn test_step4_and_5_static_validation_rejection() {
 ///     `()`
 #[tokio::test]
 async fn test_step6_old_state_evaluation_failure() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
 
     let eval_fail_update_code = "
         update s1 {
             var x = (1 / 0);
         }
     ";
-    let update_ast = parse_string(eval_fail_update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, eval_fail_update_code).await;
     assert!(poll_res.is_err());
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-    let service = manager.services.get(&s1_sym).unwrap();
-    assert_eq!(
-        service.vars.get(&x_sym).unwrap().value,
-        Value::Int { val: 10 }
-    );
+    let [s1_sym, x_sym] = node.syms(["s1", "x"]);
+    assert_eq!(node.stored_value(s1_sym, x_sym), Value::Int { val: 10 });
 }
 
 /// Verify Step 8 & 9: Successful update commit and def propagation
@@ -227,40 +187,21 @@ async fn test_step6_old_state_evaluation_failure() {
 ///     `()`
 #[tokio::test]
 async fn test_step8_and_9_success_and_propagation() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
 
     let update_code = "
         update s1 {
             var x = 42;
         }
     ";
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, update_code).await;
     assert!(poll_res.is_ok());
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-    let y_sym = manager.interner.insert("y");
+    let [s1_sym, x_sym, y_sym] = node.syms(["s1", "x", "y"]);
+    assert_eq!(node.stored_value(s1_sym, x_sym), Value::Int { val: 42 });
 
-    let service = manager.services.get(&s1_sym).unwrap();
-    assert_eq!(
-        service.vars.get(&x_sym).unwrap().value,
-        Value::Int { val: 42 }
-    );
-
-    let y_expr = service.defs.get(&y_sym).cloned().unwrap();
-    let env: Vec<(meerkat_lib::runtime::Symbol, Value)> = Vec::new();
-    let mut eval_txn = LockTxn::new(TxnId::new(manager.node_id));
-    let mut ctx = EvalContext {
-        manager: &mut manager,
-        service_name: s1_sym,
-        txn: Some(&mut eval_txn),
-    };
-
-    let y_val = eval(&y_expr, &env, &mut ctx).await.unwrap();
+    let y_expr = node.with(|m| m.services[&s1_sym].defs.get(&y_sym).cloned().unwrap());
+    let y_val = node.eval(s1_sym, &y_expr, &[]).await.unwrap();
     assert_eq!(y_val, Value::Int { val: 84 });
 }
 
@@ -273,27 +214,18 @@ async fn test_step8_and_9_success_and_propagation() {
 ///     `()`
 #[tokio::test]
 async fn test_type_change_incompatible_rejection() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
 
     let incompatible_update_code = "
         update s1 {
             var x = \"hello\";
         }
     ";
-    let update_ast = parse_string(incompatible_update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, incompatible_update_code).await;
     assert!(poll_res.is_err());
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-    let service = manager.services.get(&s1_sym).unwrap();
-    assert_eq!(
-        service.vars.get(&x_sym).unwrap().value,
-        Value::Int { val: 10 }
-    );
+    let [s1_sym, x_sym] = node.syms(["s1", "x"]);
+    assert_eq!(node.stored_value(s1_sym, x_sym), Value::Int { val: 10 });
 }
 
 /// Verify valid type shift when dependent expressions are compatible
@@ -305,25 +237,13 @@ async fn test_type_change_incompatible_rejection() {
 ///     `()`
 #[tokio::test]
 async fn test_type_change_valid_shift() {
-    let mut interner = Interner::new();
     let initial_code = "
         service s1 {
             var x = 10;
             pub def label = \"initial\";
         }
     ";
-
-    let initial_ast = parse_string(initial_code, &mut interner).unwrap();
-    let mut node = Node::new();
-    node.interner = interner.clone();
-    node.unified_ast = initial_ast;
-    node.static_checks().unwrap();
-
-    let local_ast = node.unified_ast.clone();
-    let mut manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .unwrap();
+    let mut node = TestNode::new(initial_code).await;
 
     let update_code = "
         update s1 {
@@ -331,34 +251,19 @@ async fn test_type_change_valid_shift() {
             pub def label = x;
         }
     ";
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, update_code).await;
     assert!(poll_res.is_ok());
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-    let label_sym = manager.interner.insert("label");
-
-    let service = manager.services.get(&s1_sym).unwrap();
+    let [s1_sym, x_sym, label_sym] = node.syms(["s1", "x", "label"]);
     assert_eq!(
-        service.vars.get(&x_sym).unwrap().value,
+        node.stored_value(s1_sym, x_sym),
         Value::String {
             val: "migrated".to_string()
         }
     );
 
-    let label_expr = service.defs.get(&label_sym).cloned().unwrap();
-    let env: Vec<(meerkat_lib::runtime::Symbol, Value)> = Vec::new();
-    let mut eval_txn = LockTxn::new(TxnId::new(manager.node_id));
-    let mut ctx = EvalContext {
-        manager: &mut manager,
-        service_name: s1_sym,
-        txn: Some(&mut eval_txn),
-    };
-
-    let label_val = eval(&label_expr, &env, &mut ctx).await.unwrap();
+    let label_expr = node.with(|m| m.services[&s1_sym].defs.get(&label_sym).cloned().unwrap());
+    let label_val = node.eval(s1_sym, &label_expr, &[]).await.unwrap();
     assert_eq!(
         label_val,
         Value::String {
@@ -376,25 +281,19 @@ async fn test_type_change_valid_shift() {
 ///     `()`
 #[tokio::test]
 async fn test_update_supports_introducing_new_field() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
 
     let add_field_update_code = "
         update s1 {
             var is_celsius = true;
         }
     ";
-    let update_ast = parse_string(add_field_update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, add_field_update_code).await;
     assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
 
-    let s1_sym = manager.interner.insert("s1");
-    let is_celsius_sym = manager.interner.insert("is_celsius");
-    let service = manager.services.get(&s1_sym).unwrap();
+    let [s1_sym, is_celsius_sym] = node.syms(["s1", "is_celsius"]);
     assert_eq!(
-        service.vars.get(&is_celsius_sym).unwrap().value,
+        node.stored_value(s1_sym, is_celsius_sym),
         Value::Bool { val: true }
     );
 }
@@ -408,50 +307,25 @@ async fn test_update_supports_introducing_new_field() {
 ///     `()`
 #[tokio::test]
 async fn test_update_rejects_removing_existing_field() {
-    let mut interner = Interner::new();
     let initial_code = "
         service s1 {
             var x = 10;
             var y = 20;
         }
     ";
-
-    let initial_ast = parse_string(initial_code, &mut interner).unwrap();
-    let mut node = Node::new();
-    node.interner = interner.clone();
-    node.unified_ast = initial_ast;
-    node.static_checks().unwrap();
-
-    let local_ast = node.unified_ast.clone();
-    let mut manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .unwrap();
+    let mut node = TestNode::new(initial_code).await;
 
     let update_code = "
         update s1 {
             var x = 99;
         }
     ";
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, update_code).await;
     assert!(poll_res.is_ok());
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-    let y_sym = manager.interner.insert("y");
-
-    let service = manager.services.get(&s1_sym).unwrap();
-    assert_eq!(
-        service.vars.get(&x_sym).unwrap().value,
-        Value::Int { val: 99 }
-    );
-    assert_eq!(
-        service.vars.get(&y_sym).unwrap().value,
-        Value::Int { val: 20 }
-    );
+    let [s1_sym, x_sym, y_sym] = node.syms(["s1", "x", "y"]);
+    assert_eq!(node.stored_value(s1_sym, x_sym), Value::Int { val: 99 });
+    assert_eq!(node.stored_value(s1_sym, y_sym), Value::Int { val: 20 });
 }
 
 /// Verify introducing a new field fails when whole-service lock is held
@@ -463,27 +337,23 @@ async fn test_update_rejects_removing_existing_field() {
 ///     `()`
 #[tokio::test]
 async fn test_update_new_field_conflict_service_lock_rejection() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
 
-    let s1_sym = manager.interner.insert("s1");
+    let s1_sym = node.sym("s1");
     let holder_txn = TxnId::new(999);
-    manager.acquire_service_lock(s1_sym, &holder_txn).unwrap();
+    node.with(|m| m.acquire_service_lock(s1_sym, &holder_txn))
+        .unwrap();
 
     let update_code = "
         update s1 {
             var new_field = 42;
         }
     ";
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, update_code).await;
     assert!(poll_res.is_err());
 
-    let new_field_sym = manager.interner.insert("new_field");
-    let service = manager.services.get(&s1_sym).unwrap();
-    assert!(!service.vars.contains_key(&new_field_sym));
+    let new_field_sym = node.sym("new_field");
+    node.with(|m| assert!(!m.services[&s1_sym].vars.contains_key(&new_field_sym)));
 }
 
 /// Verify introducing multiple new variables and reactive defs in update
@@ -495,8 +365,7 @@ async fn test_update_new_field_conflict_service_lock_rejection() {
 ///     `()`
 #[tokio::test]
 async fn test_update_multiple_new_fields_and_reactive_defs_success() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
 
     let update_code = "
         update s1 {
@@ -505,28 +374,14 @@ async fn test_update_multiple_new_fields_and_reactive_defs_success() {
             pub def sum = new_a + new_b;
         }
     ";
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = update_service_code(&mut node, update_code).await;
     assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
 
-    let s1_sym = manager.interner.insert("s1");
-    let new_a_sym = manager.interner.insert("new_a");
-    let new_b_sym = manager.interner.insert("new_b");
-    let sum_sym = manager.interner.insert("sum");
+    let [s1_sym, new_a_sym, new_b_sym, sum_sym] = node.syms(["s1", "new_a", "new_b", "sum"]);
+    assert_eq!(node.stored_value(s1_sym, new_a_sym), Value::Int { val: 10 });
+    assert_eq!(node.stored_value(s1_sym, new_b_sym), Value::Int { val: 20 });
 
-    let service = manager.services.get(&s1_sym).unwrap();
-    assert_eq!(
-        service.vars.get(&new_a_sym).unwrap().value,
-        Value::Int { val: 10 }
-    );
-    assert_eq!(
-        service.vars.get(&new_b_sym).unwrap().value,
-        Value::Int { val: 20 }
-    );
-
-    let sum_val = manager.lookup(sum_sym, s1_sym, None).await.unwrap();
+    let sum_val = node.lookup(sum_sym, s1_sym, None).await.unwrap();
     assert_eq!(sum_val, Value::Int { val: 30 });
 }
 
@@ -534,7 +389,6 @@ async fn test_update_multiple_new_fields_and_reactive_defs_success() {
 /// applies all updates atomically
 #[tokio::test]
 async fn test_atomic_block_multiple_services_update() {
-    let mut interner = Interner::new();
     let initial_code = "
         service s1 {
             var x = 10;
@@ -543,17 +397,7 @@ async fn test_atomic_block_multiple_services_update() {
             var y = 20;
         }
     ";
-    let initial_ast = parse_string(initial_code, &mut interner).expect("initial parse failed");
-    let mut node = Node::new();
-    node.interner = interner.clone();
-    node.unified_ast = initial_ast;
-    node.static_checks().expect("static checks failed");
-
-    let local_ast = node.unified_ast.clone();
-    let mut manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .expect("manager startup failed");
+    let mut node = TestNode::new(initial_code).await;
 
     let atomic_code = "
         atomic {
@@ -565,33 +409,32 @@ async fn test_atomic_block_multiple_services_update() {
             }
         }
     ";
-    let ast = parse_string(atomic_code, &mut manager.interner).expect("atomic parse failed");
+    let ast =
+        node.with(|m| parse_string(atomic_code, &mut m.interner).expect("atomic parse failed"));
     assert_eq!(ast.len(), 1);
 
-    if let meerkat_lib::runtime::ast::Stmt::Atomic { updates } = &ast[0] {
+    if let Stmt::Atomic { updates } = &ast[0] {
         let mut txn = Transaction::new(updates.clone());
-        let poll_res = txn.poll(&mut manager).await;
+        let poll_res = node.poll_update(&mut txn).await;
         assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
     } else {
         panic!("expected Stmt::Atomic");
     }
 
-    let s1_sym = manager.interner.insert("s1");
-    let s2_sym = manager.interner.insert("s2");
-    let x_sym = manager.interner.insert("x");
-    let y_sym = manager.interner.insert("y");
+    let [s1_sym, s2_sym, x_sym, y_sym] = node.syms(["s1", "s2", "x", "y"]);
+    node.with(|m| {
+        let s1 = m.services.get(&s1_sym).expect("service s1 missing");
+        assert_eq!(
+            s1.vars.get(&x_sym).expect("var x missing").value,
+            Value::Int { val: 100 }
+        );
 
-    let s1 = manager.services.get(&s1_sym).expect("service s1 missing");
-    assert_eq!(
-        s1.vars.get(&x_sym).expect("var x missing").value,
-        Value::Int { val: 100 }
-    );
-
-    let s2 = manager.services.get(&s2_sym).expect("service s2 missing");
-    assert_eq!(
-        s2.vars.get(&y_sym).expect("var y missing").value,
-        Value::Int { val: 200 }
-    );
+        let s2 = m.services.get(&s2_sym).expect("service s2 missing");
+        assert_eq!(
+            s2.vars.get(&y_sym).expect("var y missing").value,
+            Value::Int { val: 200 }
+        );
+    });
 }
 
 /// Verify that an update introducing a new def correctly re-wires listeners
@@ -601,46 +444,29 @@ async fn test_atomic_block_multiple_services_update() {
 ///     `()`
 #[tokio::test]
 async fn test_update_listener_rewiring_propagation() {
-    let mut interner = Interner::new();
-    let initial_code = "
+    let mut node = node_after_update(
+        "
         service s1 {
             var x = 10;
         }
-    ";
-    let initial_ast = parse_string(initial_code, &mut interner).unwrap();
-    let mut node = Node::new();
-    node.interner = interner.clone();
-    node.unified_ast = initial_ast;
-    node.static_checks().unwrap();
-
-    let local_ast = node.unified_ast.clone();
-    let mut manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .unwrap();
-
-    let update_code = "
+        ",
+        "
         update s1 {
             var x = 10;
             pub def y = (x + 1);
         }
-    ";
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
-    assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
+        ",
+    )
+    .await;
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-    let y_sym = manager.interner.insert("y");
+    let [s1_sym, x_sym, y_sym] = node.syms(["s1", "x", "y"]);
 
     // Assign x = 20 to trigger reactive propagation over newly re-wired listener
-    manager
-        .execute_action(s1_sym, &[set_int(x_sym, 20)])
+    node.execute_action(s1_sym, &[set_int(x_sym, 20)])
         .await
         .unwrap();
 
-    let y_val = manager.lookup(y_sym, s1_sym, None).await.unwrap();
+    let y_val = node.lookup(y_sym, s1_sym, None).await.unwrap();
     assert_eq!(y_val, Value::Int { val: 21 });
 }
 
@@ -650,49 +476,31 @@ async fn test_update_listener_rewiring_propagation() {
 ///     `()`
 #[tokio::test]
 async fn test_update_cross_service_listener_rewiring() {
-    let mut interner = Interner::new();
-    let initial_code = "
+    let mut node = node_after_update(
+        "
         service s1 {
             var x = 10;
         }
         service s2 {
             pub def y = s1.x;
         }
-    ";
-    let initial_ast = parse_string(initial_code, &mut interner).unwrap();
-    let mut node = Node::new();
-    node.interner = interner.clone();
-    node.unified_ast = initial_ast;
-    node.static_checks().unwrap();
-
-    let local_ast = node.unified_ast.clone();
-    let mut manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .unwrap();
-
-    let update_code = "
+        ",
+        "
         update s2 {
             pub def y = (s1.x * 3);
         }
-    ";
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
-    assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
+        ",
+    )
+    .await;
 
-    let s1_sym = manager.interner.insert("s1");
-    let s2_sym = manager.interner.insert("s2");
-    let x_sym = manager.interner.insert("x");
-    let y_sym = manager.interner.insert("y");
+    let [s1_sym, s2_sym, x_sym, y_sym] = node.syms(["s1", "s2", "x", "y"]);
 
     // Assign s1.x = 5 to trigger propagation across services
-    manager
-        .execute_action(s1_sym, &[set_int(x_sym, 5)])
+    node.execute_action(s1_sym, &[set_int(x_sym, 5)])
         .await
         .unwrap();
 
-    let y_val = manager.lookup(y_sym, s2_sym, None).await.unwrap();
+    let y_val = node.lookup(y_sym, s2_sym, None).await.unwrap();
     assert_eq!(y_val, Value::Int { val: 15 });
 }
 
@@ -706,75 +514,40 @@ async fn test_update_cross_service_listener_rewiring() {
 ///     `()`
 #[tokio::test]
 async fn test_update_adds_new_cross_service_listener_edge() {
-    let mut interner = Interner::new();
-    let initial_code = "
+    let mut node = node_after_update(
+        "
         service s1 {
             var x = 100;
         }
         service s2 {
             pub def y = 1;
         }
-    ";
-    let initial_ast = parse_string(initial_code, &mut interner).unwrap();
-    let mut node = Node::new();
-    node.interner = interner.clone();
-    node.unified_ast = initial_ast;
-    node.static_checks().unwrap();
-
-    let local_ast = node.unified_ast.clone();
-    let mut manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .unwrap();
-
-    let update_code = "
+        ",
+        "
         update s2 {
             pub def y = s1.x;
         }
-    ";
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
-    assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
+        ",
+    )
+    .await;
 
-    let s1_sym = manager.interner.insert("s1");
-    let s2_sym = manager.interner.insert("s2");
-    let x_sym = manager.interner.insert("x");
-    let y_sym = manager.interner.insert("y");
+    let [s1_sym, s2_sym, x_sym, y_sym] = node.syms(["s1", "s2", "x", "y"]);
 
     // Assign s1.x = 200 to verify the newly wired cross-service listener triggers
-    manager
-        .execute_action(s1_sym, &[set_int(x_sym, 200)])
+    node.execute_action(s1_sym, &[set_int(x_sym, 200)])
         .await
         .unwrap();
 
-    let y_val = manager.lookup(y_sym, s2_sym, None).await.unwrap();
+    let y_val = node.lookup(y_sym, s2_sym, None).await.unwrap();
     assert_eq!(y_val, Value::Int { val: 200 });
 }
 
-/// Start a manager on `initial_code`, then apply `update_code` to it
-async fn manager_after_update(
-    initial_code: &str,
-    update_code: &str,
-) -> meerkat_lib::runtime::Manager {
-    let mut interner = Interner::new();
-    let initial_ast = parse_string(initial_code, &mut interner).unwrap();
-    let mut node = Node::new();
-    node.interner = interner;
-    node.unified_ast = initial_ast;
-    node.static_checks().unwrap();
-
-    let local_ast = node.unified_ast.clone();
-    let mut manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_ast)
-        .await
-        .unwrap();
-
-    let update_ast = parse_string(update_code, &mut manager.interner).unwrap();
-    let mut txn = Transaction::new(update_ast);
-    let poll_res = txn.poll(&mut manager).await;
+/// Start a node on `initial_code`, then apply `update_code` to it
+async fn node_after_update(initial_code: &str, update_code: &str) -> TestNode {
+    let mut node = TestNode::new(initial_code).await;
+    let poll_res = update_service_code(&mut node, update_code).await;
     assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
-    manager
+    node
 }
 
 /// Verify an update that turns a def into a var stops it listening to the
@@ -786,7 +559,7 @@ async fn manager_after_update(
 /// value
 #[tokio::test]
 async fn test_update_def_to_var_unwires_same_service_listener() {
-    let mut manager = manager_after_update(
+    let mut node = node_after_update(
         "
         service s1 {
             var x = 1;
@@ -801,20 +574,16 @@ async fn test_update_def_to_var_unwires_same_service_listener() {
     )
     .await;
 
-    let s1_sym = manager.interner.insert("s1");
-    let x_sym = manager.interner.insert("x");
-    let d_sym = manager.interner.insert("d");
+    let [s1_sym, x_sym, d_sym] = node.syms(["s1", "x", "d"]);
 
-    manager
-        .execute_action(s1_sym, &[set_int(d_sym, 50)])
+    node.execute_action(s1_sym, &[set_int(d_sym, 50)])
         .await
         .unwrap();
-    manager
-        .execute_action(s1_sym, &[set_int(x_sym, 11)])
+    node.execute_action(s1_sym, &[set_int(x_sym, 11)])
         .await
         .unwrap();
 
-    let d_val = manager.lookup(d_sym, s1_sym, None).await.unwrap();
+    let d_val = node.lookup(d_sym, s1_sym, None).await.unwrap();
     assert_eq!(
         d_val,
         Value::Int { val: 50 },
@@ -826,7 +595,7 @@ async fn test_update_def_to_var_unwires_same_service_listener() {
 /// member the def read in another service
 #[tokio::test]
 async fn test_update_def_to_var_unwires_cross_service_listener() {
-    let mut manager = manager_after_update(
+    let mut node = node_after_update(
         "
         service b {
             var m = 1;
@@ -844,21 +613,16 @@ async fn test_update_def_to_var_unwires_cross_service_listener() {
     )
     .await;
 
-    let a_sym = manager.interner.insert("a");
-    let b_sym = manager.interner.insert("b");
-    let m_sym = manager.interner.insert("m");
-    let d_sym = manager.interner.insert("d");
+    let [a_sym, b_sym, m_sym, d_sym] = node.syms(["a", "b", "m", "d"]);
 
-    manager
-        .execute_action(a_sym, &[set_int(d_sym, 50)])
+    node.execute_action(a_sym, &[set_int(d_sym, 50)])
         .await
         .unwrap();
-    manager
-        .execute_action(b_sym, &[set_int(m_sym, 11)])
+    node.execute_action(b_sym, &[set_int(m_sym, 11)])
         .await
         .unwrap();
 
-    let d_val = manager.lookup(d_sym, a_sym, None).await.unwrap();
+    let d_val = node.lookup(d_sym, a_sym, None).await.unwrap();
     assert_eq!(
         d_val,
         Value::Int { val: 50 },
@@ -877,7 +641,7 @@ async fn test_update_def_to_var_unwires_cross_service_listener() {
 /// def's current graph reads that member (`Manager::accept_delivery`)
 #[tokio::test]
 async fn test_update_def_to_var_ignores_update_from_stale_subscription() {
-    let mut manager = manager_after_update(
+    let mut node = node_after_update(
         "
         service b {
             var m = 1;
@@ -895,39 +659,37 @@ async fn test_update_def_to_var_ignores_update_from_stale_subscription() {
     )
     .await;
 
-    let a_sym = manager.interner.insert("a");
-    let b_sym = manager.interner.insert("b");
-    let mm_sym = manager.interner.insert("mm");
-    let d_sym = manager.interner.insert("d");
+    let [a_sym, b_sym, mm_sym, d_sym] = node.syms(["a", "b", "mm", "d"]);
 
-    assert!(
-        !manager.services[&a_sym].defs.contains_key(&d_sym),
-        "the update must drop the old def expression for `d`"
-    );
+    node.with(|m| {
+        assert!(
+            !m.services[&a_sym].defs.contains_key(&d_sym),
+            "the update must drop the old def expression for `d`"
+        )
+    });
 
-    manager
-        .execute_action(a_sym, &[set_int(d_sym, 50)])
+    node.execute_action(a_sym, &[set_int(d_sym, 50)])
         .await
         .unwrap();
-    let a_id = manager.services[&a_sym].id.clone();
-    let value =
-        meerkat_lib::net::codec::encode_value(&Value::Int { val: 11 }, &manager.interner).unwrap();
-    manager
-        .handle_update(
+    node.with(|m| {
+        let a_id = m.services[&a_sym].id.clone();
+        let value =
+            meerkat_lib::net::codec::encode_value(&Value::Int { val: 11 }, &m.interner).unwrap();
+        m.handle_update(
             a_id,
             d_sym,
             (b_sym, mm_sym),
             value,
             Default::default(),
             None,
-        )
-        .await;
+        );
 
-    assert!(
-        !manager.services[&a_sym].dep_cache.contains_key(&d_sym),
-        "an `Update` for a listener that is no longer a def must be ignored"
-    );
-    let d_val = manager.lookup(d_sym, a_sym, None).await.unwrap();
+        assert!(
+            !m.services[&a_sym].dep_cache.contains_key(&d_sym),
+            "an `Update` for a listener that is no longer a def must be ignored"
+        );
+    });
+    let d_val = node.lookup(d_sym, a_sym, None).await.unwrap();
     assert_eq!(
         d_val,
         Value::Int { val: 50 },
@@ -939,9 +701,9 @@ async fn test_update_def_to_var_ignores_update_from_stale_subscription() {
 #[tokio::test]
 async fn test_update_empty_statements_no_panic() {
     let interner = Interner::new();
-    let mut manager = meerkat_lib::runtime::Manager::new(interner);
+    let mut node = TestNode::from_manager(Manager::new(interner));
     let mut txn = Transaction::new(Vec::new());
-    let poll_res = txn.poll(&mut manager).await;
+    let poll_res = node.poll_update(&mut txn).await;
     assert!(
         poll_res.is_ok(),
         "Empty transaction poll should succeed as no-op"
@@ -954,11 +716,9 @@ async fn test_update_empty_statements_no_panic() {
 /// rolls back due to a failure (e.g. type error).
 #[tokio::test]
 async fn test_integration_create_service_rollback_cleans_ast() {
-    let mut interner = Interner::new();
-    let mut manager = setup_test_manager(&mut interner).await;
+    let mut node = setup_test_node().await;
 
-    let bad_s_sym = manager.interner.insert("bad_service");
-    let x_sym = manager.interner.insert("x");
+    let [bad_s_sym, x_sym] = node.syms(["bad_service", "x"]);
 
     // Construct a declaration that adds an Int and a Bool, which will fail type checking/eval
     let bad_decls = vec![meerkat_lib::runtime::ast::Decl::VarDecl {
@@ -975,40 +735,28 @@ async fn test_integration_create_service_rollback_cleans_ast() {
         },
     }];
 
-    let create_result = manager.create_service(bad_s_sym, bad_decls).await;
+    let create_result = node.create_service(bad_s_sym, bad_decls).await;
     assert!(create_result.is_err(), "Service creation should fail");
 
-    assert!(
-        !manager.unified_ast().iter().any(|s| {
-            if let meerkat_lib::runtime::ast::Stmt::Service { name, .. } = s {
-                *name == bad_s_sym
-            } else {
-                false
-            }
-        }),
-        "Phantom service must not remain in unified_ast after integration rollback"
-    );
+    node.with(|m| {
+        assert!(
+            !m.unified_ast().iter().any(|s| {
+                if let meerkat_lib::runtime::ast::Stmt::Service { name, .. } = s {
+                    *name == bad_s_sym
+                } else {
+                    false
+                }
+            }),
+            "Phantom service must not remain in unified_ast after integration rollback"
+        )
+    });
 }
 
 // Hot updates publish after successful recomputation when the value/clock pair
 // changes or a source-change notification is pending.
-async fn listening_node() -> (NetworkActor, Address) {
-    let mut network = NetworkActor::new(NodeType::Server).await.unwrap();
-    let NetworkReply::ListenSuccess { addr } = network
-        .handle_command(NetworkCommand::Listen {
-            addr: Address::new("/ip4/127.0.0.1/tcp/0"),
-        })
-        .await
-    else {
-        panic!("network must listen");
-    };
-    let address = Address::new(format!("{}/p2p/{}", addr.0, network.local_peer_id()));
-    (network, address)
-}
-
-async fn setup_gate_test_manager() -> (Manager, NetworkActor, Address) {
-    let (network, _) = listening_node().await;
-    let (peer, address) = listening_node().await;
+async fn setup_gate_test_node() -> (TestNode, NetworkActor, Address) {
+    let (network, _) = listening().await;
+    let (peer, address) = listening().await;
     let mut interner = Interner::new();
     let ast = parse_string(
         "service remote {
@@ -1043,27 +791,20 @@ async fn setup_gate_test_manager() -> (Manager, NetworkActor, Address) {
         )
         .await
         .unwrap();
-    (manager, peer, address)
+    (TestNode::from_manager(manager), peer, address)
 }
 
-async fn update_service_code(manager: &mut Manager, code: &str) {
-    let ast = parse_string(code, &mut manager.interner).unwrap();
-    Transaction::new(ast).poll(manager).await.unwrap();
-}
-
-async fn subscribe(manager: &mut Manager, address: &Address) {
-    let local = manager.interner.insert("local");
-    let result = manager.interner.insert("result");
-    let sink = manager.interner.insert("sink");
-    manager
-        .handle_request_updates(
+fn subscribe(node: &mut TestNode, address: &Address) {
+    let [local, result, sink] = node.syms(["local", "result", "sink"]);
+    node.with(|m| {
+        m.handle_request_updates(
             local,
             result,
             ServiceNetId("observer".to_string()),
             sink,
             address.0.clone(),
         )
-        .await;
+    });
 }
 
 async fn next_message(peer: &mut NetworkActor) -> MeerkatMessage {
@@ -1122,47 +863,43 @@ async fn assert_update(
 
 // Message IDs are assigned synchronously when a send is submitted. Markers
 // count sends without depending on packet order or a no-message timeout.
-async fn send_marker(manager: &mut Manager, address: &Address) -> u64 {
-    match manager
-        .network
-        .as_mut()
-        .unwrap()
-        .handle_command(NetworkCommand::SendMessage {
-            addr: address.clone(),
-            msg: MeerkatMessage::Ping {
-                content: "send marker".to_string(),
-            },
-        })
-        .await
-    {
-        NetworkReply::MessageSent { msg_id } => msg_id.0,
-        other => panic!("marker send failed: {other:?}"),
+fn send_marker(node: &mut TestNode, address: &Address) -> u64 {
+    let msg = MeerkatMessage::Ping {
+        content: "send marker".to_string(),
+    };
+    let sent = node.with(|m| {
+        let network = m.network.as_ref().unwrap();
+        network.send_message(address.clone(), msg)
+    });
+    match sent {
+        Ok(msg_id) => msg_id.0,
+        Err(error) => panic!("marker send failed: {error:?}"),
     }
 }
 
 #[tokio::test]
 async fn test_update_waits_for_missing_input_without_publishing() {
-    let (mut manager, mut peer, address) = setup_gate_test_manager().await;
-    subscribe(&mut manager, &address).await;
+    let (mut node, mut peer, address) = setup_gate_test_node().await;
+    subscribe(&mut node, &address);
     assert_update(&mut peer, 2, &[]).await;
-    let [local, result, downstream, remote, current, input] = [
+    let [local, result, downstream, remote, current, input] = node.syms([
         "local",
         "result",
         "downstream",
         "remote",
         "current",
         "input",
-    ]
-    .map(|name| manager.interner.insert(name));
-    let before = send_marker(&mut manager, &address).await;
+    ]);
+    let before = send_marker(&mut node, &address);
 
     update_service_code(
-        &mut manager,
+        &mut node,
         "update local { pub def result = remote.current + 1; }",
     )
-    .await;
+    .await
+    .unwrap();
 
-    let after = send_marker(&mut manager, &address).await;
+    let after = send_marker(&mut node, &address);
     // The only operation send is the subscription to the new remote input.
     // The second marker itself consumes one additional ID.
     assert_eq!(
@@ -1170,25 +907,18 @@ async fn test_update_waits_for_missing_input_without_publishing() {
         2,
         "blocked hot update must not publish its old result"
     );
-    assert_eq!(
-        manager.services[&local].vars[&result].value,
-        Value::Int { val: 2 }
-    );
-    assert!(manager.services[&local].vars[&result]
-        .vector_clock
-        .is_empty());
-    assert_eq!(
-        manager.services[&local].vars[&downstream].value,
-        Value::Int { val: 4 }
-    );
-    assert!(manager.services[&local].vars[&downstream]
-        .vector_clock
-        .is_empty());
-    assert!(!manager.services[&local]
-        .dep_cache
-        .get(&result)
-        .and_then(|cache| cache.get(&(remote, current))?.newest())
-        .is_some_and(|entry| entry.1.is_some()));
+    node.with(|m| {
+        let vars = &m.services[&local].vars;
+        assert_eq!(vars[&result].value, Value::Int { val: 2 });
+        assert!(vars[&result].vector_clock.is_empty());
+        assert_eq!(vars[&downstream].value, Value::Int { val: 4 });
+        assert!(vars[&downstream].vector_clock.is_empty());
+        assert!(!m.services[&local]
+            .dep_cache
+            .get(&result)
+            .and_then(|cache| cache.get(&(remote, current))?.newest())
+            .is_some_and(|entry| entry.1.is_some()));
+    });
 
     let (listener_service, listener_def, reply_to) = loop {
         match next_message(&mut peer).await {
@@ -1227,45 +957,38 @@ async fn test_update_waits_for_missing_input_without_publishing() {
         })
         .await;
     assert!(matches!(reply, NetworkReply::MessageSent { .. }));
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !manager.services[&local]
-            .dep_cache
-            .get(&result)
-            .and_then(|cache| cache.get(&(remote, current))?.newest())
-            .is_some_and(|entry| entry.1.is_some())
-        {
-            manager.dispatch_network_events().await;
-            tokio::task::yield_now().await;
-        }
-    })
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        node.wait_until(|m| {
+            m.services[&local]
+                .dep_cache
+                .get(&result)
+                .and_then(|cache| cache.get(&(remote, current))?.newest())
+                .is_some_and(|entry| entry.1.is_some())
+        }),
+    )
     .await
     .expect("initial input must resume recomputation");
 
     let clock = HashMap::from([((remote, input), 1)]);
-    assert_eq!(
-        manager.services[&local].dep_cache[&result][&(remote, current)]
-            .retained
-            .clone()
-            .unwrap(),
-        (
-            Value::Int { val: 20 },
-            Some(clock.clone()),
-            Some(std::collections::HashSet::from([(remote, input)]))
-        )
-    );
-    assert_eq!(
-        manager.services[&local].vars[&result].value,
-        Value::Int { val: 21 }
-    );
-    assert_eq!(manager.services[&local].vars[&result].vector_clock, clock);
-    assert_eq!(
-        manager.services[&local].vars[&downstream].value,
-        Value::Int { val: 42 }
-    );
-    assert_eq!(
-        manager.services[&local].vars[&downstream].vector_clock,
-        clock
-    );
+    node.with(|m| {
+        assert_eq!(
+            m.services[&local].dep_cache[&result][&(remote, current)]
+                .retained
+                .clone()
+                .unwrap(),
+            (
+                Value::Int { val: 20 },
+                Some(clock.clone()),
+                Some(std::collections::HashSet::from([(remote, input)]))
+            )
+        );
+        let vars = &m.services[&local].vars;
+        assert_eq!(vars[&result].value, Value::Int { val: 21 });
+        assert_eq!(vars[&result].vector_clock, clock);
+        assert_eq!(vars[&downstream].value, Value::Int { val: 42 });
+        assert_eq!(vars[&downstream].vector_clock, clock);
+    });
     assert_update(&mut peer, 21, &[("remote", "input", 1)]).await;
 }
 
@@ -1315,20 +1038,12 @@ async fn request_update(
     .await;
 }
 
-/// Serve what `manager` receives until `peer` gets its next message
-async fn serve_until_received(manager: &mut Manager, peer: &mut NetworkActor) -> MeerkatMessage {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            manager.dispatch_network_events().await;
-            match peer.event_rx.try_recv() {
-                Ok(NetworkEvent::MessageReceived { msg, .. }) => return msg,
-                Ok(NetworkEvent::SendFailed { error, .. }) => panic!("send failed: {error:?}"),
-                _ => tokio::task::yield_now().await,
-            }
-        }
-    })
-    .await
-    .expect("expected message must arrive")
+/// Serve what `node` receives until `peer` gets its next message
+async fn serve_until_received(node: &mut TestNode, peer: &mut NetworkActor) -> MeerkatMessage {
+    tokio::select! {
+        msg = next_message(peer) => msg,
+        _ = node.serve() => unreachable!(),
+    }
 }
 
 /// Whether `msg` subscribes `def` to its input, as applying the update that
@@ -1353,9 +1068,9 @@ fn refuses(msg: &MeerkatMessage, id: u64) -> bool {
 async fn test_update_requests_held_for_first_values_are_limited_per_peer() {
     // `peer` owns `remote`: an applied update sends it the subscription of
     // the def it adds, which stays unanswered
-    let (mut manager, mut peer, address) = setup_gate_test_manager().await;
-    let (mut other, other_address) = listening_node().await;
-    let node = Address::new(manager.local_reply_addr().await);
+    let (mut m, mut peer, address) = setup_gate_test_node().await;
+    let (mut other, other_address) = listening().await;
+    let node = Address::new(m.with(|m| m.local_reply_addr()));
 
     request_update(&mut peer, &address, &node, 0, "held0").await;
     let MeerkatMessage::RequestUpdates {
@@ -1363,26 +1078,26 @@ async fn test_update_requests_held_for_first_values_are_limited_per_peer() {
         listener_def,
         reply_to,
         ..
-    } = serve_until_received(&mut manager, &mut peer).await
+    } = serve_until_received(&mut m, &mut peer).await
     else {
         panic!("an applied update subscribes its new def");
     };
     for id in 1..MAX_PENDING_UPDATES_PER_PEER as u64 {
         let def = format!("held{id}");
         request_update(&mut peer, &address, &node, id, &def).await;
-        let applied = serve_until_received(&mut manager, &mut peer).await;
+        let applied = serve_until_received(&mut m, &mut peer).await;
         assert!(subscribes(&applied, &def), "{applied:?}");
     }
 
     request_update(&mut peer, &address, &node, 100, "refused").await;
-    let refused = serve_until_received(&mut manager, &mut peer).await;
+    let refused = serve_until_received(&mut m, &mut peer).await;
     assert!(
         refuses(&refused, 100),
         "the peer has as many updates held as a node holds for one: {refused:?}"
     );
 
     request_update(&mut other, &other_address, &node, 101, "others").await;
-    let applied = serve_until_received(&mut manager, &mut peer).await;
+    let applied = serve_until_received(&mut m, &mut peer).await;
     assert!(
         subscribes(&applied, "others"),
         "another peer's update is applied all the same: {applied:?}"
@@ -1403,7 +1118,7 @@ async fn test_update_requests_held_for_first_values_are_limited_per_peer() {
         sources: Some(vec![("remote".into(), "input".into())]),
     };
     send(&mut peer, &Address::new(reply_to), input).await;
-    let answered = serve_until_received(&mut manager, &mut peer).await;
+    let answered = serve_until_received(&mut m, &mut peer).await;
     assert!(
         matches!(
             answered,
@@ -1415,7 +1130,7 @@ async fn test_update_requests_held_for_first_values_are_limited_per_peer() {
         "an update is answered once its def has a value: {answered:?}"
     );
     request_update(&mut peer, &address, &node, 102, "again").await;
-    let applied = serve_until_received(&mut manager, &mut peer).await;
+    let applied = serve_until_received(&mut m, &mut peer).await;
     assert!(
         subscribes(&applied, "again"),
         "with one answered, the peer's next update is applied: {applied:?}"
@@ -1437,19 +1152,21 @@ async fn received<T>(peer: &mut NetworkActor, select: impl Fn(MeerkatMessage) ->
 /// effect
 #[tokio::test]
 async fn test_update_being_applied_counts_toward_the_peer_limit() {
-    let (mut manager, mut peer, address) = setup_gate_test_manager().await;
-    let node = Address::new(manager.local_reply_addr().await);
+    let (mut m, mut peer, address) = setup_gate_test_node().await;
+    let node = Address::new(m.with(|m| m.local_reply_addr()));
     // A second service, which the locks of an update to `local` do not cover
-    let spare = parse_string("service spare { var z = 0; }", &mut manager.interner).unwrap();
-    manager.run_declaration(&spare[0]).await.unwrap();
-    let [local, spare, held, late] =
-        ["local", "spare", "held", "late"].map(|name| manager.interner.insert(name));
+    let spare = m.with(|m| parse_string("service spare { var z = 0; }", &mut m.interner).unwrap());
+    let Stmt::Service { name, decls } = spare[0].clone() else {
+        panic!("expected a service")
+    };
+    m.create_service(name, decls).await.unwrap();
+    let [local, spare, held, late] = m.syms(["local", "spare", "held", "late"]);
 
     // The peer is one update short of the limit
     for id in 1..MAX_PENDING_UPDATES_PER_PEER as u64 {
         let def = format!("held{id}");
         request_update(&mut peer, &address, &node, id, &def).await;
-        let applied = serve_until_received(&mut manager, &mut peer).await;
+        let applied = serve_until_received(&mut m, &mut peer).await;
         assert!(subscribes(&applied, &def), "{applied:?}");
     }
 
@@ -1508,12 +1225,7 @@ async fn test_update_being_applied_counts_toward_the_peer_limit() {
         send(&mut peer, &Address::new(reply_to), committed).await;
         outcome
     };
-    let serve = async {
-        while !manager.services[&local].defs.contains_key(&held) {
-            manager.dispatch_network_events().await;
-            tokio::task::yield_now().await;
-        }
-    };
+    let serve = m.wait_until(|m| m.services[&local].defs.contains_key(&held));
     let exchange = async { tokio::join!(participant, serve) };
     let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), exchange)
         .await
@@ -1523,77 +1235,61 @@ async fn test_update_being_applied_counts_toward_the_peer_limit() {
         refuses(&outcome, 101),
         "with the update being applied, the peer is at the limit: {outcome:?}"
     );
-    assert!(!manager.services[&spare].defs.contains_key(&late));
+    m.with(|m| assert!(!m.services[&spare].defs.contains_key(&late)));
 }
 
 #[tokio::test]
 async fn test_update_propagates_unchanged_value_with_new_clock() {
-    let (mut manager, mut peer, address) = setup_gate_test_manager().await;
-    subscribe(&mut manager, &address).await;
+    let (mut node, mut peer, address) = setup_gate_test_node().await;
+    subscribe(&mut node, &address);
     assert_update(&mut peer, 2, &[]).await;
-    let [local, result, downstream, y] =
-        ["local", "result", "downstream", "y"].map(|name| manager.interner.insert(name));
-    manager
-        .execute_action(
-            local,
-            &[ActionStmt::Assign {
-                name: y,
-                expr: Expr::Literal {
-                    val: Value::Int { val: 1 },
-                },
-            }],
-        )
+    let [local, result, downstream, y] = node.syms(["local", "result", "downstream", "y"]);
+    node.execute_action(local, &[set_int(y, 1)]).await.unwrap();
+    let clock = HashMap::from([((local, y), 1)]);
+    node.with(|m| {
+        let vars = &m.services[&local].vars;
+        assert_eq!(vars[&y].vector_clock, clock);
+        assert!(vars[&result].vector_clock.is_empty());
+    });
+    let before = send_marker(&mut node, &address);
+
+    update_service_code(&mut node, "update local { pub def result = y + 1; }")
         .await
         .unwrap();
-    let clock = HashMap::from([((local, y), 1)]);
-    assert_eq!(manager.services[&local].vars[&y].vector_clock, clock);
-    assert!(manager.services[&local].vars[&result]
-        .vector_clock
-        .is_empty());
-    let before = send_marker(&mut manager, &address).await;
 
-    update_service_code(&mut manager, "update local { pub def result = y + 1; }").await;
-
-    let after = send_marker(&mut manager, &address).await;
+    let after = send_marker(&mut node, &address);
     assert_eq!(
         after - before,
         2,
         "clock-only change must publish one result Update"
     );
-    assert_eq!(
-        manager.services[&local].vars[&result].value,
-        Value::Int { val: 2 }
-    );
-    assert_eq!(manager.services[&local].vars[&result].vector_clock, clock);
-    assert_eq!(
-        manager.services[&local].vars[&downstream].value,
-        Value::Int { val: 4 }
-    );
-    assert_eq!(
-        manager.services[&local].vars[&downstream].vector_clock,
-        clock
-    );
+    node.with(|m| {
+        let vars = &m.services[&local].vars;
+        assert_eq!(vars[&result].value, Value::Int { val: 2 });
+        assert_eq!(vars[&result].vector_clock, clock);
+        assert_eq!(vars[&downstream].value, Value::Int { val: 4 });
+        assert_eq!(vars[&downstream].vector_clock, clock);
+    });
     assert_update(&mut peer, 2, &[("local", "y", 1)]).await;
 }
 
 #[tokio::test]
 async fn test_update_unchanged_result_still_initializes_subscription() {
-    let (mut manager, mut peer, address) = setup_gate_test_manager().await;
-    let local = manager.interner.insert("local");
-    let result = manager.interner.insert("result");
+    let (mut node, mut peer, address) = setup_gate_test_node().await;
+    let [local, result] = node.syms(["local", "result"]);
 
-    update_service_code(&mut manager, "update local { pub def result = x + 1; }").await;
+    update_service_code(&mut node, "update local { pub def result = x + 1; }")
+        .await
+        .unwrap();
 
-    assert_eq!(
-        manager.services[&local].vars[&result].value,
-        Value::Int { val: 2 }
-    );
-    assert!(manager.services[&local].vars[&result]
-        .vector_clock
-        .is_empty());
-    let before = send_marker(&mut manager, &address).await;
-    subscribe(&mut manager, &address).await;
-    let after = send_marker(&mut manager, &address).await;
+    node.with(|m| {
+        let vars = &m.services[&local].vars;
+        assert_eq!(vars[&result].value, Value::Int { val: 2 });
+        assert!(vars[&result].vector_clock.is_empty());
+    });
+    let before = send_marker(&mut node, &address);
+    subscribe(&mut node, &address);
+    let after = send_marker(&mut node, &address);
     assert_eq!(
         after - before,
         2,

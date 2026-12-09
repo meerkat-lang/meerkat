@@ -7,7 +7,7 @@ use crate::ast::{ActionStmt, Expr, Value};
 use crate::net::ServiceNetId;
 use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::Symbol;
-use crate::runtime::txn::Transaction;
+use crate::runtime::txn::TxnId;
 use crate::runtime::Manager;
 use std::collections::HashSet;
 
@@ -23,7 +23,7 @@ pub(super) async fn located_action(
     expr: &Expr,
     env: &[(Symbol, Value)],
     manager: &mut Manager,
-    txn: &mut Transaction,
+    tid: &TxnId,
 ) -> Result<Value, EvalError> {
     let mut names: Vec<Symbol> = free_var(expr, &HashSet::new()).into_iter().collect();
     names.sort();
@@ -40,7 +40,7 @@ pub(super) async fn located_action(
         closure_env.push((name, value.clone()));
     }
     let mut operand = expr.clone();
-    rewrite(&mut operand, manager, txn).await?;
+    rewrite(&mut operand, manager, tid).await?;
     Ok(Value::ActionClosure {
         stmts: vec![ActionStmt::Do(operand)],
         env: closure_env,
@@ -68,12 +68,8 @@ fn service_id(manager: &mut Manager, service: Symbol) -> Result<ServiceNetId, Ev
 
 /// Put the value of each member of a service of this node in place of `a.x`,
 /// and name every other service by its identity
-#[async_recursion::async_recursion]
-async fn rewrite(
-    expr: &mut Expr,
-    manager: &mut Manager,
-    txn: &mut Transaction,
-) -> Result<(), EvalError> {
+#[async_recursion::async_recursion(?Send)]
+async fn rewrite(expr: &mut Expr, manager: &mut Manager, tid: &TxnId) -> Result<(), EvalError> {
     if let Expr::ServiceAccess { service, member }
     | Expr::MemberAccess {
         service_name: service,
@@ -82,7 +78,7 @@ async fn rewrite(
     {
         let local = manager.resolve_service_ref(*service);
         if manager.services.contains_key(&local) {
-            let val = manager.lookup(*member, local, Some(txn)).await?;
+            let val = manager.lookup(*member, local, Some(tid)).await?;
             *expr = Expr::Literal { val };
         } else if let Ok(id) = service_id(manager, *service) {
             // Code that was not name-resolved writes a field of a record the
@@ -95,7 +91,7 @@ async fn rewrite(
         name_located(stmts, manager)?;
     }
     for child in expr.children_mut() {
-        rewrite(child, manager, txn).await?;
+        rewrite(child, manager, tid).await?;
     }
     Ok(())
 }
@@ -121,7 +117,7 @@ fn name_located(stmts: &mut [ActionStmt], manager: &mut Manager) -> Result<(), E
 mod tests {
     use super::*;
     use crate::runtime::parser::parse_string;
-    use crate::runtime::txn::TxnId;
+    use crate::runtime::txn::{Transaction, TxnEntry};
     use crate::runtime::{ast::Stmt, Interner};
 
     const NODE: &str =
@@ -158,8 +154,10 @@ mod tests {
         let Some(Stmt::ActionStmt(ActionStmt::DoAt { service, expr })) = stmts.first() else {
             panic!("expected a located do");
         };
-        let mut txn = Transaction::new(TxnId::new(manager.node_id));
-        let action = located_action(*service, expr, &[], manager, &mut txn)
+        let tid = TxnId::new(manager.node_id);
+        let txn = TxnEntry::new(Transaction::new(tid.clone()));
+        manager.txns.insert(tid.clone(), txn);
+        let action = located_action(*service, expr, &[], manager, &tid)
             .await
             .expect("builds");
         let Value::ActionClosure {

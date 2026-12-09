@@ -37,6 +37,11 @@ pub enum ActionStmt {
     },
     Expr(Expr),
     Do(Expr),
+    /// `@service do expr`: `do expr` runs as an action whose home is `service`
+    DoAt {
+        service: Symbol,
+        expr: Expr,
+    },
     /// An `assert` statement to check invariants
     ///
     /// The `String` parameter captures the exact raw source
@@ -287,6 +292,60 @@ impl Expr {
             } => vec![where_clause, body],
         }
     }
+
+    /// `children`, mutably
+    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Expr::Literal { .. }
+            | Expr::Variable { .. }
+            | Expr::MemberAccess { .. }
+            | Expr::FieldAccess { .. }
+            | Expr::ServiceAccess { .. } => Vec::new(),
+            Expr::KeyVal { value: expr, .. }
+            | Expr::Unop { expr, .. }
+            | Expr::Func { body: expr, .. } => vec![expr],
+            Expr::Binop { expr1, expr2, .. }
+            | Expr::Range {
+                start: expr1,
+                end: expr2,
+            }
+            | Expr::Fold {
+                operation: expr1,
+                identity: expr2,
+                ..
+            }
+            | Expr::Map {
+                where_clause: expr1,
+                body: expr2,
+                ..
+            } => vec![expr1, expr2],
+            Expr::If { cond, expr1, expr2 } => vec![cond, expr1, expr2],
+            Expr::Call { func, args } => std::iter::once(func.as_mut()).chain(args).collect(),
+            Expr::Tuple { val } | Expr::List(val) | Expr::Table { records: val, .. } => {
+                val.iter_mut().collect()
+            }
+            Expr::Html(template) => template.embedded_exprs_mut().collect(),
+            Expr::Action(stmts) => stmts.iter_mut().flat_map(ActionStmt::exprs_mut).collect(),
+        }
+    }
+
+    /// The error for a write inside the operand of `@service do`
+    pub const LOCATED_WRITE_ERROR: &'static str =
+        "an assignment or insert cannot appear inside the operand of `@service do`";
+
+    /// Whether the expression contains an assignment or an `insert`, at any
+    /// depth: in an action literal, a function body or a loop body
+    pub fn contains_write(&self) -> bool {
+        fn writes(stmts: &[ActionStmt]) -> bool {
+            stmts.iter().any(|stmt| match stmt {
+                ActionStmt::Assign { .. } | ActionStmt::Insert { .. } => true,
+                ActionStmt::For { body, .. } => writes(body),
+                _ => false,
+            })
+        }
+        matches!(self, Expr::Action(stmts) if writes(stmts))
+            || self.children().into_iter().any(Expr::contains_write)
+    }
 }
 
 impl ActionStmt {
@@ -297,11 +356,28 @@ impl ActionStmt {
             ActionStmt::Let { expr, .. }
             | ActionStmt::Expr(expr)
             | ActionStmt::Do(expr)
+            | ActionStmt::DoAt { expr, .. }
             | ActionStmt::Assert(expr, _)
             | ActionStmt::Assign { expr, .. }
             | ActionStmt::Insert { row: expr, .. } => vec![expr],
             ActionStmt::For { iterable, body, .. } => std::iter::once(iterable)
                 .chain(body.iter().flat_map(ActionStmt::exprs))
+                .collect(),
+        }
+    }
+
+    /// `exprs`, mutably
+    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            ActionStmt::Let { expr, .. }
+            | ActionStmt::Expr(expr)
+            | ActionStmt::Do(expr)
+            | ActionStmt::DoAt { expr, .. }
+            | ActionStmt::Assert(expr, _)
+            | ActionStmt::Assign { expr, .. }
+            | ActionStmt::Insert { row: expr, .. } => vec![expr],
+            ActionStmt::For { iterable, body, .. } => std::iter::once(iterable)
+                .chain(body.iter_mut().flat_map(ActionStmt::exprs_mut))
                 .collect(),
         }
     }
@@ -659,6 +735,7 @@ impl Display for ActionStmt {
             }
             ActionStmt::Expr(expr) => write!(f, "{}", expr),
             ActionStmt::Do(expr) => write!(f, "do {}", expr),
+            ActionStmt::DoAt { service, expr } => write!(f, "@{:?} do {}", service, expr),
             ActionStmt::Assert(expr, _) => write!(f, "assert {}", expr),
             ActionStmt::Assign { name, expr } => write!(f, "{:?} = {}", name, expr),
             ActionStmt::Insert { row, table_name } => {

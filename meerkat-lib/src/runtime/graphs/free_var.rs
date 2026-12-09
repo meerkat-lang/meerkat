@@ -91,6 +91,7 @@ fn collect_free_vars_action_stmt(
     match stmt {
         ActionStmt::Assign { expr, .. }
         | ActionStmt::Do(expr)
+        | ActionStmt::DoAt { expr, .. }
         | ActionStmt::Assert(expr, _)
         | ActionStmt::Let { expr, .. }
         | ActionStmt::Expr(expr) => {
@@ -257,6 +258,7 @@ fn cross_service_deps_in_action_stmt(
         ActionStmt::Let { expr, .. } => cross_service_deps(expr, services),
         ActionStmt::Expr(expr) => cross_service_deps(expr, services),
         ActionStmt::Do(expr) => cross_service_deps(expr, services),
+        ActionStmt::DoAt { expr, .. } => cross_service_deps(expr, services),
         ActionStmt::Assert(expr, _) => cross_service_deps(expr, services),
         ActionStmt::Assign { expr, .. } => cross_service_deps(expr, services),
         ActionStmt::Insert { row, .. } => cross_service_deps(row, services),

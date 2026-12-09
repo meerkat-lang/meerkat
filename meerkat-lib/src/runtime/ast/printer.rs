@@ -202,6 +202,10 @@ impl<'a> AstPrinter<'a> {
                 println!("Do:");
                 self.print_expr(expr, indent + 1);
             }
+            ActionStmt::DoAt { service, expr } => {
+                println!("DoAt: {{ service: {} }}", self.format_symbol(*service));
+                self.print_expr(expr, indent + 1);
+            }
             ActionStmt::Assert(expr, text) => {
                 println!("Assert: {{ text: {:?} }}", text);
                 self.print_expr(expr, indent + 1);

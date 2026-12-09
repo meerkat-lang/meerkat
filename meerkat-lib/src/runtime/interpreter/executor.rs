@@ -1,4 +1,5 @@
 use super::evaluator::{eval, EvalContext, EvalError};
+use super::located::located_action;
 use crate::ast::{ActionStmt, Value};
 use crate::runtime::interner::Symbol;
 use crate::runtime::txn::TxnId;
@@ -62,8 +63,12 @@ pub async fn execute(
             ctx.manager.assign(service_name, *name, value, tid)?;
             Ok(ExecuteEffect::None)
         }
-        ActionStmt::Do(expr) => {
-            let val = eval(expr, env, &mut ctx).await?;
+        ActionStmt::Do(expr) | ActionStmt::DoAt { expr, .. } => {
+            let val = if let ActionStmt::DoAt { service, .. } = stmt {
+                located_action(*service, expr, env, ctx.manager, tid).await?
+            } else {
+                eval(expr, env, &mut ctx).await?
+            };
             match val {
                 Value::ActionClosure {
                     stmts,

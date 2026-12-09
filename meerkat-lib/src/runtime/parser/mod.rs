@@ -39,7 +39,9 @@ fn build_validated_lex_stream(src: &str) -> Result<Vec<(usize, lex::Token<'_>, u
     let mut lex_stream = Vec::new();
     for (t, span) in lex::Token::lexer(src).spanned() {
         match t {
-            lex::Token::Ident(name) if name.len() > MAX_IDENTIFIER_LENGTH => {
+            lex::Token::Ident(name) | lex::Token::AtIdent(name)
+                if name.len() > MAX_IDENTIFIER_LENGTH =>
+            {
                 return Err(format!(
                     "Parse error: identifier exceeds maximum length of {} characters",
                     MAX_IDENTIFIER_LENGTH
@@ -101,7 +103,9 @@ pub fn parse_repl(input: &str, interner: &mut Interner) -> ReplParseResult {
     let mut lex_stream = Vec::new();
     for (t, span) in lex::Token::lexer(input).spanned() {
         match t {
-            lex::Token::Ident(name) if name.len() > MAX_IDENTIFIER_LENGTH => {
+            lex::Token::Ident(name) | lex::Token::AtIdent(name)
+                if name.len() > MAX_IDENTIFIER_LENGTH =>
+            {
                 return ReplParseResult::Error(format!(
                     "Parse error: identifier exceeds maximum length of {} characters",
                     MAX_IDENTIFIER_LENGTH

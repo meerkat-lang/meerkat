@@ -551,6 +551,14 @@ impl<'a, 'b> Context<'a, 'b> {
                 self.infer(expr, env, 1)?;
                 Ok(())
             }
+            ActionStmt::DoAt { expr, .. } => {
+                // Inside the operand a bare name is a local. A member of a
+                // service is written with its service, `a.x`
+                let service = self.current_service.take();
+                let ty = self.infer(expr, env, 1);
+                self.current_service = service;
+                ty.map(|_| ())
+            }
             ActionStmt::Do(expr) => {
                 self.infer(expr, env, 1)?;
                 Ok(())

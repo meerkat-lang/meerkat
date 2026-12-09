@@ -1397,9 +1397,13 @@ pub fn decode_action_stmt(stmt: NetActionStmt, interner: &mut Interner) -> Resul
         NetActionStmt::Do(expr) => Ok(ActionStmt::Do(decode_expr(expr, interner)?)),
         NetActionStmt::DoAt { service, expr } => {
             validate_service_ref(&service)?;
+            let expr = decode_expr(expr, interner)?;
+            if expr.contains_write() {
+                return Err(Error::LimitExceeded(Expr::LOCATED_WRITE_ERROR.to_string()));
+            }
             Ok(ActionStmt::DoAt {
                 service: interner.insert_service(&service),
-                expr: decode_expr(expr, interner)?,
+                expr,
             })
         }
         NetActionStmt::Assert(expr, text) => {

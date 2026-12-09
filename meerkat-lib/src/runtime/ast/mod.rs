@@ -329,6 +329,10 @@ impl Expr {
         }
     }
 
+    /// The error for a write inside the operand of `@service do`
+    pub const LOCATED_WRITE_ERROR: &'static str =
+        "an assignment or insert cannot appear inside the operand of `@service do`";
+
     /// Whether the expression contains an assignment or an `insert`, at any
     /// depth: in an action literal, a function body or a loop body
     pub fn contains_write(&self) -> bool {

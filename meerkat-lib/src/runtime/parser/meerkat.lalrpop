@@ -121,8 +121,7 @@ ActionStmt: ActionStmt = {
     },
     <s:"@ident"> "do" <e: Expr> ";" =>? {
         if e.contains_write() {
-            let error = "an assignment or insert cannot appear inside the operand of `@service do`";
-            Err(ParseError::User { error: error.to_string() })
+            Err(ParseError::User { error: Expr::LOCATED_WRITE_ERROR.to_string() })
         } else {
             Ok(ActionStmt::DoAt { service: interner.insert(s), expr: e })
         }

@@ -142,8 +142,19 @@ fn a_write_inside_the_operand_is_a_parse_error() {
 }
 
 #[tokio::test]
-async fn an_unknown_service_is_an_error_when_the_statement_runs() {
+async fn an_unknown_service_is_a_static_error() {
     let err = run(&program("@nosuch do b.inc;", ""))
+        .await
+        .expect_err("`nosuch` is not a service");
+    assert!(
+        err.starts_with("static:") && err.contains("nosuch"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_service_in_unchecked_code_is_a_run_time_error() {
+    let err = run_blocks(&program("@nosuch do b.inc;", ""), false)
         .await
         .expect_err("`nosuch` is not a service");
     assert!(err.starts_with("run:") && err.contains("nosuch"), "{err}");
@@ -153,12 +164,18 @@ async fn an_unknown_service_is_an_error_when_the_statement_runs() {
 async fn an_unknown_service_in_a_nested_located_do_is_an_error() {
     // The nested statement is on the branch that is not taken. It is still
     // refused: sent by name, `nosuch` could mean a service at the target
-    let err = run(&program(
+    let code = program(
         "@b do (if 1 == 2 then action { @nosuch do b.inc; } else b.inc);",
         "",
-    ))
-    .await
-    .expect_err("`nosuch` is not a service");
+    );
+    let err = run(&code).await.expect_err("`nosuch` is not a service");
+    assert!(
+        err.starts_with("static:") && err.contains("nosuch"),
+        "{err}"
+    );
+    let err = run_blocks(&code, false)
+        .await
+        .expect_err("`nosuch` is not a service");
     assert!(err.starts_with("run:") && err.contains("nosuch"), "{err}");
 }
 
@@ -301,6 +318,29 @@ async fn a_located_do_typed_at_the_repl_runs() {
 }
 
 #[tokio::test]
+async fn a_field_of_a_local_record_works_at_the_repl() {
+    // REPL input is not name-resolved, so `r.f` looks like a member of a
+    // service named `r`
+    let (mut manager, _) = start(B).await.unwrap();
+    let typed = parse_string(
+        "let r = {f: 1}; @b do (if r.f == 1 then b.inc else b.dec); assert(b.hits == 1);",
+        &mut manager.interner,
+    )
+    .expect("valid syntax");
+    let mut env = Vec::new();
+    let mut clock = VClock::new();
+    for stmt in &typed {
+        let Stmt::ActionStmt(stmt) = stmt else {
+            panic!("expected a statement");
+        };
+        manager
+            .execute_statement(Symbol::empty(), stmt, &mut env, &mut clock)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn an_operand_that_is_not_an_action_is_an_error() {
     let err = run(&program("@b do 3;", ""))
         .await
@@ -309,11 +349,24 @@ async fn an_operand_that_is_not_an_action_is_an_error() {
 }
 
 #[tokio::test]
-async fn an_action_literal_in_the_operand_reads_the_callers_value() {
+async fn an_action_literal_in_the_operand_reads_the_callers_member_when_it_runs() {
     // The literal is built on `b`, which declares an `x` of its own
     run(&program("@b do action { assert(a.x == 7); };", ""))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn an_action_literal_sees_a_write_made_before_it_reads() {
+    // `b.chain` runs `a.bump` first, so the literal's `a.x` is 8. A value
+    // put into the code when the statement was built would be 7
+    run(
+        "service a { var x = 7; pub def bump = action { x = x + 1; }; }
+         service b { pub def chain = action { do a.bump; }; }
+         @test(a) { @b do action { do b.chain; assert(a.x == 8); }; }",
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -392,6 +445,19 @@ fn a_service_named_by_its_identity_survives_the_wire() {
             "{bad:?} is not a service identity"
         );
     }
+    // The parser is not the only check: a write in the operand is refused
+    // when the statement arrives from a peer
+    let writes = parse_string("do action { x = 1; };", &mut interner).expect("parses");
+    let [Stmt::ActionStmt(ActionStmt::Do(operand))] = &writes[..] else {
+        panic!("expected a do");
+    };
+    let located = ActionStmt::DoAt {
+        service: interner.insert("b"),
+        expr: operand.clone(),
+    };
+    let wire = encode_action_stmt(&located, &interner).expect("encodes");
+    assert!(decode_action_stmt(wire, &mut interner).is_err());
+
     // A long name from a peer that is not an identity is refused, not interned
     let mut wire = encode_action_stmt(&stmt, &interner).expect("encodes");
     let NetActionStmt::DoAt { service, .. } = &mut wire else {

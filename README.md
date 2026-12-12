@@ -57,6 +57,12 @@ cargo run -- -f meerkat/tests/test_client.mkt -i <Service URL>           # (in t
 To watch a remote value, define a local `def` that reads it and watch that def.
 A watch expression that reads a remote service, directly or through a function it calls, is refused for now (#317).
 
+### When one input falls behind
+
+A `def` first tries to match incoming updates, then keeps up to 1,024 unmatched updates per input. If an input exceeds this limit, the oldest unmatched update on that input is discarded. The first discard logs a warning. Further warnings for that input are suppressed until its queue empties.
+
+The last consistent value stays readable. For example, if `a` and `b` depend on the same source and `a` delivers versions 1 through 1,025 first, version 1 is lost. When `b` delivers version 1, the `def` waits. Version 2 can still match and publication resumes. If one input keeps falling outside the window, the result can stay stale indefinitely.
+
 ## Contributing
 
 We use [`pre-commit`](https://pre-commit.com/) to ensure code quality.

@@ -3,7 +3,7 @@
 #
 #   demos/lecture/run-servers.sh            # localhost (laptop-only fallback)
 #   demos/lecture/run-servers.sh --vm       # on the cloud VM: listen on all interfaces
-#   demos/lecture/run-servers.sh --stop     # stop everything this script started
+#   demos/lecture/run-servers.sh --stop     # stop the servers this script started
 #
 # On the VM, copy the printed urls.env to the laptop, then: source urls.env
 # Identity keys in demos/lecture/keys/ keep the Peer IDs stable across restarts,
@@ -22,7 +22,6 @@ if [[ "${1:-}" == "--stop" ]]; then
         xargs -r kill < "$LOG/pids" 2>/dev/null || true
         rm -f "$LOG/pids"
     fi
-    ps -eo pid,args | grep "[h]ttp.server 8000" | awk '{print $1}' | xargs -r kill || true
     echo "stopped; remaining meerkat processes:"; ps -C meerkat -o pid,args || true
     exit 0
 fi
@@ -38,6 +37,8 @@ if ps -C meerkat -o pid= >/dev/null; then
 fi
 : > "$LOG/pids"
 : > "$LOG/urls.env"
+# Until every server is up, a failure or Ctrl+C stops the ones already started
+trap 'xargs -r kill < "$LOG/pids" 2>/dev/null || true; rm -f "$LOG/pids" "$LOG/urls.env"' EXIT
 
 # start NAME PORT FILE [extra args...]: start a server, wait for its Service URL lines.
 start() {
@@ -79,6 +80,7 @@ start dash  9240 demos/demo-2/server.mkt
 
 # demo-2 defines its own inverter/home; keep them distinct from D6's.
 sed -i -E "/9240/ s/export (INVERTER|HOMESVC|BATTERY)=/export DASH_\1=/; s/DASH_HOMESVC/DASH_HOME/" "$LOG/urls.env"
+trap - EXIT
 
 echo
 echo "URLs written to $LOG/urls.env:"

@@ -132,7 +132,9 @@ mk -f demos/lecture/update/good_update.mkt -i $INVERTER -i $HOMESVC
 ## D7: web front end
 
 ```bash
-(cd meerkat-wasm/www && python3 -m http.server 8000) &
+# terminal C (leave running; Ctrl+C after the demo)
+(cd meerkat-wasm/www && python3 -m http.server 8000)
+# terminal B
 echo "http://localhost:8000/?addr=$DASH_WS&path=dashboard.mkt"   # open this in the browser
 mk -f demos/demo-2/controller.mkt -i $DASH_INVERTER -i $DASH_BATTERY -i $DASH_HOME
 ```
@@ -152,12 +154,13 @@ Terminal A: `backlog_min` goes 0 → 3 → 13 → 43, and `long_night` flips to 
 
 ## Cleanup
 
-`--stop` stops the Meerkat servers this script started, and the D7 web server on port 8000. It only affects the machine you run it on, so with the VM setup run it on both machines:
+On the machine running the servers (the VM, or the laptop for the localhost fallback):
 
 ```bash
-demos/lecture/run-servers.sh --stop   # on the VM: the Meerkat servers
-demos/lecture/run-servers.sh --stop   # on the laptop: the D7 web server
-ps -C meerkat -o pid,args             # should be empty on both
+demos/lecture/run-servers.sh --stop   # the Meerkat servers this script started
+ps -C meerkat -o pid,args             # should be empty
 ```
 
-Stop any watchers still running in laptop terminals with Ctrl+C.
+Stop the D7 web server and any watchers still running in laptop terminals with Ctrl+C.
+
+If `run-servers.sh` fails or is interrupted while starting the servers, it stops the ones it had already started, so you can fix the problem and run it again.

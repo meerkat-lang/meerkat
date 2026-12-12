@@ -18,12 +18,14 @@ use crate::net::{
 };
 use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::limits::{
-    FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_PENDING_UPDATES_PER_PEER, REPLY_TIMEOUT,
+    FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_PENDING_PER_INPUT, MAX_PENDING_UPDATES_PER_PEER,
+    REPLY_TIMEOUT,
 };
 use crate::runtime::txn::{
     BufferedWrite, ComposedCall, Computing, ReadEntry, Sources, Transaction, TxnEntry,
     TxnExecution, TxnId, TxnState, VClock, VarState, WaitKey,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -162,7 +164,11 @@ pub struct InputState {
     pub retained: Option<ReadEntry>,
     /// Deliveries the def has not incorporated, in the owner's publication
     /// order. None is behind `retained` on a dimension its value depends on
-    pub pending: Vec<ReadEntry>,
+    pub pending: VecDeque<ReadEntry>,
+    /// The last pending clock may not cover all earlier ones.
+    crossed: bool,
+    /// The edge has dropped a delivery since its queue last emptied.
+    dropping: bool,
 }
 
 impl InputState {
@@ -170,13 +176,13 @@ impl InputState {
     pub fn seeded(entry: ReadEntry) -> Self {
         InputState {
             retained: Some(entry),
-            pending: Vec::new(),
+            ..Self::default()
         }
     }
 
     /// The newest pair delivered for the input, incorporated or not
     pub fn newest(&self) -> Option<&ReadEntry> {
-        self.pending.last().or(self.retained.as_ref())
+        self.pending.back().or(self.retained.as_ref())
     }
 
     /// Every pair known for the input, oldest first
@@ -207,15 +213,24 @@ impl InputState {
     /// every version known on the edge, since what a caller runs is the
     /// newest code its owner delivered, unless it is behind the newest
     fn offer(&mut self, entry: ReadEntry) -> bool {
-        if self.versions().any(|known| *known == entry) {
+        // A counter beyond the queue's upper bound rules out a repeat
+        // without scanning the backlog on every in-order delivery.
+        let novel = !self.crossed
+            && matches!(
+                (&entry.1, self.pending.back()),
+                (Some(clock), Some((_, Some(last), _))) if !caught_up(clock, last, None)
+            );
+        if self.retained.as_ref() == Some(&entry) || (!novel && self.pending.contains(&entry)) {
             return false;
         }
         if entry.0.is_function() {
             if self.newest().is_some_and(|newest| behind(&entry, newest)) {
                 return false;
             }
-            self.retained = None;
-            self.pending = vec![entry];
+            *self = Self {
+                pending: VecDeque::from([entry]),
+                ..Self::default()
+            };
             return true;
         }
         if self
@@ -232,6 +247,15 @@ impl InputState {
             .iter()
             .rposition(|pending| !strictly_ahead(pending, &entry))
             .map_or(0, |i| i + 1);
+        // An insertion before the end is covered by its successor.
+        if at == self.pending.len() {
+            if let Some((_, last, _)) = self.pending.back() {
+                self.crossed |= !matches!(
+                    (last, &entry.1),
+                    (Some(last), Some(clock)) if caught_up(last, clock, None)
+                );
+            }
+        }
         self.pending.insert(at, entry);
         true
     }
@@ -242,6 +266,22 @@ impl InputState {
         if let Some(entry) = self.pending.drain(..=index).next_back() {
             self.retained = Some(entry);
         }
+        if self.pending.len() < 2 {
+            self.crossed = false;
+        }
+        if self.pending.is_empty() {
+            self.dropping = false;
+        }
+    }
+
+    /// Only the arriving edge can be one over the limit. Report its first
+    /// eviction until the queue drains. Eviction never advances retained.
+    fn trim_pending(&mut self) -> bool {
+        if self.pending.len() <= MAX_PENDING_PER_INPUT {
+            return false;
+        }
+        self.pending.pop_front();
+        !std::mem::replace(&mut self.dropping, true)
     }
 }
 
@@ -288,9 +328,9 @@ fn strictly_ahead((_, later, _): &ReadEntry, (_, earlier, _): &ReadEntry) -> boo
 
 /// One input of an evaluation and the pairs it may select, oldest first: the
 /// state of its edge, or one pair read live, which counts as incorporated
-struct Chain {
+struct Chain<'a> {
     input: (Symbol, Symbol),
-    state: InputState,
+    state: Cow<'a, InputState>,
 }
 
 /// The pairs `selection` picks, one per chain
@@ -1886,7 +1926,7 @@ impl Manager {
         &self,
         (svc, def): (Symbol, Symbol),
         (owner, member): (Symbol, Symbol),
-    ) -> Option<InputState> {
+    ) -> Option<Cow<'_, InputState>> {
         self.ensure_service_visible(owner, None).ok()?;
         let delivered = (owner != svc)
             .then(|| {
@@ -1898,11 +1938,11 @@ impl Manager {
             })
             .flatten();
         match delivered {
-            Some(state) => state.newest().is_some().then(|| state.clone()),
+            Some(state) => state.newest().map(|_| Cow::Borrowed(state)),
             None if self.remote_services.contains_key(&owner) => None,
             None => {
                 let state = self.services.get(&owner)?.vars.get(&member)?;
-                Some(InputState::seeded(state.entry()))
+                Some(Cow::Owned(InputState::seeded(state.entry())))
             }
         }
     }
@@ -1989,26 +2029,6 @@ impl Manager {
         }
     }
 
-    /// Record the selected pairs as what `def` incorporated: a selected
-    /// delivery is retained on its edge and supersedes the deliveries before it
-    fn adopt_batch(&mut self, (svc, def): (Symbol, Symbol), chains: &[Chain], selection: &[usize]) {
-        let Some(service) = self.services.get_mut(&svc) else {
-            return;
-        };
-        for (chain, &i) in chains.iter().zip(selection) {
-            let Some(index) = i.checked_sub(chain.state.incorporated()) else {
-                continue;
-            };
-            if let Some(state) = service
-                .dep_cache
-                .get_mut(&def)
-                .and_then(|cache| cache.get_mut(&chain.input))
-            {
-                state.adopt_pending(index);
-            }
-        }
-    }
-
     /// Evaluate `expr`, the code of `def`, against the least batch of its
     /// static `inputs` at or above the first pending delivery of `root`, or
     /// at or above the incorporated pairs when there is none, and install the
@@ -2059,9 +2079,27 @@ impl Manager {
             .map(|(chain, &i)| (chain.input, chain.state.version(i).0.clone()))
             .collect();
         let result = eval_now(expr, &[], self, svc, Snapshot::Inputs(&values));
-        self.adopt_batch((svc, def), &chains, &selection);
-        let value = result?;
         let (clock, sources) = join_receipts(selected(&chains, &selection));
+        // Release the borrowed queues before consuming the selected deliveries.
+        let adopted: Vec<_> = chains
+            .iter()
+            .zip(selection)
+            .filter_map(|(chain, i)| {
+                Some((chain.input, i.checked_sub(chain.state.incorporated())?))
+            })
+            .collect();
+        if let Some(cache) = self
+            .services
+            .get_mut(&svc)
+            .and_then(|s| s.dep_cache.get_mut(&def))
+        {
+            for (input, index) in adopted {
+                if let Some(state) = cache.get_mut(&input) {
+                    state.adopt_pending(index);
+                }
+            }
+        }
+        let value = result?;
         let sources = sources.filter(|_| !absent);
         Ok(Some(self.install_recomputed(
             (svc, def),
@@ -2647,7 +2685,25 @@ impl Manager {
         entry: ReadEntry,
     ) -> Option<bool> {
         let (svc, new_code) = self.accept_delivery(listener, def, source, entry)?;
-        if self.recompute_from(svc, def, true) {
+        // A late delivery can match immediately even when its queue is full.
+        let changed = self.recompute_from(svc, def, true);
+        if self
+            .services
+            .get_mut(&svc)
+            .and_then(|s| s.dep_cache.get_mut(&def)?.get_mut(&source))
+            .is_some_and(InputState::trim_pending)
+        {
+            log::warn!(
+                "{}.{} dropped the oldest unmatched update from {}.{} (limit {} per input). \
+                 Intermediate results may be skipped until inputs match again",
+                self.interner.get(svc),
+                self.interner.get(def),
+                self.interner.get(source.0),
+                self.interner.get(source.1),
+                MAX_PENDING_PER_INPUT
+            );
+        }
+        if changed {
             self.propagate(svc, def);
         }
         Some(new_code)

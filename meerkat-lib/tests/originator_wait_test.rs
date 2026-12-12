@@ -208,10 +208,10 @@ async fn test_opposite_direction_transfers_complete_under_contention() {
 
     let (mut alice, alice_addr) = TestNode::listening(&account("alice")).await;
     let (mut bob, bob_addr) = TestNode::listening(&account("bob")).await;
-    let (mut client_ab, _) = TestNode::listening(&teller("alice", "bob")).await;
-    let (mut client_ba, _) = TestNode::listening(&teller("bob", "alice")).await;
+    let (mut alice_to_bob, _) = TestNode::listening(&teller("alice", "bob")).await;
+    let (mut bob_to_alice, _) = TestNode::listening(&teller("bob", "alice")).await;
 
-    for client in [&mut client_ab, &mut client_ba] {
+    for client in [&mut alice_to_bob, &mut bob_to_alice] {
         client.import("alice", &alice_addr);
         client.import("bob", &bob_addr);
     }
@@ -230,7 +230,7 @@ async fn test_opposite_direction_transfers_complete_under_contention() {
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         tokio::select! {
             biased;
-            _ = async { tokio::join!(run_client(client_ab), run_client(client_ba)) } => {}
+            _ = async { tokio::join!(run_client(alice_to_bob), run_client(bob_to_alice)) } => {}
             _ = alice.serve() => unreachable!("alice serves until transfers finish"),
             _ = bob.serve() => unreachable!("bob serves until transfers finish"),
         }

@@ -105,10 +105,14 @@ impl NetworkBehaviour for Behaviour {
     }
 }
 
+enum Pending {
+    Inbound(Stream),
+    Outbound(OutboundSender),
+}
+
 #[derive(Default)]
 pub(super) struct Handler {
-    pending_outbound: VecDeque<OutboundSender>,
-    pending_inbound: VecDeque<Stream>,
+    pending: VecDeque<Pending>,
 }
 
 impl ConnectionHandler for Handler {
@@ -124,7 +128,7 @@ impl ConnectionHandler for Handler {
     }
 
     fn on_behaviour_event(&mut self, sender: Self::FromBehaviour) {
-        self.pending_outbound.push_back(sender);
+        self.pending.push_back(Pending::Outbound(sender));
     }
 
     fn on_connection_event(
@@ -141,7 +145,7 @@ impl ConnectionHandler for Handler {
                 protocol: stream,
                 info: (),
             }) => {
-                self.pending_inbound.push_back(stream);
+                self.pending.push_back(Pending::Inbound(stream));
             }
             ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
                 protocol: stream,
@@ -165,18 +169,25 @@ impl ConnectionHandler for Handler {
     ) -> Poll<
         ConnectionHandlerEvent<Self::OutboundProtocol, Self::OutboundOpenInfo, Self::ToBehaviour>,
     > {
-        if let Some(stream) = self.pending_inbound.pop_front() {
-            return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(stream));
+        match self.pending.pop_front() {
+            Some(Pending::Inbound(stream)) => {
+                Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(stream))
+            }
+            Some(Pending::Outbound(sender)) => {
+                Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
+                    protocol: SubstreamProtocol::new(ReadyUpgrade::new(MEERKAT_PROTOCOL), sender),
+                })
+            }
+            None => Poll::Pending,
         }
-        if let Some(sender) = self.pending_outbound.pop_front() {
-            return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
-                protocol: SubstreamProtocol::new(ReadyUpgrade::new(MEERKAT_PROTOCOL), sender),
-            });
-        }
-        Poll::Pending
     }
 
     fn poll_close(&mut self, _: &mut Context<'_>) -> Poll<Option<Self::ToBehaviour>> {
-        Poll::Ready(self.pending_inbound.pop_front())
+        while let Some(event) = self.pending.pop_front() {
+            if let Pending::Inbound(stream) = event {
+                return Poll::Ready(Some(stream));
+            }
+        }
+        Poll::Ready(None)
     }
 }

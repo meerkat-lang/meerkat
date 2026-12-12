@@ -83,3 +83,6 @@ pub const MAX_IMPORTED_SERVICES: usize = 256;
 /// their new defs before the peer is answered. Another update from that peer
 /// is refused
 pub const MAX_PENDING_UPDATES_PER_PEER: usize = 32;
+
+/// Maximum number of unmatched deliveries kept per input of a def after batching.
+pub const MAX_PENDING_PER_INPUT: usize = 1024;

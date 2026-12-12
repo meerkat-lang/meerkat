@@ -1,0 +1,18 @@
+// D1: vars, defs, actions, transactions, all in one process.
+// Run:  meerkat -f demos/lecture/counter.mkt
+service counter {
+    var count = 0;                       // state
+    pub def doubled = count * 2;         // derived, always up to date
+    pub def big = doubled > 4;
+    pub def inc = action { count = count + 1; };
+    pub def add = fn (n: int) => action { count = count + n; };
+}
+
+@test(counter) {
+    assert(doubled == 0);
+    do inc;                              // each statement is its own transaction
+    assert(doubled == 2);
+    do add(5);
+    assert(count == 6);
+    assert(big);
+}

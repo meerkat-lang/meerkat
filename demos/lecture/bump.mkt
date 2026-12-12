@@ -1,0 +1,36 @@
+// D4: bump the diamond's source 30 times, each its own transaction.
+import src
+service pusher {}
+
+@test(pusher) {
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+    do src.bump;
+}

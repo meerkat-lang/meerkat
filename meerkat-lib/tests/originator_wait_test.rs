@@ -170,3 +170,76 @@ async fn test_originator_retries_the_transaction_on_a_wait() {
          abandoned after the first contention"
     );
 }
+
+/// Regression for #320 (Lecture Demo D3): two clients running opposite-direction
+/// transfers between two servers concurrently must both complete without losing
+/// messages or breaking the balance invariant.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_opposite_direction_transfers_complete_under_contention() {
+    let account = |name: &str| {
+        format!(
+            "service {name} {{
+                var balance = 100;
+                pub def withdraw = fn (n: int) => action {{ balance = balance - n; }};
+                pub def deposit  = fn (n: int) => action {{ balance = balance + n; }};
+            }}"
+        )
+    };
+    let teller = |from: &str, to: &str| {
+        format!(
+            "service alice {{
+                var balance = 100;
+                pub def withdraw = fn (n: int) => action {{ balance = balance - n; }};
+                pub def deposit  = fn (n: int) => action {{ balance = balance + n; }};
+            }}
+            service bob {{
+                var balance = 100;
+                pub def withdraw = fn (n: int) => action {{ balance = balance - n; }};
+                pub def deposit  = fn (n: int) => action {{ balance = balance + n; }};
+            }}
+            service teller {{
+                pub def move1 = action {{
+                    do {from}.withdraw(1);
+                    do {to}.deposit(1);
+                }};
+            }}"
+        )
+    };
+
+    let (mut alice, alice_addr) = TestNode::listening(&account("alice")).await;
+    let (mut bob, bob_addr) = TestNode::listening(&account("bob")).await;
+    let (mut client_ab, _) = TestNode::listening(&teller("alice", "bob")).await;
+    let (mut client_ba, _) = TestNode::listening(&teller("bob", "alice")).await;
+
+    for client in [&mut client_ab, &mut client_ba] {
+        client.import("alice", &alice_addr);
+        client.import("bob", &bob_addr);
+    }
+
+    let run_client = |mut client: TestNode| async move {
+        let [teller_sym, move1] = client.syms(["teller", "move1"]);
+        let stmts = vec![ActionStmt::Do(Expr::Variable { name: move1 })];
+        for i in 0..10 {
+            client
+                .execute_action(teller_sym, &stmts)
+                .await
+                .unwrap_or_else(|e| panic!("transfer {i} failed: {e}"));
+        }
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::select! {
+            biased;
+            _ = async { tokio::join!(run_client(client_ab), run_client(client_ba)) } => {}
+            _ = alice.serve() => unreachable!("alice serves until transfers finish"),
+            _ = bob.serve() => unreachable!("bob serves until transfers finish"),
+        }
+    })
+    .await
+    .expect("concurrent opposite-direction transfers must finish without timing out");
+
+    let [a_svc, a_bal] = alice.syms(["alice", "balance"]);
+    let [b_svc, b_bal] = bob.syms(["bob", "balance"]);
+    assert_eq!(alice.stored_value(a_svc, a_bal), Value::Int { val: 100 });
+    assert_eq!(bob.stored_value(b_svc, b_bal), Value::Int { val: 100 });
+}

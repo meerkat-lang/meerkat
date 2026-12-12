@@ -1,8 +1,12 @@
 // D4: the bottom of the diamond. `ok` would flash false on a glitch:
 // a new left.a paired with a stale right.b (or vice versa).
+// --watch prints a def only when its value changes, so `a` and `b` show the
+// two sides arriving, and `ok` stays silent while it stays true.
 import left
 import right
 
 service bottom {
+    pub def a = left.a;
+    pub def b = right.b;
     pub def ok = right.b == 2 * left.a;
 }

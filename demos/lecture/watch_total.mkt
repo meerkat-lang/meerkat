@@ -1,7 +1,11 @@
 // D2: a reactive view over two remote services. Run with --watch.
+// --watch prints a def only when its value changes, so `a` and `b` show each
+// balance as it arrives, and `total` stays silent while it stays 200.
 import alice
 import bob
 
 service view {
+    pub def a = alice.balance;
+    pub def b = bob.balance;
     pub def total = alice.balance + bob.balance;
 }

@@ -1,7 +1,9 @@
 # Lecture demo cheat sheet (17-350, Dec 2026)
 
 All commands run from the repository root. Dry-run results from Dec 3 2026 on
-`issue-315-cli-frontends` @ fc1b69a are shown under each step.
+`issue-315-cli-frontends` @ fc1b69a are shown under each step. The output of
+D2, D4, D6 and D8 was rechecked on Dec 7 on `main` @ 78a0ff8, whose `--watch`
+prints `[watch] svc.def: old => new` only when a value changes.
 
 ## Before class
 
@@ -57,13 +59,14 @@ mk -f demos/lecture/transfer.mkt -i $ALICE -i $BOB
 Terminal A then shows:
 
 ```
-[update] alice.balance = Int { val: 90 }
-          -> total = Int { val: 200 }      <- alice arrived alone: total waits, never shows 190
-[update] bob.balance = Int { val: 110 }
-          -> total = Int { val: 200 }
+Watching: view.a (current value: 100)
+Watching: view.b (current value: 100)
+Watching: view.total (current value: 200)
+[watch] view.a: 100 => 90       <- alice arrived alone: total waits, never shows 190
+[watch] view.b: 100 => 110
 ```
 
-The two updates arrive in either order.
+`a` and `b` copy the two balances, so each update shows as it arrives, in either order. `total` never prints, because it never changes from 200.
 
 ## D3: contention (RISKY: see note)
 
@@ -71,7 +74,7 @@ The two updates arrive in either order.
 mk -f demos/lecture/stress10_alice_bob.mkt -i $ALICE -i $BOB & mk -f demos/lecture/stress10_bob_alice.mkt -i $ALICE -i $BOB; wait
 ```
 
-**Dry-run result:** the invariant always held. Every watcher line said `total = 200` in every run, including failed ones. But most client runs **failed** with one of:
+**Dry-run result:** the invariant always held: the watcher saw `total` stay 200 in every run, including failed ones. With the current `--watch`, that means no `view.total` line. But most client runs **failed** with one of:
 - `Wait-die abort: transaction died contending for read lock on 'balance'` (retry limit reached)
 - `Timeout waiting for remote action on service 'alice'`
 - `Timeout waiting for remote lookup of 'bob.deposit'`
@@ -87,7 +90,23 @@ mk -f demos/lecture/watch_diamond.mkt --watch -i $LEFT -i $RIGHT
 mk -f demos/lecture/bump.mkt -i $SRC
 ```
 
-Expect 60 updates per run, every one `-> ok = Bool { val: true }`, even when `right.b` arrives before `left.a`. Reliable: 5 of 5 runs, 293 of 293 lines true.
+Terminal A shows `bottom.a` and `bottom.b` drifting out of step, and never a `bottom.ok` line:
+
+```
+Watching: bottom.a (current value: 1)
+Watching: bottom.b (current value: 2)
+Watching: bottom.ok (current value: true)
+[watch] bottom.a: 1 => 2
+[watch] bottom.b: 2 => 4
+[watch] bottom.a: 2 => 3
+[watch] bottom.a: 3 => 4
+[watch] bottom.b: 4 => 8        <- right got ahead of left: b = 8 while a = 4
+[watch] bottom.b: 8 => 10
+[watch] bottom.a: 4 => 5
+...
+```
+
+A watch reports changed values, not every message, so updates that arrive close together merge: one run of 30 bumps printed 49 lines rather than 60. The Dec 3 dry run with the old per-update trace was reliable: 5 of 5 runs, 293 of 293 lines `ok = true`.
 
 ## D5: static checks
 
@@ -108,7 +127,7 @@ mk -f demos/lecture/update/good_update.mkt -i $INVERTER -i $HOMESVC
 
 - `bad_update`: `Error: "Static check error: type check error: type mismatch: expected bool, found string."`
 - `good_update`: `Atomic update transaction completed (2 updates)`, `@test(controller) passed`
-- Terminal A: `-> solar = String { val: "on" }`, then `-> solar = String { val: "grid_tied" }`
+- Terminal A: `Watching: panel.solar (current value: "on")`, then, after `good_update`, `[watch] panel.solar: "on" => "grid_tied"`
 
 ## D7: web front end
 

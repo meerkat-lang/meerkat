@@ -962,7 +962,7 @@ async fn test_imports_fold_a_peers_startup_updates_into_its_declarations() {
         .find(|s| matches!(s, Stmt::Update { service_name, .. } if *service_name != helper))
         .cloned()
         .expect("the program's update");
-    node.apply_update(&mut CodeUpdate::new(vec![update]))
+    node.apply_update(CodeUpdate::new(vec![update]))
         .await
         .expect("the update resolves dep.y, which the peer declares");
     let _ = std::fs::remove_dir_all(&dir);

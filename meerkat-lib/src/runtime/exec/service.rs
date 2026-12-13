@@ -152,7 +152,15 @@ impl ManagerHandle {
                     let Some(decls) = imported.remove(name) else {
                         continue;
                     };
-                    if self.with(|m| m.services.contains_key(name)) {
+                    // Created already, unless still initializing elsewhere,
+                    // when it may yet fail
+                    let created = self.with(|m| {
+                        m.services
+                            .contains_key(name)
+                            .then(|| m.ensure_service_visible(*name, None))
+                            .transpose()
+                    })?;
+                    if created.is_some() {
                         continue;
                     }
                     self.create_service(*name, decls).await?;

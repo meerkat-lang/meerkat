@@ -8,17 +8,19 @@ use crate::runtime::ast::{ActionStmt, Value};
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::EvalError;
 use crate::runtime::manager::{ParkedRequest, UpdateKey};
-use crate::runtime::txn::{TxnExecution, TxnId, VClock};
+use crate::runtime::txn::{TxnExecution, TxnId, VClock, WaitKey};
 use crate::runtime::update;
 
 /// A request a node serves in a task of its own, because it may wait
 pub(crate) enum Work {
     /// A lookup, action or lock request under a transaction, already entered
-    /// so that an abort arriving before the task runs finds it. Until #213's
-    /// PR 5 it may park on a lock instead of waiting for it
+    /// so that an abort arriving before the task runs finds it, `woken` if it
+    /// waited for that lock key. Until #213's PR 5 it may park on a lock
+    /// instead of waiting for it
     Parked {
         request: ParkedRequest,
         execution: TxnExecution,
+        woken: Option<WaitKey>,
     },
     /// A read outside any transaction
     Lookup {
@@ -60,7 +62,16 @@ impl ManagerHandle {
     /// Do `work` and answer it
     pub(crate) async fn serve(&mut self, work: Work) {
         match work {
-            Work::Parked { request, execution } => self.serve_parked(request, execution).await,
+            Work::Parked {
+                request,
+                execution,
+                woken,
+            } => {
+                self.serve_parked(request, execution).await;
+                if let Some(key) = woken {
+                    self.with(|m| m.pass_on(key));
+                }
+            }
             Work::Lookup {
                 request_id,
                 reply_to,

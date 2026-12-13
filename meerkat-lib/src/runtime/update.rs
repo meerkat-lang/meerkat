@@ -894,8 +894,8 @@ mod tests {
         let update_ast = node
             .with(|m| crate::runtime::parser::parse_string(update_code, &mut m.interner).unwrap());
 
-        let mut txn = Transaction::new(update_ast);
-        let res = node.poll_update(&mut txn).await;
+        let txn = Transaction::new(update_ast);
+        let res = node.poll_update(txn).await;
         assert!(res.is_err());
 
         let [s1_sym, x_sym] = node.syms(["s1", "x"]);
@@ -918,8 +918,8 @@ mod tests {
         let update_ast = node
             .with(|m| crate::runtime::parser::parse_string(update_code, &mut m.interner).unwrap());
 
-        let mut txn = Transaction::new(update_ast);
-        let res = node.poll_update(&mut txn).await;
+        let txn = Transaction::new(update_ast);
+        let res = node.poll_update(txn).await;
         assert!(res.is_err());
 
         let [s1_sym, x_sym] = node.syms(["s1", "x"]);
@@ -952,9 +952,7 @@ mod tests {
                 crate::runtime::parser::parse_string("update s { var x = 5; }", &mut m.interner);
             (key, update.unwrap())
         });
-        node.apply_update(&mut Transaction::new(update))
-            .await
-            .unwrap();
+        node.apply_update(Transaction::new(update)).await.unwrap();
         node.with(|m| {
             assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 5 });
             assert!(m.take_freed_awaiting_wake().contains(&key));

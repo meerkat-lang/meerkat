@@ -55,7 +55,7 @@ async fn setup_test_node() -> TestNode {
 /// first values of what it introduces
 async fn update_service_code(node: &mut TestNode, code: &str) -> Result<(), EvalError> {
     let ast = node.with(|m| parse_string(code, &mut m.interner).unwrap());
-    node.poll_update(&mut Transaction::new(ast)).await
+    node.poll_update(Transaction::new(ast)).await
 }
 
 /// Verify Step 1: Malformed update syntax is rejected during parsing
@@ -414,8 +414,8 @@ async fn test_atomic_block_multiple_services_update() {
     assert_eq!(ast.len(), 1);
 
     if let Stmt::Atomic { updates } = &ast[0] {
-        let mut txn = Transaction::new(updates.clone());
-        let poll_res = node.poll_update(&mut txn).await;
+        let txn = Transaction::new(updates.clone());
+        let poll_res = node.poll_update(txn).await;
         assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
     } else {
         panic!("expected Stmt::Atomic");
@@ -702,8 +702,8 @@ async fn test_update_def_to_var_ignores_update_from_stale_subscription() {
 async fn test_update_empty_statements_no_panic() {
     let interner = Interner::new();
     let mut node = TestNode::from_manager(Manager::new(interner));
-    let mut txn = Transaction::new(Vec::new());
-    let poll_res = node.poll_update(&mut txn).await;
+    let txn = Transaction::new(Vec::new());
+    let poll_res = node.poll_update(txn).await;
     assert!(
         poll_res.is_ok(),
         "Empty transaction poll should succeed as no-op"

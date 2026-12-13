@@ -368,13 +368,18 @@ impl Runtime {
         RuntimeHandle(self.state.events.clone())
     }
 
-    /// Run `f` on the `Manager`, between the awaits of the runtime's tasks
+    /// Run `f` on the `Manager`, between the awaits of the runtime's tasks.
+    /// The loop then looks at what `f` may have changed, as for a task's
     pub fn with<R>(&mut self, f: impl FnOnce(&mut Manager) -> R) -> R {
-        self.state.handle.with(f)
+        let result = self.state.handle.with(f);
+        self.state.handle.signal();
+        result
     }
 
     /// A handle to the `Manager` for a task of the embedder's own, run
-    /// through `serve_until`
+    /// through `serve_until` or `spawn`. Its operations are not safe to
+    /// cancel midway: drive one to completion, or `spawn` it and drop only
+    /// its result, as the runtime does with commands
     pub fn fork(&self) -> ManagerHandle {
         self.state.handle.fork()
     }
@@ -459,14 +464,19 @@ impl Runtime {
     pub async fn serve_until<F: Future>(&mut self, until: F) -> F::Output {
         let Self { state, .. } = self;
         let serving = async {
-            tokio::pin!(until);
-            let serve = state.serve();
-            tokio::pin!(serve);
-            tokio::select! {
-                biased;
-                output = &mut until => output,
-                () = &mut serve => unreachable!("serving never ends"),
-            }
+            let output = {
+                tokio::pin!(until);
+                let serve = state.serve();
+                tokio::pin!(serve);
+                tokio::select! {
+                    biased;
+                    output = &mut until => output,
+                    () = &mut serve => unreachable!("serving never ends"),
+                }
+            };
+            // A task that finished `until` may have panicked as it did
+            state.raise_panic();
+            output
         };
         #[cfg(not(target_arch = "wasm32"))]
         return self.local_set.run_until(serving).await;
@@ -516,40 +526,9 @@ impl State {
 
     /// Handle `event` without yielding
     fn handle(&mut self, event: Event) {
-        if let Some(panic) = self.panicked.borrow_mut().take() {
-            std::panic::resume_unwind(panic);
-        }
-        let mut after = None;
-        match event {
-            Event::Network(event) => {
-                if let Some(work) = self.handle.with(|m| m.dispatch(event)) {
-                    self.spawn_work(work);
-                }
-            }
-            Event::NetworkClosed => self.handle.with(|m| m.close_network()),
-            Event::Maintenance => self.handle.with(|m| m.maintain()),
-            // What it changed is looked at below, as after every event
-            Event::Changed => {}
-            Event::Command(operation) => self.submit(operation),
-            Event::Stop => self.stop = true,
-            Event::Boundary(boundary) => after = self.boundary(boundary),
-            Event::Finished(Finished::Work) => self.tasks -= 1,
-            Event::Finished(Finished::Command {
-                session,
-                reply,
-                result,
-                prompt,
-            }) => {
-                self.tasks -= 1;
-                self.commands -= 1;
-                after = Some(After::Reply {
-                    session,
-                    reply,
-                    result,
-                    prompt,
-                });
-            }
-        }
+        self.raise_panic();
+        let mut after = Vec::new();
+        self.take(event, &mut after);
         // Locks it released wake their parked requests; its commits,
         // deliveries and updates can give held updates their first values,
         // and change what is watched
@@ -561,17 +540,71 @@ impl State {
             self.spawn_work(work);
         }
         self.check_watches();
-        match after {
-            None => {}
-            Some(After::Ack(ack)) => {
-                let _ = ack.send(());
+        for after in after {
+            self.after(after);
+        }
+    }
+
+    /// The part of handling `event` before its effects settle, with what to
+    /// do once they have
+    fn take(&mut self, event: Event, after: &mut Vec<After>) {
+        match event {
+            Event::Network(event) => {
+                if let Some(work) = self.handle.with(|m| m.dispatch(event)) {
+                    self.spawn_work(work);
+                }
             }
-            Some(After::Reply {
+            Event::NetworkClosed => self.handle.with(|m| m.close_network()),
+            Event::Maintenance => {
+                // A held update past its deadline still takes a first value
+                // already queued: one bounded pass over the events queued
+                // now, so later arrivals cannot postpone it
+                if self.handle.with(|m| m.holds_expired()) {
+                    for _ in 0..self.inbox.rx.len() {
+                        let Ok(event) = self.inbox.rx.try_recv() else {
+                            break;
+                        };
+                        self.take(event, after);
+                    }
+                }
+                self.handle.with(|m| m.maintain())
+            }
+            // What it changed is looked at once it settles, as after every
+            // event
+            Event::Changed => {}
+            Event::Command(operation) => self.submit(operation),
+            Event::Stop => self.stop = true,
+            Event::Boundary(boundary) => after.push(self.boundary(boundary)),
+            Event::Finished(Finished::Work) => self.tasks -= 1,
+            Event::Finished(Finished::Command {
                 session,
                 reply,
                 result,
                 prompt,
             }) => {
+                self.tasks -= 1;
+                self.commands -= 1;
+                after.push(After::Reply {
+                    session,
+                    reply,
+                    result,
+                    prompt,
+                });
+            }
+        }
+    }
+
+    fn after(&mut self, after: After) {
+        match after {
+            After::Ack(ack) => {
+                let _ = ack.send(());
+            }
+            After::Reply {
+                session,
+                reply,
+                result,
+                prompt,
+            } => {
                 if let (Some(session), Some(incomplete)) = (session, prompt) {
                     self.show(session, Output::Prompt { incomplete });
                 }
@@ -583,6 +616,14 @@ impl State {
                     self.start_next(session);
                 }
             }
+        }
+    }
+
+    /// Raise a task's panic: it may have left the `Manager` half-mutated, so
+    /// the node stops
+    fn raise_panic(&self) {
+        if let Some(panic) = self.panicked.borrow_mut().take() {
+            std::panic::resume_unwind(panic);
         }
     }
 
@@ -664,7 +705,7 @@ impl State {
 
     /// Record a statement's bindings and clock, and show what it shows.
     /// Acknowledged after the watches are checked
-    fn boundary(&mut self, boundary: Boundary) -> Option<After> {
+    fn boundary(&mut self, boundary: Boundary) -> After {
         let Boundary {
             session,
             env,
@@ -686,7 +727,7 @@ impl State {
                 self.show(session, output);
             }
         }
-        Some(After::Ack(ack))
+        After::Ack(ack)
     }
 
     fn spawn_work(&mut self, work: Work) {
@@ -793,7 +834,9 @@ impl State {
         if network.is_some() && !closed {
             drop(network);
             loop {
-                match self.inbox.rx.recv().await {
+                let event = self.inbox.rx.recv().await;
+                self.raise_panic();
+                match event {
                     Some(Event::Command(operation)) => reject(operation),
                     Some(Event::NetworkClosed) | None => break,
                     // Nothing can be answered any more

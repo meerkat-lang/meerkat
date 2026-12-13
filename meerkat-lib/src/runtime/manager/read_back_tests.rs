@@ -1258,7 +1258,7 @@ async fn update_reports_contention_without_exposing_wait_keys() {
             (TxnId::new(m.node_id), updates)
         });
         let error = manager
-            .apply_update(&mut crate::runtime::update::Transaction::new_with_id(
+            .apply_update(crate::runtime::update::Transaction::new_with_id(
                 tid.clone(),
                 updates,
             ))
@@ -2290,7 +2290,7 @@ async fn failed_update_cleans_up_existing_and_initializer_participants() {
                 .unwrap();
             assert!(c.origin.with(|m| m.txns.contains_key(&tid)));
             c.origin
-                .apply_update(&mut crate::runtime::update::Transaction::new_with_id(
+                .apply_update(crate::runtime::update::Transaction::new_with_id(
                     tid.clone(),
                     update,
                 ))
@@ -2481,9 +2481,9 @@ async fn update_aborts_before_retry_but_not_after_installation() {
         .await;
         tid
     };
-    let mut update = crate::runtime::update::Transaction::new_with_id(tid.clone(), updates);
+    let update = crate::runtime::update::Transaction::new_with_id(tid.clone(), updates);
     let (result, retried) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(manager.apply_update(&mut update), probe)
+        tokio::join!(manager.apply_update(update), probe)
     })
     .await
     .expect("retry/update forwarding timed out");
@@ -2686,7 +2686,7 @@ async fn update_applied_during_another_keeps_its_declarations() {
     let update = node
         .with(|m| parse_string("update a { var z = r.v; }", &mut m.interner))
         .unwrap();
-    let mut update = crate::runtime::update::Transaction::new(update);
+    let update = crate::runtime::update::Transaction::new(update);
     let script = async {
         let MeerkatMessage::LookupRequest {
             request_id,
@@ -2713,7 +2713,7 @@ async fn update_applied_during_another_keeps_its_declarations() {
     };
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            result = node.apply_update(&mut update) => result,
+            result = node.apply_update(update) => result,
             _ = script => unreachable!(),
         }
     })
@@ -3695,7 +3695,7 @@ async fn nested_update_is_refused_and_preserves_outer_state() {
             (execution, sid, update)
         });
         let result = node
-            .apply_update(&mut crate::runtime::update::Transaction::new_with_id(
+            .apply_update(crate::runtime::update::Transaction::new_with_id(
                 tid.clone(),
                 update,
             ))
@@ -3997,7 +3997,7 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
         m.unified_ast = declared;
         parse_string("update r { pub def y = 1; }", &mut m.interner).unwrap()
     });
-    let mut update = crate::runtime::update::Transaction::new(update);
+    let update = crate::runtime::update::Transaction::new(update);
     let lock_input =
         |request_id, txn_id: &TxnId, service: &str, member: &str| MeerkatMessage::LockRequest {
             request_id,
@@ -4092,7 +4092,7 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
     };
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            result = manager.apply_update(&mut update) => result,
+            result = manager.apply_update(update) => result,
             _ = script => unreachable!(),
             _ = late.serve() => unreachable!(),
         }

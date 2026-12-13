@@ -599,6 +599,21 @@ As built:
   `Work::Parked`, so an abort arriving before its task runs stops it. One
   whose transaction is already committing or aborted is refused then: a
   commit could finish, and remove the entry, before the update ran.
+- Smaller lifecycle edges, from review:
+  - A woken waiter that ends without taking the lock it was woken for, such
+    as one aborted before its task ran, passes the lock to the next waiter
+    (`Manager::pass_on`).
+  - Past the shutdown deadline, a request that would park is refused, and
+    an update applied after the sweep is answered at once.
+  - A held update past its deadline still takes the events already queued
+    then, in one bounded pass, as the first-value pump did.
+  - A second update under a transaction another update has joined is
+    refused on arrival.
+  - Imports do not count a service another session is still creating.
+  - Registrations of waits dropped before their reply are reaped.
+  - Operations on a forked handle are not safe to cancel midway: an
+    embedder drives them to completion or spawns them, as the runtime does
+    with commands.
 - Rule 8's panics are fatal. A panic unwinding out of `with` poisons the
   shared `Manager`: every later `with`, through any handle, panics rather
   than reach a half-mutated state, even in a task that runs before the loop

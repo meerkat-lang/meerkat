@@ -252,27 +252,20 @@ impl TestNode {
     }
 
     /// `update.poll`: apply a code update and wait for the first values of
-    /// what it introduces
-    pub async fn poll_update(&mut self, update: &mut Transaction) -> Result<(), EvalError> {
-        let mut taken = std::mem::replace(update, Transaction::new(Vec::new()));
-        let (result, taken) = self
-            .run(|mut h| async move { (taken.poll(&mut h).await, taken) })
-            .await;
-        *update = taken;
-        result
+    /// what it introduces. It runs as a task of the node's, which takes it:
+    /// a wait dropped leaves it to finish there
+    pub async fn poll_update(&mut self, mut update: Transaction) -> Result<(), EvalError> {
+        self.run(|mut h| async move { update.poll(&mut h).await })
+            .await
     }
 
     /// `update.apply`: apply a code update, returning what it introduces
     pub async fn apply_update(
         &mut self,
-        update: &mut Transaction,
+        mut update: Transaction,
     ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
-        let mut taken = std::mem::replace(update, Transaction::new(Vec::new()));
-        let (result, taken) = self
-            .run(|mut h| async move { (taken.apply(&mut h).await, taken) })
-            .await;
-        *update = taken;
-        result
+        self.run(|mut h| async move { update.apply(&mut h).await })
+            .await
     }
 
     /// Evaluate `expr` in `service`, outside any transaction

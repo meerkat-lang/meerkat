@@ -64,6 +64,12 @@ impl ManagerHandle {
         }
     }
 
+    /// Tell the runtime loop the `Manager` may have changed, as a forked
+    /// handle's `with` does
+    pub(crate) fn signal(&self) {
+        self.shared.changed.notify_one();
+    }
+
     /// Wait until a forked handle has run `with` since the last wait. Safe
     /// to drop: a signal it has not taken stays for the next wait
     pub(crate) async fn changed(&self) {

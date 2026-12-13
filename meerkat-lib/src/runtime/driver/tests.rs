@@ -252,29 +252,34 @@ async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
             }))
             .unwrap();
         // The acknowledgement and the abort forwarded to the owner travel on
-        // separate streams, so either may arrive first
+        // separate streams, so either may arrive first. The owner holds back
+        // its own acknowledgement: neither the node's, nor waking the read,
+        // waits for it
         let mut acknowledged = false;
-        let mut forwarded = false;
-        while !(acknowledged && forwarded) {
+        let mut forwarded = None;
+        while !(acknowledged && forwarded.is_some()) {
             match receive(&mut owner).await {
                 MeerkatMessage::AbortResponse { request_id: 901 } => acknowledged = true,
                 MeerkatMessage::Abort {
                     request_id, txn_id, ..
                 } if txn_id == tid => {
-                    assert!(!forwarded, "the abort was forwarded twice");
-                    forwarded = true;
-                    send(
-                        &mut owner,
-                        &reply_to,
-                        MeerkatMessage::AbortResponse { request_id },
-                    )
-                    .await;
+                    assert!(forwarded.is_none(), "the abort was forwarded twice");
+                    forwarded = Some(request_id);
                 }
                 other => panic!("unexpected message: {other:?}"),
             }
         }
         let result = request.await.unwrap();
         assert!(result.is_err(), "{result:?}");
+        let request_id_forwarded = forwarded.unwrap();
+        send(
+            &mut owner,
+            &reply_to,
+            MeerkatMessage::AbortResponse {
+                request_id: request_id_forwarded,
+            },
+        )
+        .await;
         // The owner's late reply is dropped, and the session goes on
         handle
             .deliver(message(MeerkatMessage::LookupError {
@@ -613,6 +618,7 @@ async fn commands_run_while_a_peer_lock_request_awaits_its_cascade() {
     let (mut child, child_addr) = listening(false).await;
     let mut runtime = runtime_on(Some(net)).await;
     let c = symbol(&mut runtime, "c");
+    let k = symbol(&mut runtime, "k");
     runtime.with(|m| {
         m.remote_services
             .insert(c, Address::new(format!("{}/c", child_addr.0)))
@@ -638,12 +644,38 @@ async fn commands_run_while_a_peer_lock_request_awaits_its_cascade() {
         let MeerkatMessage::LockRequest { request_id, .. } = receive(&mut child).await else {
             panic!("cascaded request")
         };
-        let replies: Vec<_> = (1..=3)
-            .map(|n| handle.submit(1, expression(n)).unwrap())
+        // Each depends on the one before, so they must run in order
+        let statement = |stmt| Command::Statements {
+            service: Symbol::empty(),
+            statements: vec![stmt],
+        };
+        let k_plus_one = Expr::Binop {
+            op: crate::runtime::ast::BinOp::Add,
+            expr1: Box::new(Expr::Variable { name: k }),
+            expr2: Box::new(literal(1)),
+        };
+        let commands = [
+            statement(ActionStmt::Let {
+                name: k,
+                ty: None,
+                expr: literal(1),
+            }),
+            statement(ActionStmt::Let {
+                name: k,
+                ty: None,
+                expr: k_plus_one,
+            }),
+            statement(ActionStmt::Expr(Expr::Variable { name: k })),
+        ];
+        let replies: Vec<_> = commands
+            .into_iter()
+            .map(|command| handle.submit(1, command).unwrap())
             .collect();
-        for (n, reply) in (1..=3).zip(replies) {
-            assert_eq!(reply.await.unwrap().unwrap(), vec![Value::Int { val: n }]);
+        let mut results = Vec::new();
+        for reply in replies {
+            results.push(reply.await.unwrap().unwrap());
         }
+        assert_eq!(results, [vec![], vec![], vec![Value::Int { val: 2 }]]);
         handle
             .deliver(message(MeerkatMessage::LockResponse {
                 request_id,
@@ -963,6 +995,39 @@ async fn first_value_delivered_just_before_the_deadline_completes_the_wait() {
         result
     };
     let ((), result) = tokio::join!(runtime.run(), script);
+    assert_eq!(result.unwrap(), Vec::new());
+}
+
+// A value already queued when the deadline passes still counts: the held
+// update takes the events queued then, in one bounded pass, before it is
+// answered as timed out. The runtime is not driven while the delivery is
+// queued and the deadline passes, so both are there when it next runs.
+#[tokio::test]
+async fn first_value_queued_at_deadline_completes_the_wait() {
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let reply = handle.submit(1, Command::Declaration(update)).unwrap();
+    let (listener_service, listener_def, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.serve_until(subscription(&mut peer)),
+    )
+    .await
+    .unwrap();
+    let mut view = runtime.fork();
+    let held = async {
+        while view.with(|m| m.admitted_updates.is_empty()) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(held))
+        .await
+        .unwrap();
+    tokio::time::pause();
+    handle
+        .deliver(message(delivery(listener_service, listener_def)))
+        .unwrap();
+    tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+    let result = runtime.serve_until(reply).await.unwrap();
     assert_eq!(result.unwrap(), Vec::new());
 }
 
@@ -1783,4 +1848,27 @@ async fn no_task_reaches_the_manager_after_a_panic_inside_with() {
     .expect("the runtime kept serving after the panic");
     assert!(stopped.is_err());
     assert!(!reached.get(), "a task reached the Manager after the panic");
+    // Whichever ran first, any handle now refuses the Manager
+    let mut later = runtime.fork();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        later.with(|_| reached.set(true))
+    }));
+    assert!(refused.is_err() && !reached.get());
+}
+
+/// A task that completes what `serve_until` awaits and then panics in the
+/// same poll stops the runtime there: the result does not escape first
+#[tokio::test]
+async fn serve_until_does_not_return_past_a_panic() {
+    use futures::FutureExt;
+    let mut runtime = runtime().await;
+    let (done, until) = tokio::sync::oneshot::channel::<()>();
+    runtime.spawn(async move {
+        let _ = done.send(());
+        panic!("after completing what the caller awaits");
+    });
+    let returned = std::panic::AssertUnwindSafe(runtime.serve_until(until))
+        .catch_unwind()
+        .await;
+    assert!(returned.is_err(), "{returned:?}");
 }

@@ -1042,23 +1042,25 @@ impl Manager {
     /// queue. Serving the oldest first is what keeps an older transaction from
     /// being starved by a stream of younger requests.
     pub fn take_ready_waiters(&mut self, freed: &HashSet<WaitKey>) -> Vec<ParkedRequest> {
-        let mut ready = Vec::new();
-        for key in freed {
-            if let Some(waiters) = self.wait_queue.get_mut(key) {
-                if let Some(idx) = waiters
-                    .iter()
-                    .enumerate()
-                    .min_by(|(_, a), (_, b)| a.tid().cmp(b.tid()))
-                    .map(|(i, _)| i)
-                {
-                    ready.push(waiters.remove(idx));
-                    if waiters.is_empty() {
-                        self.wait_queue.remove(key);
-                    }
-                }
-            }
+        freed
+            .iter()
+            .filter_map(|key| self.take_oldest_waiter(key))
+            .collect()
+    }
+
+    /// Remove and return the oldest request parked on `key`
+    fn take_oldest_waiter(&mut self, key: &WaitKey) -> Option<ParkedRequest> {
+        let waiters = self.wait_queue.get_mut(key)?;
+        let idx = waiters
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.tid().cmp(b.tid()))
+            .map(|(i, _)| i)?;
+        let oldest = waiters.remove(idx);
+        if waiters.is_empty() {
+            self.wait_queue.remove(key);
         }
-        ready
+        Some(oldest)
     }
 
     /// Remove and return all parked requests belonging to a transaction, used
@@ -2186,6 +2188,18 @@ impl Manager {
             // Its transaction has been decided: committing, it could finish
             // and go before the update runs; aborted, it must not run
             Err(refused.to_string())
+        } else if let Some(tid) = txn_id
+            .as_ref()
+            .filter(|tid| self.txns.get(tid).is_some_and(|e| e.active_execs() > 0))
+        {
+            // Applied within an execution of it, the update would install
+            // what it read of that execution's uncommitted writes; entered,
+            // it would keep that execution, perhaps another update, from
+            // committing
+            Err(EvalError::RunningTransaction(format!(
+                "cannot apply a code update inside executing transaction {tid:?}"
+            ))
+            .to_string())
         } else {
             codec::decode_update_service_request(service_name, source, &mut self.interner)
                 .map_err(|e| e.to_string())
@@ -2229,11 +2243,15 @@ impl Manager {
     ) {
         match result {
             Ok(defs) => {
+                // Past the shutdown deadline, held updates have been
+                // answered: this one is answered at once too
+                let now = TimerInstant::now();
+                let deadline = match self.shutdown_deadline {
+                    Some(at) if now >= at => now,
+                    _ => now + FIRST_VALUE_TIMEOUT,
+                };
                 if let Some(admission) = self.admitted_updates.get_mut(&key) {
-                    admission.stage = AdmissionStage::Completing {
-                        defs,
-                        deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
-                    };
+                    admission.stage = AdmissionStage::Completing { defs, deadline };
                 }
             }
             Err(error) => {
@@ -2844,6 +2862,14 @@ impl Manager {
             .min()
     }
 
+    /// Whether a held update's first-value deadline has passed
+    pub(crate) fn holds_expired(&self) -> bool {
+        let now = TimerInstant::now();
+        self.admitted_updates.values().any(|admission| {
+            matches!(admission.stage, AdmissionStage::Completing { deadline, .. } if deadline <= now)
+        })
+    }
+
     /// Do the maintenance due: keepalives, and answering held updates
     /// whose deadline has passed
     pub(crate) fn maintain(&mut self) {
@@ -2984,12 +3010,15 @@ impl Manager {
                 txn_id,
                 services,
                 reply_to,
-            } => self.start_request(ParkedRequest::Lock {
-                request_id,
-                reply_to,
-                txn_id,
-                services,
-            }),
+            } => self.start_request(
+                ParkedRequest::Lock {
+                    request_id,
+                    reply_to,
+                    txn_id,
+                    services,
+                },
+                None,
+            ),
             // Everything else is a reply: route it to its waiter.
             other => {
                 let rid = match &other {
@@ -3122,6 +3151,9 @@ impl Manager {
                 "No network layer available".to_string(),
             ));
         };
+        // Reap the registrations of waits dropped before their reply came
+        self.pending_replies
+            .retain(|_, pending| !pending.mailbox.is_closed());
         let (tx, mailbox) = mpsc::unbounded_channel();
         if let Err(e) = net.send_message(addr.clone(), msg) {
             log::warn!("Failed to dispatch request to {}: {}", addr.0, e);
@@ -3492,10 +3524,14 @@ impl Manager {
         }
     }
 
-    /// Start serving `request` under its transaction: refuse it at once, or
-    /// enter the transaction now, so that an abort arriving before its task
-    /// runs finds it
-    pub(crate) fn start_request(&mut self, request: ParkedRequest) -> Option<Work> {
+    /// Start serving `request` under its transaction, `woken` if it waited
+    /// for that key: refuse it at once, or enter the transaction now, so that
+    /// an abort arriving before its task runs finds it
+    pub(crate) fn start_request(
+        &mut self,
+        request: ParkedRequest,
+        woken: Option<WaitKey>,
+    ) -> Option<Work> {
         let refused = match &request {
             ParkedRequest::Lock {
                 txn_id, services, ..
@@ -3511,7 +3547,11 @@ impl Manager {
             return None;
         }
         let execution = self.enter_txn(request.tid());
-        Some(Work::Parked { request, execution })
+        Some(Work::Parked {
+            request,
+            execution,
+            woken,
+        })
     }
 
     /// Answer a request served under its transaction with `result`, the
@@ -3524,6 +3564,13 @@ impl Manager {
         result: Result<Option<ReadEntry>, EvalError>,
     ) {
         if let Err(EvalError::WaitOn(key)) = result {
+            // Past the shutdown deadline, nothing would answer it parked
+            if self
+                .shutdown_deadline
+                .is_some_and(|at| TimerInstant::now() >= at)
+            {
+                return self.refuse(request);
+            }
             self.park_request_key(key, request);
             return;
         }
@@ -3582,28 +3629,57 @@ impl Manager {
     }
 
     /// The requests parked on locks released since the last call
-    /// (`take_freed_awaiting_wake`), oldest first, started as work for the
-    /// runtime loop to spawn, each in a task of its own. Past its shutdown
-    /// deadline, a node refuses them instead
+    /// (`take_freed_awaiting_wake`), the oldest waiter on each, started as
+    /// work for the runtime loop to spawn, oldest first, each in a task of
+    /// its own. One refused before it could take its key passes the key to
+    /// the next waiter. Past its shutdown deadline, a node refuses them
+    /// instead
     pub(crate) fn take_woken(&mut self) -> Vec<Work> {
-        let freed = self.take_freed_awaiting_wake();
-        // Take every ready waiter before starting any. Waking key by key
-        // would wake a second waiter for a key an earlier one now holds
-        let mut ready = self.take_ready_waiters(&freed);
-        ready.sort_by(|a, b| a.tid().cmp(b.tid()));
         let past_deadline = self
             .shutdown_deadline
             .is_some_and(|at| TimerInstant::now() >= at);
-        let mut work = Vec::new();
-        for parked in ready {
-            if past_deadline {
-                // Out of the queue already, so refused here, not by shutdown
-                self.refuse(parked);
-            } else {
-                work.extend(self.start_request(parked));
+        let mut woken = Vec::new();
+        // One waiter per key, each entered but none run yet: waking a
+        // second for a key would wake it against the one now taking it
+        for key in self.take_freed_awaiting_wake() {
+            while let Some(parked) = self.take_oldest_waiter(&key) {
+                if past_deadline {
+                    // Out of the queue already, so refused here, not by shutdown
+                    self.refuse(parked);
+                    continue;
+                }
+                let tid = parked.tid().clone();
+                if let Some(work) = self.start_request(parked, Some(key.clone())) {
+                    woken.push((tid, work));
+                    break;
+                }
             }
         }
-        work
+        woken.sort_by(|(a, _), (b, _)| a.cmp(b));
+        woken.into_iter().map(|(_, work)| work).collect()
+    }
+
+    /// After a woken request for `key` ends without it, wake the next
+    /// waiter on `key` if it is free: the request may have failed or been
+    /// aborted before taking it, and nothing else would release it
+    pub(crate) fn pass_on(&mut self, key: WaitKey) {
+        let free = match &key {
+            WaitKey::Member(sid, var) => self
+                .service_name_for_net_id(sid)
+                .and_then(|name| self.services[&name].vars.get(var))
+                .is_none_or(|state| matches!(state.lock, crate::runtime::txn::VarLock::Unlocked)),
+            WaitKey::Service(sid) => self
+                .service_name_for_net_id(sid)
+                .is_none_or(|name| self.services[&name].service_lock.is_none()),
+        };
+        if free
+            && self
+                .wait_queue
+                .get(&key)
+                .is_some_and(|waiters| !waiters.is_empty())
+        {
+            self.freed_awaiting_wake.insert(key);
+        }
     }
 
     /// The reply to a lookup: the value read with the clock and Sources of the
@@ -3652,13 +3728,16 @@ impl Manager {
         let mem_sym = self.interner.insert(&member);
         match txn_id {
             // Transactional read: park if older than a holder
-            Some(tid) => self.start_request(ParkedRequest::Lookup {
-                request_id,
-                reply_to,
-                service: svc_sym,
-                member: mem_sym,
-                tid,
-            }),
+            Some(tid) => self.start_request(
+                ParkedRequest::Lookup {
+                    request_id,
+                    reply_to,
+                    service: svc_sym,
+                    member: mem_sym,
+                    tid,
+                },
+                None,
+            ),
             // Plain unlocked read
             None => Some(Work::Lookup {
                 request_id,
@@ -3735,14 +3814,17 @@ impl Manager {
         match txn_id {
             // Part of a distributed transaction: park if older
             // than a holder, otherwise reply
-            Some(tid) => self.start_request(ParkedRequest::Action {
-                request_id,
-                reply_to,
-                service: svc_sym,
-                stmts: local_stmts,
-                env: local_env,
-                tid,
-            }),
+            Some(tid) => self.start_request(
+                ParkedRequest::Action {
+                    request_id,
+                    reply_to,
+                    service: svc_sym,
+                    stmts: local_stmts,
+                    env: local_env,
+                    tid,
+                },
+                None,
+            ),
             // Standalone: commit immediately and reply
             None => Some(Work::Action {
                 request_id,
@@ -7723,7 +7805,7 @@ mod tests {
         let ast = node
             .with(|m| parse_string("update s { pub def a = x; }", &mut m.interner))
             .unwrap();
-        node.poll_update(&mut CodeUpdate::new(ast)).await.unwrap();
+        node.poll_update(CodeUpdate::new(ast)).await.unwrap();
 
         node.with(|manager| {
             let expected = HashSet::from([(s, x)]);

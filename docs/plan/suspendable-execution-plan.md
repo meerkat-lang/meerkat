@@ -375,6 +375,9 @@ As built:
   against them, publishing with no await in between. A failure discards the
   instance and restores any service it replaced: initialization only reads
   participants, so discarding it after their commit is as good as an abort.
+  Nothing reached the replaced service while it was set aside, so it is
+  restored with its graphs rebuilt, its remote inputs subscribed to afresh
+  and its defs recomputed.
   What initialization read stays locked until then, but not what its
   closures would read when applied, nor the types it relies on.
 - `admitted_updates: BTreeMap<(peer, request_id), Admission>` holds each
@@ -386,7 +389,8 @@ As built:
   with their fixes reverted, as do
   `service_creation_is_refused_when_an_update_meanwhile_breaks_its_types`
   (an update during initialization or during the commit) and
-  `service_created_during_an_update_follows_what_its_functions_read_now`.
+  `service_created_during_an_update_follows_what_its_functions_read_now`
+  and `service_restored_after_a_failed_replacement_is_recomputed`.
   Also `updates_from_two_peers_under_one_request_id_are_admitted_apart` and
   `committed_update_reports_its_freed_locks_for_waking`.
 

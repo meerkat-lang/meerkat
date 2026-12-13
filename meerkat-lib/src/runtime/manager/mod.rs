@@ -1487,12 +1487,39 @@ impl Manager {
                 if installed {
                     self.services.remove(&svc_name);
                     if let Some(previous) = previous_service {
-                        self.services.insert(svc_name, previous);
+                        self.restore_service(previous);
                     }
                 }
                 self.release_all_locks(&tid);
                 self.leave_and_remove_txn(&tid, execution);
                 Err(e)
+            }
+        }
+    }
+
+    /// Bring back `previous`, the instance of a service that a failed
+    /// creation set aside to replace. Nothing reached it meanwhile, though
+    /// the members its defs read may have changed, and a code update may have
+    /// changed what they read. Its graphs follow the declarations installed
+    /// now, its remote inputs are subscribed to afresh, which their owners
+    /// answer with their current values, and its defs are recomputed
+    fn restore_service(&mut self, previous: Service) {
+        let (name, id) = (previous.name, previous.id.clone());
+        self.services.insert(name, previous);
+        if let Some(graphs) = self.service_graphs([name]).remove(&name) {
+            self.update_service_graphs(name, graphs);
+        }
+        let service = &self.services[&name];
+        let remote: Vec<_> = Self::listener_edges(name, service)
+            .filter(|(owner, ..)| !self.services.contains_key(owner))
+            .collect();
+        for (owner, member, def) in remote {
+            self.subscribe_remote(owner, member, id.clone(), def);
+        }
+        let defs: Vec<_> = self.services[&name].graphs.defs.iter().copied().collect();
+        for def in defs {
+            if self.recompute_def(name, def) {
+                self.propagate(name, def);
             }
         }
     }

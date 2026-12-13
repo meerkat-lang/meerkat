@@ -2698,6 +2698,83 @@ async fn service_created_during_an_update_follows_what_its_functions_read_now() 
     assert_eq!(node.stored_value(c, def), Value::Int { val: 3 });
 }
 
+/// A service that a failed creation set aside to replace is restored up to
+/// date: here a code update applied while the replacement initialized
+/// changed a member the old instance's def reads
+#[tokio::test]
+async fn service_restored_after_a_failed_replacement_is_recomputed() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut node, address) = node_importing(
+        "service r { var v = 1; } service b { var y = 0; } \
+         service c { pub def d = b.y + 1; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let [c, d] = node.syms(["c", "d"]);
+    let program = node
+        .with(|m| parse_string("service c { var z = r.v; pub def d = 0; }", &mut m.interner))
+        .unwrap();
+    let Some(Stmt::Service { decls, .. }) = program.into_iter().next() else {
+        unreachable!()
+    };
+    let script = async {
+        let MeerkatMessage::LookupRequest {
+            request_id,
+            reply_to,
+            ..
+        } = receive(&mut owner).await
+        else {
+            panic!("expected the initializer's read of `r.v`");
+        };
+        let request = update_b(9923, "service b { var y = 5; }", &owner_address);
+        send(&mut owner, &address.0, request).await;
+        let reply = receive(&mut owner).await;
+        assert!(
+            matches!(
+                reply,
+                MeerkatMessage::UpdateServiceResponse {
+                    request_id: 9923,
+                    error: None
+                }
+            ),
+            "{reply:?}"
+        );
+        let error = MeerkatMessage::LookupError {
+            request_id,
+            error: "refused".into(),
+        };
+        send(&mut owner, &reply_to, error).await;
+        loop {
+            match receive(&mut owner).await {
+                MeerkatMessage::Abort {
+                    request_id,
+                    reply_to,
+                    ..
+                } => {
+                    let reply = MeerkatMessage::AbortResponse { request_id };
+                    send(&mut owner, &reply_to, reply).await;
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = node.create_service(c, decls) => result,
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(node.stored_value(c, d), Value::Int { val: 6 });
+    node.with(|m| {
+        assert!(m.services[&c].initializing.is_none());
+        assert!(m.txns.is_empty());
+    });
+}
+
 /// Request IDs are counters local to each peer, so two peers can send code
 /// updates under the same one: each is admitted, held and answered on its
 /// own. A peer repeating an ID still pending is refused, leaving the update

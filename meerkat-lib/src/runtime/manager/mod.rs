@@ -464,15 +464,6 @@ impl ParkedRequest {
             ParkedRequest::Lock { txn_id, .. } => txn_id,
         }
     }
-
-    /// Where it is answered
-    fn reply_to(&self) -> &str {
-        match self {
-            ParkedRequest::Action { reply_to, .. }
-            | ParkedRequest::Lookup { reply_to, .. }
-            | ParkedRequest::Lock { reply_to, .. } => reply_to,
-        }
-    }
 }
 
 /// A peer's code update request, keyed by the peer that sent it and its
@@ -2207,8 +2198,13 @@ impl Manager {
                 return None;
             }
         };
+        // Under a transaction, entered now, so an abort arriving before
+        // its task runs finds it
         let update = match txn_id {
-            Some(tid) => crate::runtime::update::Transaction::new_with_id(tid, stmts),
+            Some(tid) => {
+                let execution = self.enter_txn(&tid);
+                crate::runtime::update::Transaction::entered(tid, execution, stmts)
+            }
             None => crate::runtime::update::Transaction::new(stmts),
         };
         let admission = Admission {
@@ -2897,7 +2893,7 @@ impl Manager {
                 txn_id,
                 reply_to,
             } => {
-                let work = self.abort_txn(&txn_id, Some(&peer));
+                let work = self.abort_txn(&txn_id);
                 self.send_oneway(
                     Address::new(reply_to),
                     MeerkatMessage::AbortResponse { request_id },
@@ -3506,26 +3502,7 @@ impl Manager {
             return None;
         }
         let execution = self.enter_txn(request.tid());
-        if let Some(entry) = self.txns.get_mut(request.tid()) {
-            *entry
-                .requesters
-                .entry(request.reply_to().to_string())
-                .or_default() += 1;
-        }
         Some(Work::Parked { request, execution })
-    }
-
-    /// The request started by `start_request` has finished running
-    pub(crate) fn finish_request(&mut self, request: &ParkedRequest) {
-        let Some(entry) = self.txns.get_mut(request.tid()) else {
-            return;
-        };
-        if let Some(running) = entry.requesters.get_mut(request.reply_to()) {
-            *running -= 1;
-            if *running == 0 {
-                entry.requesters.remove(request.reply_to());
-            }
-        }
     }
 
     /// Answer a request served under its transaction with `result`, the
@@ -4079,16 +4056,31 @@ impl Manager {
     }
 
     /// Leave an execution of `tid` that does not own it, removing an aborted
-    /// entry it was the last execution of
+    /// entry it was the last execution of, unless participants remain to be
+    /// told of the abort
     pub(crate) fn leave_txn(&mut self, tid: &TxnId, execution: TxnExecution) {
         drop(execution);
-        if self
-            .txns
-            .get(tid)
-            .is_some_and(|entry| entry.state == TxnState::Aborted && entry.active_execs() == 0)
-        {
+        if self.txns.get(tid).is_some_and(|entry| {
+            entry.state == TxnState::Aborted
+                && entry.active_execs() == 0
+                && entry.txn.participants.is_empty()
+        }) {
             self.txns.remove(tid);
         }
+    }
+
+    /// A participant execution of `tid` failed: mark it `Aborted` and release
+    /// its local locks. Its participants are left for its originator's
+    /// abort, which reaches them through this entry (`abort_txn`): aborting
+    /// them here could wake an execution above this one in the
+    /// transaction's chain, which awaits this node's reply with the cause of
+    /// the failure. With none, the entry goes once its last execution leaves
+    pub(crate) fn fail_txn(&mut self, tid: &TxnId, execution: TxnExecution) {
+        if let Some(entry) = self.txns.get_mut(tid) {
+            entry.state = TxnState::Aborted;
+        }
+        self.release_all_locks(tid);
+        self.leave_txn(tid, execution);
     }
 
     /// Whether an execution is currently running under `tid` pre-commit or
@@ -4162,19 +4154,25 @@ impl Manager {
         }
     }
 
-    /// Transition `tid` to `Committing` after verifying it has not been
-    /// doomed, and that its owner's is its only execution: a partial
-    /// execution is never committed. The caller must enter commit without
-    /// awaiting after this check.
-    pub(crate) fn begin_commit_txn(&mut self, tid: &TxnId) -> Result<(), EvalError> {
+    /// Whether `tid`'s owner may begin its commit: it has not been doomed,
+    /// and its owner's is its only execution, so a partial execution is
+    /// never committed
+    pub(crate) fn check_commit(&self, tid: &TxnId) -> Result<(), EvalError> {
         self.check_txn(tid)?;
+        match self.txns.get(tid) {
+            Some(entry) if entry.active_execs() > 1 => Err(EvalError::RunningTransaction(format!(
+                "cannot commit {tid:?} with {} other execution(s) running",
+                entry.active_execs() - 1
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Transition `tid` to `Committing` after `check_commit`. The caller
+    /// must enter commit without awaiting after this check.
+    pub(crate) fn begin_commit_txn(&mut self, tid: &TxnId) -> Result<(), EvalError> {
+        self.check_commit(tid)?;
         if let Some(entry) = self.txns.get_mut(tid) {
-            if entry.active_execs() > 1 {
-                return Err(EvalError::RunningTransaction(format!(
-                    "cannot commit {tid:?} with {} other execution(s) running",
-                    entry.active_execs() - 1
-                )));
-            }
             entry.state = TxnState::Committing;
         }
         Ok(())
@@ -4221,28 +4219,22 @@ impl Manager {
         Some((participants.into_iter().collect(), entry.enter()))
     }
 
-    /// A peer's `Abort` for `tid`, acknowledged at once (#302 Option A). An
-    /// active transaction is marked `Aborted`, its requests' replies are no
-    /// longer awaited, its parked requests are dropped and its local locks
-    /// released, and its participants are taken for the returned
-    /// `ForwardAbort`. The entry stays `Aborted` until that forwarding and
-    /// every execution of it have finished, so a racing `Commit` is refused
-    /// rather than answered as for an absent one. An abort `from` above, a
-    /// node whose request under the transaction is running here and that
-    /// was not asked for any work (or from this node itself), also fails its pending
-    /// requests, waking their waiters: a child parked behind a lock might
-    /// otherwise keep them waiting indefinitely. One from elsewhere came
-    /// along a cycle from a node below, whose failure reaches an execution
-    /// still waiting as the reply it awaits, with its cause: that execution
-    /// forwards the abort as it fails. A
-    /// committing transaction
-    /// keeps its decision and its owner, which finishes it; the
-    /// acknowledgement cannot say so until #54. One already aborted, or
-    /// absent, has nothing left to forward
-    pub(crate) fn abort_txn(&mut self, tid: &TxnId, from: Option<&str>) -> Option<Work> {
-        let entry = self.txns.get_mut(tid);
-        if entry
-            .as_ref()
+    /// A peer's `Abort` for `tid`, acknowledged at once (#302 Option A).
+    /// The transaction is marked `Aborted`, its requests' replies are no
+    /// longer awaited, waking their waiters, its parked requests are
+    /// dropped and its local locks released, and its participants not yet
+    /// told are taken for the returned `ForwardAbort`. The entry stays
+    /// `Aborted` until that forwarding and every execution of it have
+    /// finished, so a racing `Commit` is refused rather than answered as for
+    /// an absent one. A repeated abort forwards nothing twice, but still
+    /// forwards to the participants a failed execution left (`fail_txn`). A
+    /// committing transaction keeps its decision and its owner, which
+    /// finishes it; the acknowledgement cannot say so until #54. An absent
+    /// one has nothing left to forward
+    pub(crate) fn abort_txn(&mut self, tid: &TxnId) -> Option<Work> {
+        if self
+            .txns
+            .get(tid)
             .is_some_and(|entry| entry.state == TxnState::Committing)
         {
             return None;
@@ -4250,42 +4242,16 @@ impl Manager {
         // Its waiters must not later wake for an abandoned transaction
         self.purge_parked_txn(tid);
         let entry = self.txns.get_mut(tid)?;
-        if entry.state == TxnState::Aborted {
-            return None;
-        }
         entry.state = TxnState::Aborted;
-        let running = entry.active_execs() > 0;
-        let from_above = from.is_none_or(|peer| {
-            let sender = format!("/p2p/{peer}");
-            entry.requesters.keys().any(|r| r.ends_with(&sender))
-                && !entry
-                    .txn
-                    .participants
-                    .iter()
-                    .any(|p| p.0.ends_with(&sender))
-        });
-        // From below, an execution still running hears of the failure in
-        // the reply it awaits, and forwards the abort as it fails
-        let below = !from_above && running;
-        let participants: Vec<_> = if below {
-            Vec::new()
-        } else {
-            std::mem::take(&mut entry.txn.participants)
-                .into_iter()
-                .collect()
-        };
+        let participants: Vec<_> = std::mem::take(&mut entry.txn.participants)
+            .into_iter()
+            .collect();
         let forwarding = (!participants.is_empty()).then(|| entry.enter());
         let idle = entry.active_execs() == 0;
-        if !below {
-            self.fail_replies(
-                |pending| pending.tid.as_ref() == Some(tid),
-                || {
-                    EvalError::RunningTransaction(format!(
-                        "{tid:?} received an abort while running"
-                    ))
-                },
-            );
-        }
+        self.fail_replies(
+            |pending| pending.tid.as_ref() == Some(tid),
+            || EvalError::RunningTransaction(format!("{tid:?} received an abort while running")),
+        );
         self.release_all_locks(tid);
         if idle {
             self.txns.remove(tid);

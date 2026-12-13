@@ -19,8 +19,13 @@ use super::update::format_expr;
 use super::{Manager, Symbol};
 use crate::net::NetworkEvent;
 use futures::future::{AbortHandle, Abortable};
+use futures::FutureExt;
+use std::any::Any;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 use tokio::sync::{mpsc, oneshot};
 
 /// Commands for embedding and frontends, using this runtime's interner. No
@@ -282,8 +287,15 @@ pub struct Runtime {
     state: State,
 }
 
+/// A task's panic, kept for the loop to raise
+type Panic = Rc<RefCell<Option<Box<dyn Any + Send>>>>;
+
 /// The loop's own state, apart from where its tasks run
 struct State {
+    /// A task panicked, perhaps inside `with`, leaving the `Manager`
+    /// half-mutated: the loop raises it at its next event, so the node stops
+    /// rather than serve that state
+    panicked: Panic,
     handle: ManagerHandle,
     inbox: Inbox,
     /// For tasks' events
@@ -329,6 +341,7 @@ impl Runtime {
             #[cfg(not(target_arch = "wasm32"))]
             local_set: tokio::task::LocalSet::new(),
             state: State {
+                panicked: Panic::default(),
                 handle: ManagerHandle::new(manager),
                 inbox: Inbox {
                     rx,
@@ -367,8 +380,10 @@ impl Runtime {
     }
 
     /// Run `task` beside the runtime's own, as an embedder's: it runs while
-    /// the runtime is driven, and is dropped with it
+    /// the runtime is driven, and is dropped with it. Like theirs, a panic
+    /// of it stops the runtime
     pub fn spawn(&mut self, task: impl Future<Output = ()> + 'static) {
+        let task = self.state.supervised(task);
         #[cfg(not(target_arch = "wasm32"))]
         self.local_set.spawn_local(task);
         #[cfg(target_arch = "wasm32")]
@@ -501,6 +516,9 @@ impl State {
 
     /// Handle `event` without yielding
     fn handle(&mut self, event: Event) {
+        if let Some(panic) = self.panicked.borrow_mut().take() {
+            std::panic::resume_unwind(panic);
+        }
         let mut after = None;
         match event {
             Event::Network(event) => {
@@ -701,10 +719,21 @@ impl State {
     fn spawn(&mut self, task: impl Future<Output = Finished> + 'static) {
         self.tasks += 1;
         let events = self.events.clone();
-        spawn_local(async move {
+        spawn_local(self.supervised(async move {
             let finished = task.await;
             let _ = events.send(Event::Finished(finished));
-        });
+        }));
+    }
+
+    /// `task`, keeping a panic of it for the loop to raise
+    fn supervised(&self, task: impl Future<Output = ()> + 'static) -> impl Future<Output = ()> {
+        let (panicked, events) = (self.panicked.clone(), self.events.clone());
+        async move {
+            if let Err(panic) = AssertUnwindSafe(task).catch_unwind().await {
+                panicked.borrow_mut().get_or_insert(panic);
+                let _ = events.send(Event::Changed);
+            }
+        }
     }
 
     fn watch(&mut self, session: u64, expr: Expr) -> Result<String, EvalError> {

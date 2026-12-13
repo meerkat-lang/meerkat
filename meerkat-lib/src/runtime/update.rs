@@ -21,6 +21,8 @@ pub struct Transaction {
     updates: Vec<Stmt>,
     values: HashMap<(Symbol, Symbol), Value>,
     txn_id: Option<TxnId>,
+    /// Its execution of `txn_id`, if registered when it was admitted
+    entered: Option<TxnExecution>,
 }
 
 impl Transaction {
@@ -36,6 +38,7 @@ impl Transaction {
             updates,
             values: HashMap::new(),
             txn_id: None,
+            entered: None,
         }
     }
 
@@ -52,6 +55,17 @@ impl Transaction {
             updates,
             values: HashMap::new(),
             txn_id: Some(txn_id),
+            entered: None,
+        }
+    }
+
+    /// `new_with_id` for an update whose execution of `txn_id` was
+    /// registered when it was admitted, so an abort arriving before it runs
+    /// finds it
+    pub(crate) fn entered(txn_id: TxnId, execution: TxnExecution, updates: Vec<Stmt>) -> Self {
+        Self {
+            entered: Some(execution),
+            ..Self::new_with_id(txn_id, updates)
         }
     }
 
@@ -90,21 +104,30 @@ impl Transaction {
         &mut self,
         handle: &mut ManagerHandle,
     ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
-        let given = self.txn_id.take();
+        let (given, entered) = (self.txn_id.take(), self.entered.take());
         let (mut tid, mut execution) = handle.with(|m| {
             let tid = given.unwrap_or_else(|| TxnId::new(m.node_id));
-            m.check_txn_active(&tid)?;
-            let execution = m.enter_txn(&tid);
-            if execution.is_nested() {
-                // Only a peer reusing the ID of a transaction executing here
-                // sends this: updates are not action statements, and a forwarded
-                // update carries its own ID. Applying it would install values
-                // read from that transaction's uncommitted writes
-                return Err(EvalError::RunningTransaction(format!(
-                    "cannot apply a code update inside executing transaction {tid:?}"
-                )));
+            let execution = entered.unwrap_or_else(|| m.enter_txn(&tid));
+            let refused = m.check_txn_active(&tid).and_then(|()| {
+                if execution.is_nested() {
+                    // Only a peer reusing the ID of a transaction executing
+                    // here sends this: updates are not action statements,
+                    // and a forwarded update carries its own ID. Applying it
+                    // would install values read from that transaction's
+                    // uncommitted writes
+                    return Err(EvalError::RunningTransaction(format!(
+                        "cannot apply a code update inside executing transaction {tid:?}"
+                    )));
+                }
+                Ok(())
+            });
+            match refused {
+                Ok(()) => Ok((tid, execution)),
+                Err(error) => {
+                    m.leave_txn(&tid, execution);
+                    Err(error)
+                }
             }
-            Ok((tid, execution))
         })?;
         let result = self.try_apply(handle, &mut tid, &mut execution).await;
         let result = handle.with(|m| m.finish_txn(&tid, result));
@@ -312,10 +335,11 @@ impl Transaction {
             .collect();
         let graphs = manager.graphs_of(&ast, services, &staged);
         manager.check_graphs(&graphs)?;
+        // Whether it may commit is checked before anything is installed.
         // `commit` is synchronous and only errors before mutating local state,
         // so entering `Committing` afterwards lets `apply` abort participants
         // once on pre-commit failure without sending duplicate `Abort`s.
-        manager.check_txn(tid)?;
+        manager.check_commit(tid)?;
         self.commit(manager, tid, ast)?;
         manager.begin_commit_txn(tid)?;
 
@@ -1028,5 +1052,48 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// An update whose transaction has another execution still running when
+    /// it would install, such as a nested lock request, is refused before it
+    /// changes anything: values and declarations stay as they were
+    #[tokio::test]
+    async fn update_refused_commit_installs_nothing() {
+        let mut node = TestNode::new("service s { var x = 0; }").await;
+        let [s, x] = node.syms(["s", "x"]);
+        node.with(|m| {
+            let before = m.unified_ast().to_vec();
+            let updates =
+                crate::runtime::parser::parse_string("update s { var x = 5; }", &mut m.interner)
+                    .unwrap();
+            let mut update = Transaction::new(updates);
+            update.values.insert((s, x), Value::Int { val: 5 });
+            let tid = TxnId::new(m.node_id);
+            let owner = m.enter_txn(&tid);
+            let group = LockGroup {
+                service_level_lock: false,
+                reads: HashSet::new(),
+                writes: HashSet::from(["x".into()]),
+            };
+            m.lock_locally(
+                &tid,
+                &HashMap::from([("s".into(), group)]),
+                &mut Default::default(),
+            )
+            .unwrap();
+            let nested = m.enter_txn(&tid);
+            let refused = update.install(m, &tid);
+            assert!(
+                matches!(refused, Err(EvalError::RunningTransaction(_))),
+                "{:?}",
+                refused.map(|_| ())
+            );
+            assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 0 });
+            assert_eq!(m.unified_ast(), before);
+            assert_eq!(m.txns[&tid].state, crate::runtime::txn::TxnState::Active);
+            drop(nested);
+            m.release_all_locks(&tid);
+            m.leave_and_remove_txn(&tid, owner);
+        });
     }
 }

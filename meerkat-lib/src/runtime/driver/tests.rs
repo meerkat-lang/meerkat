@@ -179,13 +179,12 @@ async fn embedding_preserves_sessions_and_stops_between_commands() {
 }
 
 // While a command waits on an RPC, the node keeps serving: another session's
-// command runs and a commit is answered at once. A peer's abort of the
-// command's transaction, which this node originated, is acknowledged at once.
-// The read still awaits the owner's reply, which says why it failed; the
-// command's cleanup then forwards the abort to the owner, and the session
-// goes on.
+// command runs and a commit is answered at once. An abort of the suspended
+// transaction is acknowledged at once and wakes the waiting read with an
+// error, without waiting for the owner's reply; the reply arriving later is
+// dropped. Its participant, the owner, is sent the abort.
 #[tokio::test]
-async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_is_acknowledged_at_once() {
+async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
     let (net, _) = listening(false).await;
     let (mut owner, owner_addr) = listening(false).await;
     let mut runtime = runtime_on(Some(net)).await;
@@ -252,42 +251,37 @@ async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_is_acknowledged_at_on
                 reply_to: owner_addr.0.clone(),
             }))
             .unwrap();
-        assert!(matches!(
-            receive(&mut owner).await,
-            MeerkatMessage::AbortResponse { request_id: 901 }
-        ));
-        // The read fails with the owner's reply, and the command's own
-        // cleanup forwards the abort to the owner, once
+        // The acknowledgement and the abort forwarded to the owner travel on
+        // separate streams, so either may arrive first
+        let mut acknowledged = false;
+        let mut forwarded = false;
+        while !(acknowledged && forwarded) {
+            match receive(&mut owner).await {
+                MeerkatMessage::AbortResponse { request_id: 901 } => acknowledged = true,
+                MeerkatMessage::Abort {
+                    request_id, txn_id, ..
+                } if txn_id == tid => {
+                    assert!(!forwarded, "the abort was forwarded twice");
+                    forwarded = true;
+                    send(
+                        &mut owner,
+                        &reply_to,
+                        MeerkatMessage::AbortResponse { request_id },
+                    )
+                    .await;
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+        let result = request.await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        // The owner's late reply is dropped, and the session goes on
         handle
             .deliver(message(MeerkatMessage::LookupError {
                 request_id,
                 error: "too late".into(),
             }))
             .unwrap();
-        let MeerkatMessage::Abort {
-            request_id: forwarded,
-            txn_id,
-            ..
-        } = receive(&mut owner).await
-        else {
-            panic!("the abort was not forwarded")
-        };
-        assert_eq!(txn_id, tid);
-        send(
-            &mut owner,
-            &reply_to,
-            MeerkatMessage::AbortResponse {
-                request_id: forwarded,
-            },
-        )
-        .await;
-        let result = request.await.unwrap();
-        assert!(
-            result
-                .as_ref()
-                .is_err_and(|e| e.to_string().contains("too late")),
-            "{result:?}"
-        );
         assert_eq!(
             handle
                 .submit(0, expression(2))
@@ -301,7 +295,7 @@ async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_is_acknowledged_at_on
     };
     let tid = tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(script))
         .await
-        .expect("the node kept serving while the read waited");
+        .expect("the abort did not wake the waiting read");
     // Settle the forwarding task's acknowledgement
     let mut probe = runtime.fork();
     tokio::time::timeout(
@@ -1713,4 +1707,44 @@ async fn watch_is_nonblocking_local_and_rejects_remote_in_helpers() {
     let refused = runtime.state.watch(0, remote_in_tuple);
     assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
     assert_eq!(runtime.state.sessions[&0].watches.len(), 1);
+}
+
+/// A task that panics, perhaps inside `with`, may leave the `Manager`
+/// half-mutated: the runtime stops rather than serve it, whether the task is
+/// the runtime's own or an embedder's
+#[tokio::test]
+async fn a_panicking_task_stops_the_runtime() {
+    use futures::FutureExt;
+    for embedder in [false, true] {
+        let mut runtime = runtime().await;
+        let mut handle = runtime.fork();
+        let task = async move {
+            handle.with(|m| {
+                m.interner.insert("half-done");
+                panic!("a task's mutation failed");
+            })
+        };
+        if embedder {
+            runtime.spawn(task);
+        } else {
+            // As the loop spawns its work: inside the runtime's `LocalSet`
+            let Runtime { local_set, state } = &mut runtime;
+            local_set
+                .run_until(async {
+                    state.spawn(async move {
+                        task.await;
+                        Finished::Work
+                    })
+                })
+                .await;
+        }
+        let serving = runtime.serve_until(std::future::pending::<()>());
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::panic::AssertUnwindSafe(serving).catch_unwind(),
+        )
+        .await
+        .expect("the runtime kept serving after the panic");
+        assert!(stopped.is_err());
+    }
 }

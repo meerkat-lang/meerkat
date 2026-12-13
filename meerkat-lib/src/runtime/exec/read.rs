@@ -131,7 +131,7 @@ impl ManagerHandle {
             Err(e) => {
                 // Could not acquire the read lock (e.g. conflict): release any
                 // locks taken and do not keep this transaction prepared.
-                self.discard_failed_participant_txn(&tid, execution).await;
+                self.with(|m| m.fail_txn(&tid, execution));
                 Err(e)
             }
         }

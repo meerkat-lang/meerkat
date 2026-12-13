@@ -126,19 +126,6 @@ impl ManagerHandle {
         error.map_or(Ok(()), Err)
     }
 
-    /// Centralized cleanup for a participant transaction that encountered a
-    /// terminal failure: release local locks, abort sub-participants, and
-    /// remove the entry once no active execution remains.
-    pub(crate) async fn discard_failed_participant_txn(
-        &mut self,
-        tid: &TxnId,
-        execution: TxnExecution,
-    ) {
-        self.with(|m| m.release_all_locks(tid));
-        self.abort_participants(tid).await;
-        self.with(|m| m.leave_and_remove_txn(tid, execution));
-    }
-
     /// Tell every participant of `tid` to abort, once
     pub(crate) async fn abort_participants(&mut self, tid: &TxnId) {
         if let Some((participants, execution)) = self.with(|m| m.begin_abort(tid)) {
@@ -163,7 +150,7 @@ impl ManagerHandle {
     /// Participant side: a peer's `Abort` for `tid` (`Manager::abort_txn`),
     /// with its forwarding awaited
     pub async fn abort_participant(&mut self, tid: &TxnId) {
-        if let Some(work) = self.with(|m| m.abort_txn(tid, None)) {
+        if let Some(work) = self.with(|m| m.abort_txn(tid)) {
             self.serve(work).await;
         }
     }

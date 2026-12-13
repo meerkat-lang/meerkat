@@ -57,8 +57,7 @@ impl ManagerHandle {
                     // Its owner may have finished meanwhile
                     self.with(|m| m.leave_txn(&txn_id, execution));
                 } else {
-                    self.discard_failed_participant_txn(&txn_id, execution)
-                        .await;
+                    self.with(|m| m.fail_txn(&txn_id, execution));
                 }
                 Err(e)
             }

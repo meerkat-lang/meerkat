@@ -567,24 +567,20 @@ As built:
   `ForwardCommit` and `ForwardAbort`. `take_woken` starts the woken parked
   requests, oldest first, for the loop to spawn after each event.
 - The transition table is `Manager::begin_participant_commit` and
-  `Manager::abort_txn`. An originator's `begin_commit_txn` also refuses while
-  another execution of its transaction runs. A participant request still
-  executing when its transaction is aborted answers with its error.
-- One refinement of the table: an `Abort` for an `Active` transaction with a
-  running execution wakes that execution's waits, and takes its participants
-  for `ForwardAbort`, only when it comes from above: from a peer whose
-  request under the transaction is running here (`TxnEntry::requesters`) and
-  which this node has not asked for work. Otherwise it came along a cycle
-  from below, from a node whose failure is already on its way back as the
-  reply the execution awaits; the entry is marked `Aborted` and its locks
-  released at once, but the execution keeps waiting and forwards the abort
-  itself as it fails. Waking it would replace the failure's cause, such as
-  a refused read-back, with "received an abort", on every node up the chain.
-  An originator has no requester, so a peer's abort never wakes it.
-  `real_network_readback_cycles` covers this for five cycle shapes. Waking
-  from above is still needed now: a child parked behind a lock is kept alive
-  by keepalives indefinitely. PR 5's lock waits have no reply to deliver a
-  cause, so an abort from below must wake them regardless.
+  `Manager::abort_txn`. An originator's `check_commit` also refuses while
+  another execution of its transaction runs, before anything is installed.
+  A participant request still executing when its transaction is aborted
+  answers with its error. An `Abort` of an `Aborted` entry forwards to the
+  participants not yet told, so none is told twice and none is left out.
+- Aborts flow down from the originator. A participant whose execution fails
+  (`Manager::fail_txn`) marks its entry `Aborted` and releases its locks, but
+  leaves its own participants to its originator's abort, which reaches them
+  through that entry; the entry goes once they are told. Before, it aborted
+  them itself, and along a cycle that abort reached a node above it and,
+  under this PR's wake on abort, woke that node's wait for this very reply,
+  replacing the failure's cause, such as a refused read-back, with
+  "received an abort" on every node up the chain.
+  `real_network_readback_cycles` covers this for five cycle shapes.
 - A local update's first-value wait is an admission like a peer's, whose
   outcome goes to a oneshot (`UpdateReply::Local`), completed by
   `complete_code_updates` after each event or at its deadline. A peer's
@@ -599,6 +595,12 @@ As built:
 - A nested lock request that fails after its outer execution finished
   removes the `Aborted` entry it was the last execution of
   (`Manager::leave_txn`).
+- A peer's update under a transaction is entered when admitted, like
+  `Work::Parked`, so an abort arriving before its task runs stops it.
+- Each task runs supervised: a panic, perhaps inside `with`, is kept for the
+  loop, which raises it at its next event, so the node stops rather than
+  serve a half-mutated `Manager` (Rule 8). Embedders' tasks from
+  `Runtime::spawn` are supervised alike.
 - `Runtime` is `{ local_set, state }`. A sessionful command runs as a task
   with a copy of its session's bindings and clock and sends a `Boundary`
   after each statement; the loop records them, shows the output, checks

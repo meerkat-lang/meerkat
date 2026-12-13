@@ -193,8 +193,8 @@ fn lock_of(node: &mut TestNode, service: Symbol, var: Symbol) -> VarLock {
     node.with(|m| m.services[&service].vars[&var].lock.clone())
 }
 
-/// An abort, from above, of a participant suspended on a remote read is
-/// acknowledged at once. Its local locks are released while its abort still awaits the node
+/// An abort of a participant suspended on a remote read is acknowledged at
+/// once. Its local locks are released while its abort still awaits the node
 /// it read from, which receives that abort once; the suspended execution
 /// wakes and fails; and a `Commit` arriving while it unwinds is refused, not
 /// answered as for an absent transaction
@@ -218,8 +218,7 @@ async fn abort_of_a_suspended_participant() {
     serving(&mut b, received(&mut far, lookup)).await;
     assert!(matches!(lock_of(&mut b, s, x), VarLock::WriteLocked(holder) if holder == tid));
 
-    // From the origin, above it; enqueued together, so both are handled
-    // before the woken execution runs
+    // Enqueued together, so both are handled before the woken execution runs
     let inbox = b.inbox();
     let from_origin = |msg| NetworkEvent::MessageReceived {
         peer: origin.local_peer_id().to_string(),
@@ -756,4 +755,125 @@ async fn shutdown_deadline_ends_a_committing_participant() {
         assert!(m.txns.is_empty());
         assert!(m.pending_replies.is_empty());
     });
+}
+
+/// A peer's update under a transaction is entered when admitted, so an abort
+/// arriving before its task runs stops it: nothing is installed, and its
+/// admission and the transaction's entry both go
+#[tokio::test]
+async fn update_admitted_before_an_abort_does_not_install() {
+    let mut node = TestNode::new("service s { var x = 0; }").await;
+    let [s, x] = node.syms(["s", "x"]);
+    let tid = TxnId::new(7);
+    node.run(|mut h| async move {
+        let group = crate::net::LockGroup {
+            service_level_lock: false,
+            reads: Default::default(),
+            writes: ["x".into()].into_iter().collect(),
+        };
+        h.handle_lock_request(tid.clone(), HashMap::from([("s".into(), group)]))
+            .await
+            .unwrap();
+        let update = MeerkatMessage::UpdateServiceRequest {
+            request_id: 567,
+            txn_id: Some(tid.clone()),
+            service_name: "s".into(),
+            source: "update s { var x = 5; }".into(),
+            reply_to: String::new(),
+        };
+        // Both dispatched before the update's task runs
+        let work = h.with(|m| m.dispatch(from_peer(update))).expect("admitted");
+        assert!(h.with(|m| m.abort_txn(&tid)).is_none());
+        h.serve(work).await;
+        h.with(|m| {
+            assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 0 });
+            assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+            assert!(m.admitted_updates.is_empty());
+            assert!(m.txns.is_empty());
+        });
+    })
+    .await;
+}
+
+/// A participant whose execution fails releases its locks but leaves its
+/// own participants to its originator's abort: telling them itself could
+/// wake a node above it, which awaits its reply with the cause. Marked
+/// `Aborted` by the failure, its entry still forwards that later abort,
+/// once, then goes
+#[tokio::test]
+async fn failed_participant_leaves_its_participants_to_its_originators_abort() {
+    let (mut far, far_address) = listening().await;
+    let (mut origin, origin_address) = listening().await;
+    let (mut b, b_address) = node_with_remotes(
+        "service r { var v = 0; } service s { var x = 0; var y = 0; }",
+        &["r"],
+        &far_address,
+    )
+    .await;
+    let [r, v, s, x, y] = b.syms(["r", "v", "s", "x", "y"]);
+    let tid = TxnId::new(7);
+    let fails = ActionStmt::Assert(
+        Expr::Literal {
+            val: Value::Bool { val: false },
+        },
+        "fails".into(),
+    );
+    let stmts = [set(x, int(1)), set(y, read(r, v)), fails];
+    let request = action_request(&mut b, 1, "s", &stmts, &origin_address, &tid);
+    send(&mut origin, &b_address, request).await;
+    let (lookup_id, lookup_to) = serving(&mut b, received(&mut far, lookup)).await;
+    send(&mut far, &Address::new(lookup_to), answer(lookup_id, 5)).await;
+    let error = serving(&mut b, async {
+        received(&mut origin, |msg| match msg {
+            MeerkatMessage::ActionResponse { success, error, .. } => Some((success, error)),
+            _ => None,
+        })
+        .await
+    })
+    .await;
+    assert!(matches!(error, (false, Some(e)) if e.contains("fails")));
+    b.with(|m| {
+        assert_eq!(m.txns[&tid].state, TxnState::Aborted);
+        assert!(m.txns[&tid].txn.participants.contains(&far_address));
+        assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+    });
+    let told = tokio::time::timeout(Duration::from_millis(200), async {
+        tokio::select! {
+            msg = received(&mut far, |msg| matches!(msg, MeerkatMessage::Abort { .. }).then_some(msg)) => msg,
+            () = b.serve() => unreachable!(),
+        }
+    })
+    .await;
+    assert!(
+        told.is_err(),
+        "the failed participant aborted its own: {told:?}"
+    );
+
+    let abort = MeerkatMessage::Abort {
+        request_id: 2,
+        txn_id: tid.clone(),
+        reply_to: origin_address.0.clone(),
+    };
+    send(&mut origin, &b_address, abort).await;
+    let (request_id, ack_to) = serving(&mut b, async {
+        received(&mut far, |msg| match msg {
+            MeerkatMessage::Abort {
+                request_id,
+                reply_to,
+                ..
+            } => Some((request_id, reply_to)),
+            _ => None,
+        })
+        .await
+    })
+    .await;
+    send(
+        &mut far,
+        &Address::new(ack_to),
+        MeerkatMessage::AbortResponse { request_id },
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(1), b.wait_until(|m| m.txns.is_empty()))
+        .await
+        .expect("the abort's forwarding finishes");
 }

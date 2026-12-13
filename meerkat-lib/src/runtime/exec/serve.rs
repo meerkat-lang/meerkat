@@ -149,10 +149,7 @@ impl ManagerHandle {
                 .await
                 .map(|()| None),
         };
-        self.with(|m| {
-            m.finish_request(&request);
-            m.answer_parked(request, result)
-        });
+        self.with(|m| m.answer_parked(request, result));
     }
 
     /// Apply a peer's admitted code update, then hold it for its first values

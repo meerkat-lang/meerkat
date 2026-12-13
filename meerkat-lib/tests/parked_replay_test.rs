@@ -106,6 +106,19 @@ impl Setup {
         }
     }
 
+    /// Abort `tid` on `mid` as its originator does once the action fails,
+    /// with the stand-in child serving the abort `mid` forwards: a failed
+    /// participant leaves its own participants to that abort
+    async fn abort(&mut self, tid: &TxnId) {
+        tokio::select! {
+            biased;
+            () = self.mid.abort_participant(tid) => {}
+            _ = child_peer(&mut self.peer_net, &mut self.child, &mut self.served) => {
+                unreachable!("the stand-in child runs until the abort finishes")
+            }
+        }
+    }
+
     /// What the child has buffered for `rc.cv` under `tid`, or its committed
     /// value if the transaction buffered nothing.
     fn child_cv(&mut self, tid: &TxnId) -> i32 {
@@ -368,6 +381,7 @@ async fn test_a_replay_that_dispatches_a_different_action_to_the_same_target_fai
         other => panic!("a diverging replay must fail the transaction, got: {other:?}"),
     }
     assert_eq!(s.served.len(), 1, "the diverging action must not be sent");
+    s.abort(&tid).await;
     assert!(!s.mid.with(|m| m.txns.contains_key(&tid)));
     assert_eq!(s.child_cv(&tid), 1, "the child was told to abort");
 }
@@ -397,6 +411,7 @@ async fn test_a_replay_that_dispatches_to_a_different_target_fails() {
         other => panic!("a diverging replay must fail the transaction, got: {other:?}"),
     }
     assert_eq!(s.served.len(), 1, "the diverging action must not be sent");
+    s.abort(&tid).await;
     assert!(!s.mid.with(|m| m.txns.contains_key(&tid)));
     assert_eq!(s.child_cv(&tid), 1, "the child was told to abort");
 }
@@ -427,6 +442,7 @@ async fn test_a_replay_that_skips_a_recorded_dispatch_fails() {
         ),
         other => panic!("a replay that skips a recorded dispatch must fail, got: {other:?}"),
     }
+    s.abort(&tid).await;
     assert!(!s.mid.with(|m| m.txns.contains_key(&tid)));
     assert_eq!(s.child_cv(&tid), 1, "the child was told to abort");
 }

@@ -428,10 +428,6 @@ pub struct TxnEntry {
     /// reservations or participants after that boundary, even if its owner
     /// is still executing while it waits for commit acknowledgements.
     pub(crate) participants_frozen: bool,
-    /// The reply addresses of the peers whose requests under this
-    /// transaction are running here, with how many: the nodes above its
-    /// executions in the transaction's chain
-    pub(crate) requesters: HashMap<String, usize>,
 }
 
 impl TxnEntry {
@@ -442,7 +438,6 @@ impl TxnEntry {
             active_execs: Rc::default(),
             adopted: HashSet::new(),
             participants_frozen: false,
-            requesters: HashMap::new(),
         }
     }
 

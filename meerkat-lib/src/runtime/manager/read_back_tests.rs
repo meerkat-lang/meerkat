@@ -936,7 +936,7 @@ fn registration_lifecycle() {
         let execution = manager.enter_txn(&tid);
         assert_eq!(manager.txns[&tid].active_execs(), 2);
         // An abort while it runs marks it, and leaves it to its executions
-        assert!(manager.abort_txn(&tid, None).is_none());
+        assert!(manager.abort_txn(&tid).is_none());
         assert_eq!(manager.txns[&tid].state, TxnState::Aborted);
         assert!(manager.finish_txn(&tid, Ok(())).is_err());
         drop(execution);
@@ -1378,37 +1378,36 @@ async fn abort_then_success(peer: &mut NetworkActor, late: bool) -> TxnId {
         )
         .await;
         send(peer, &reply_to, abort).await;
-        // Each travels on its own stream, so they arrive in either order:
-        // the unrelated read and the acknowledgement
-        let (mut read, mut acknowledged) = (false, false);
-        while !(read && acknowledged) {
+        // Each travels on its own stream, so they arrive in any order: the
+        // unrelated read, the acknowledgement, and the abort forwarded to
+        // this participant once
+        let (mut read, mut acknowledged, mut forwarded) = (false, false, false);
+        while !(read && acknowledged && forwarded) {
             match receive(peer).await {
                 MeerkatMessage::LookupResponse {
                     request_id: 9001, ..
                 } => read = true,
                 MeerkatMessage::AbortResponse { request_id: 9002 } => acknowledged = true,
+                MeerkatMessage::Abort {
+                    request_id,
+                    reply_to,
+                    txn_id,
+                } => {
+                    assert_eq!(txn_id, tid);
+                    assert!(!forwarded, "the abort was forwarded twice");
+                    forwarded = true;
+                    send(
+                        peer,
+                        &reply_to,
+                        MeerkatMessage::AbortResponse { request_id },
+                    )
+                    .await;
+                }
                 other => panic!("unexpected message: {other:?}"),
             }
         }
-        // The abort came from below, from the participant the originator
-        // waits on: it still awaits this reply, then fails, and its cleanup
-        // forwards the abort here once
+        // Too late: the originator has stopped waiting for it
         send(peer, &reply_to, success).await;
-        let MeerkatMessage::Abort {
-            request_id,
-            reply_to,
-            txn_id,
-        } = receive(peer).await
-        else {
-            panic!("expected the forwarded abort")
-        };
-        assert_eq!(txn_id, tid);
-        send(
-            peer,
-            &reply_to,
-            MeerkatMessage::AbortResponse { request_id },
-        )
-        .await;
     }
     tid
 }
@@ -1455,12 +1454,11 @@ async fn peer_address(peer: &mut NetworkActor) -> String {
     format!("{}/p2p/{}", addrs[0].0, peer.local_peer_id())
 }
 
-/// An abort a participant sends its originator while the originator waits
-/// on it is acknowledged at once, and fails the originator however the
-/// participant then replies; one reaching it while it commits is
-/// acknowledged without undoing the commit
+/// An abort reaching an originator while it waits on a participant wakes it
+/// at once, failing it however the participant replies later; one reaching
+/// it while it commits is acknowledged without undoing the commit
 #[tokio::test]
-async fn abort_fails_a_waiting_originator_but_cannot_undo_its_commit() {
+async fn abort_wakes_a_waiting_originator_but_cannot_undo_its_commit() {
     for late in [false, true] {
         let (mut origin, _) = test_node("s").await;
         let (mut peer, address) = listening().await;
@@ -1524,7 +1522,7 @@ fn aborted_execution_neither_parks_nor_retries() {
     let mut manager = Manager::default();
     let tid = TxnId::new(1);
     let execution = manager.enter_txn(&tid);
-    assert!(manager.abort_txn(&tid, None).is_none());
+    assert!(manager.abort_txn(&tid).is_none());
     let wait = EvalError::WaitOn(WaitKey::Service(ServiceNetId("s".into())));
     assert!(matches!(
         manager.finish_txn::<()>(&tid, Err(wait)),
@@ -1920,8 +1918,11 @@ async fn initialization_update_and_lock_request_lifetimes() {
                                 assert!(!m.is_txn_executing(&tid));
                                 assert!(m.txns.contains_key(&tid));
                             });
-                            h.abort_participant(&tid).await;
                         }
+                        // Its originator, as this test stands in for one,
+                        // aborts it: a failed participant leaves its own
+                        // participants to that abort
+                        h.abort_participant(&tid).await;
                         result
                     }
                 }

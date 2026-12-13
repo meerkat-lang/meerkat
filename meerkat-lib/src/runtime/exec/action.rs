@@ -234,7 +234,7 @@ impl ManagerHandle {
             Ok(exec_error)
         })?;
         if let Some(e) = exec_error {
-            self.discard_failed_participant_txn(&tid, execution).await;
+            self.with(|m| m.fail_txn(&tid, execution));
             return Err(e);
         }
         Ok(())

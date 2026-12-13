@@ -69,3 +69,58 @@ jobs:
       # built, so no node spends its startup timeout compiling.
       - name: Run multi-node tests
         run: python3 scripts/test_mkn.py
+
+  browser:
+    name: Browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions: {}
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      # Monitors outbound network calls and can enforce egress policy. Audit mode
+      # records unexpected traffic without blocking while CI hardening is tuned.
+      - name: Harden runner
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c  # v2.23.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installs the version, profile, components and targets in rust-toolchain.toml.
+      - name: Install Rust
+        run: rustup toolchain install
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          shared-key: browser
+
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02  # v2.91.1
+        with:
+          tool: wasm-pack
+
+      - name: Build server binary
+        run: cargo build --locked -p meerkat
+
+      - name: Build browser client (WASM)
+        run: wasm-pack build --target web --out-dir www/pkg --dev meerkat-wasm -- --locked
+
+      - name: Install Playwright
+        run: |
+          python3 -m venv "$RUNNER_TEMP/playwright-venv"
+          "$RUNNER_TEMP/playwright-venv/bin/python" -m pip install --no-cache-dir playwright
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v google-chrome-stable >/dev/null 2>&1; then
+            "$RUNNER_TEMP/playwright-venv/bin/python" -m playwright install chromium
+          fi
+
+      - name: Run browser helper unit tests
+        run: python3 -m unittest -v scripts/test_browser.py
+
+      - name: Run headless browser E2E test
+        run: |
+          "$RUNNER_TEMP/playwright-venv/bin/python" scripts/test_browser.py --verbose

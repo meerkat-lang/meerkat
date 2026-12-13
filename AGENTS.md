@@ -29,6 +29,11 @@ Address already in use (is another node still running on this port?)". Find and
 stop it with `ps -C meerkat -o pid,args`. Stop any server you start by hand
 when you're done with it.
 
+CI also runs a parallel `Browser` job (`python3 scripts/test_browser.py`) that
+builds `meerkat-wasm` with `wasm-pack`, starts a live server on OS-assigned
+ports, and verifies initial rendering and reactive WebSocket updates in
+headless Chromium via Playwright (#243).
+
 ## Rust Toolchain
 
 `rust-toolchain.toml` pins the Rust version for local builds, the pre-commit

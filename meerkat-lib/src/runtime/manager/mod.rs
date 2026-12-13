@@ -26,7 +26,7 @@ use crate::runtime::txn::{
     TxnExecution, TxnId, TxnState, VClock, VarState, WaitKey,
 };
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -440,20 +440,26 @@ impl ParkedRequest {
     }
 }
 
+/// A peer's code update request, keyed by the peer that sent it and its
+/// request ID: IDs are counters local to each peer, so two peers can use the
+/// same one
+type UpdateKey = (String, u64);
+
 /// A peer's code update request, from its admission until it is answered
-struct UpdateRequest {
-    request_id: u64,
-    /// The peer that sent the request
-    peer: String,
+struct Admission {
     /// Where the request is answered
     reply_to: String,
+    stage: AdmissionStage,
 }
 
-/// An applied code update awaiting the first values of its new defs
-struct Completing {
-    request: UpdateRequest,
-    defs: Vec<(Symbol, Symbol)>,
-    deadline: TimerInstant,
+enum AdmissionStage {
+    /// Being applied
+    Applying,
+    /// Applied, awaiting the first values of its new defs
+    Completing {
+        defs: Vec<(Symbol, Symbol)>,
+        deadline: TimerInstant,
+    },
 }
 
 /// Why a watch that reads a remote service is refused
@@ -517,11 +523,12 @@ pub struct Manager {
     /// graphs change: with later versions of the other inputs they may be
     /// taken (the owner's transaction may have changed several functions)
     deferred_deliveries: Vec<DeferredDelivery>,
-    /// Shared by server dispatch and RPC waits; completing never starts an RPC.
-    completing_updates: Vec<Completing>,
-    /// The code updates being applied, innermost last: one that waits on a
-    /// remote call lets the node serve other requests, more updates among them
-    applying_updates: Vec<UpdateRequest>,
+    /// The peers' code update requests being applied or awaiting first
+    /// values, each admitted once and retired once when answered. One being
+    /// applied may wait on a remote call, during which the node serves other
+    /// requests, more updates among them. Shared by server dispatch and RPC
+    /// waits; completing never starts an RPC.
+    admitted_updates: BTreeMap<UpdateKey, Admission>,
     /// (Probabilistically) unique identifier of this node, used in transaction
     /// ids so ids minted on different nodes never collide.
     pub node_id: u64,
@@ -642,8 +649,7 @@ impl Manager {
             network_closed: false,
             shutdown_deadline: None,
             deferred_deliveries: Vec::new(),
-            completing_updates: Vec::new(),
-            applying_updates: Vec::new(),
+            admitted_updates: BTreeMap::new(),
             node_id: Self::random_node_id(),
             txns: HashMap::new(),
             wait_queue: HashMap::new(),
@@ -1267,19 +1273,21 @@ impl Manager {
         }
         let execution = self.enter_txn(&tid);
         self.txn_mut(&tid).service_locked.insert(id.clone());
-        // Register the service (with its real `ServiceNetId`) before
-        // evaluating any declarations, so action closures built during
-        // initialization are stamped with the correct `ServiceNetId`
-        // instead of `service_net_id_for_name`'s bare-name fallback
-        let inserted = !local_service_names(&self.unified_ast).contains(&name);
-        if inserted {
-            self.unified_ast.push(Stmt::Service {
-                name,
-                decls: decls.clone(),
-            });
-        }
-
-        let mut graphs = self.service_graphs([name]);
+        // The service's declaration joins the installed ones only once it
+        // commits, so a code update applied while it initializes neither
+        // reads nor erases it. Until then its graphs are those of the
+        // declarations with it added
+        let declaration = Stmt::Service {
+            name,
+            decls: decls.clone(),
+        };
+        let pending_ast = (!local_service_names(&self.unified_ast).contains(&name))
+            .then(|| [&self.unified_ast[..], std::slice::from_ref(&declaration)].concat());
+        let mut graphs = self.graphs_of(
+            pending_ast.as_deref().unwrap_or(&self.unified_ast),
+            [name],
+            &HashMap::new(),
+        );
 
         // Earlier services may already depend on this not-yet-created owner.
         // Reuse initialization's deferred publication to complete those inputs.
@@ -1309,6 +1317,10 @@ impl Manager {
             // below; the other services' follow from the same declarations
             // and do not change
             self.check_graphs(&graphs)?;
+            // Register the service (with its real `ServiceNetId`) before
+            // evaluating any declarations, so action closures built during
+            // initialization are stamped with the correct `ServiceNetId`
+            // instead of `service_net_id_for_name`'s bare-name fallback
             previous_service = self.services.insert(
                 name,
                 Service {
@@ -1370,7 +1382,8 @@ impl Manager {
                     let read = self.remote_functions_read(self.txn(&tid));
                     if read.len() > published {
                         published = read.len();
-                        let mut graphs = self.graphs_of(&self.unified_ast, [svc_name], &read);
+                        let ast = pending_ast.as_deref().unwrap_or(&self.unified_ast);
+                        let mut graphs = self.graphs_of(ast, [svc_name], &read);
                         self.check_graphs(&graphs)?;
                         self.services.get_mut(&svc_name).unwrap().graphs =
                             graphs.remove(&svc_name).unwrap_or_default();
@@ -1445,6 +1458,9 @@ impl Manager {
             let graphs = std::mem::take(&mut self.services.get_mut(&svc_name).unwrap().graphs);
             self.update_service_graphs(svc_name, graphs);
             self.services.get_mut(&svc_name).unwrap().initializing = None;
+            if pending_ast.is_some() {
+                self.unified_ast.push(declaration);
+            }
             self.release_all_locks(&tid);
             self.leave_and_remove_txn(&tid, execution);
             for member in deferred_members {
@@ -1460,30 +1476,9 @@ impl Manager {
                     self.services.insert(svc_name, previous);
                 }
             }
-            // A failed local instance must not erase an existing import
-            if inserted {
-                self.unified_ast.retain(
-                    |stmt| !matches!(stmt, Stmt::Service { name, .. } if *name == svc_name),
-                );
-            }
             self.release_all_locks(&tid);
             self.leave_and_remove_txn(&tid, execution);
         }
-
-        // Post-condition: If we return an error, ensure no phantom service was left in the AST
-        debug_assert!(
-            result.is_ok()
-                || !inserted
-                || !self.unified_ast.iter().any(|s| {
-                    if let Stmt::Service { name: existing, .. } = s {
-                        *existing == svc_name
-                    } else {
-                        false
-                    }
-                }),
-            "Invariant violation: phantom service leaked into unified_ast on failure"
-        );
-
         result
     }
 
@@ -2253,16 +2248,15 @@ impl Manager {
         source: &str,
         reply_to: String,
     ) {
-        let mut request = UpdateRequest {
-            request_id,
-            peer,
-            reply_to,
-        };
+        let key = (peer, request_id);
         let pending = self
-            .admitted_updates()
-            .filter(|admitted| admitted.peer == request.peer)
+            .admitted_updates
+            .keys()
+            .filter(|(admitted, _)| *admitted == key.0)
             .count();
-        let stmts = if pending >= MAX_PENDING_UPDATES_PER_PEER {
+        let stmts = if self.admitted_updates.contains_key(&key) {
+            Err("An update with this request ID is already pending".to_string())
+        } else if pending >= MAX_PENDING_UPDATES_PER_PEER {
             Err("Too many pending updates from this peer".to_string())
         } else {
             codec::decode_update_service_request(service_name, source, &mut self.interner)
@@ -2279,59 +2273,57 @@ impl Manager {
                 };
                 // The update counts, and its peer receives keepalives, from
                 // here on: applying it may wait on a remote call, during which
-                // the peer can ask for another. Nested applications finish
-                // first, so the innermost is this one
-                self.applying_updates.push(request);
+                // the peer can ask for another
+                let admission = Admission {
+                    reply_to: reply_to.clone(),
+                    stage: AdmissionStage::Applying,
+                };
+                self.admitted_updates.insert(key.clone(), admission);
                 let result = Box::pin(txn.apply(self)).await;
-                request = self.applying_updates.pop().expect("pushed above");
+                self.admitted_updates.remove(&key);
                 result.map_err(|e| e.to_string())
             }
             Err(e) => Err(e),
         };
         match result {
-            Ok(defs) => self.completing_updates.push(Completing {
-                request,
-                defs,
-                deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
-            }),
-            Err(error) => self.reply_update_service(&request, Some(error)),
+            Ok(defs) => {
+                let stage = AdmissionStage::Completing {
+                    defs,
+                    deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
+                };
+                self.admitted_updates
+                    .insert(key, Admission { reply_to, stage });
+            }
+            Err(error) => self.reply_update_service(request_id, &reply_to, Some(error)),
         }
-    }
-
-    /// The peers' code update requests being applied or held, each once
-    fn admitted_updates(&self) -> impl Iterator<Item = &UpdateRequest> {
-        self.completing_updates
-            .iter()
-            .map(|held| &held.request)
-            .chain(&self.applying_updates)
     }
 
     /// Advance applied updates using paired inputs already available locally.
     /// This does not wait for a first value or enter another network dispatcher.
     pub fn complete_code_updates(&mut self) {
-        for held in std::mem::take(&mut self.completing_updates) {
-            let error = match self.first_values(&held.defs) {
+        let mut admitted = std::mem::take(&mut self.admitted_updates);
+        admitted.retain(|&(_, request_id), admission| {
+            let AdmissionStage::Completing { defs, deadline } = &admission.stage else {
+                return true;
+            };
+            let error = match self.first_values(defs) {
                 Ok(None) => None,
-                Ok(Some(_)) if TimerInstant::now() < held.deadline => {
-                    self.completing_updates.push(held);
-                    continue;
-                }
+                Ok(Some(_)) if TimerInstant::now() < *deadline => return true,
                 Ok(Some(waiting)) => Some(self.uninitialized(waiting).to_string()),
                 Err(e) => Some(e.to_string()),
             };
-            self.reply_update_service(&held.request, error);
-        }
+            self.reply_update_service(request_id, &admission.reply_to, error);
+            false
+        });
+        self.admitted_updates.extend(admitted);
     }
 
     /// Answer an `UpdateServiceRequest`, unless its sender gave no address
-    fn reply_update_service(&self, request: &UpdateRequest, error: Option<String>) {
-        if !request.reply_to.is_empty() {
+    fn reply_update_service(&self, request_id: u64, reply_to: &str, error: Option<String>) {
+        if !reply_to.is_empty() {
             self.send_oneway(
-                Address::new(&request.reply_to),
-                MeerkatMessage::UpdateServiceResponse {
-                    request_id: request.request_id,
-                    error,
-                },
+                Address::new(reply_to),
+                MeerkatMessage::UpdateServiceResponse { request_id, error },
             );
         }
     }
@@ -2341,7 +2333,7 @@ impl Manager {
     pub(crate) fn owes_peers(&self) -> bool {
         !self.txns.is_empty()
             || self.wait_queue.values().any(|parked| !parked.is_empty())
-            || self.admitted_updates().next().is_some()
+            || !self.admitted_updates.is_empty()
             || self
                 .deferred_events
                 .iter()
@@ -2353,8 +2345,10 @@ impl Manager {
     /// them. A node shutting down cannot wait for them any longer.
     pub(crate) fn finish_held_updates(&mut self) {
         let now = TimerInstant::now();
-        for held in &mut self.completing_updates {
-            held.deadline = held.deadline.min(now);
+        for admission in self.admitted_updates.values_mut() {
+            if let AdmissionStage::Completing { deadline, .. } = &mut admission.stage {
+                *deadline = (*deadline).min(now);
+            }
         }
         self.complete_code_updates();
     }
@@ -2442,9 +2436,10 @@ impl Manager {
     pub fn keepalive_waiters(&self) {
         let mut targets = self.parked_keepalive_targets();
         targets.extend(
-            self.admitted_updates()
-                .filter(|request| !request.reply_to.is_empty())
-                .map(|request| (request.request_id, request.reply_to.clone())),
+            self.admitted_updates
+                .iter()
+                .filter(|(_, admission)| !admission.reply_to.is_empty())
+                .map(|(&(_, request_id), admission)| (request_id, admission.reply_to.clone())),
         );
         for (request_id, reply_to) in targets {
             self.send_oneway(
@@ -2934,11 +2929,14 @@ impl Manager {
     /// admitted updates need keepalives, so an idle node sets no timer. After
     /// an idle spell the first keepalive may come early, which is harmless
     fn maintenance_due(&self) -> Option<TimerInstant> {
-        let awaited = self.admitted_updates().next().is_some()
+        let awaited = !self.admitted_updates.is_empty()
             || self.wait_queue.values().any(|parked| !parked.is_empty());
-        self.completing_updates
-            .iter()
-            .map(|held| held.deadline)
+        self.admitted_updates
+            .values()
+            .filter_map(|admission| match admission.stage {
+                AdmissionStage::Completing { deadline, .. } => Some(deadline),
+                AdmissionStage::Applying => None,
+            })
             .chain(awaited.then_some(self.keepalive_due))
             .min()
     }

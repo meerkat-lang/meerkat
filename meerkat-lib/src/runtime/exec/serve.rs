@@ -218,6 +218,11 @@ impl Admitted {
 
 impl Drop for Admitted {
     fn drop(&mut self) {
+        // Unwinding from a panic, the node is stopping, and the `Manager`
+        // may be poisoned
+        if std::thread::panicking() {
+            return;
+        }
         if let Some(key) = self.key.take() {
             let error = EvalError::RuntimeError("The update was cancelled".into());
             self.handle.with(|m| m.applied_update(key, Err(error)));

@@ -1748,3 +1748,39 @@ async fn a_panicking_task_stops_the_runtime() {
         assert!(stopped.is_err());
     }
 }
+
+/// Once a task has panicked inside `with`, no other task reaches the
+/// `Manager` it may have left half-mutated, even one that runs before the
+/// loop raises the panic
+#[tokio::test]
+async fn no_task_reaches_the_manager_after_a_panic_inside_with() {
+    use futures::FutureExt;
+    let mut runtime = runtime().await;
+    let (mut first, mut second) = (runtime.fork(), runtime.fork());
+    let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed = reached.clone();
+    let (panicked, after) = tokio::sync::oneshot::channel();
+    runtime.spawn(async move {
+        first.with(|m| {
+            m.interner.insert("half-done");
+            let _ = panicked.send(());
+            panic!("a task's mutation failed");
+        });
+    });
+    runtime.spawn(async move {
+        after.await.unwrap();
+        second.with(|m| {
+            m.interner.insert("after the panic");
+            observed.set(true);
+        });
+    });
+    let serving = runtime.serve_until(std::future::pending::<()>());
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::panic::AssertUnwindSafe(serving).catch_unwind(),
+    )
+    .await
+    .expect("the runtime kept serving after the panic");
+    assert!(stopped.is_err());
+    assert!(!reached.get(), "a task reached the Manager after the panic");
+}

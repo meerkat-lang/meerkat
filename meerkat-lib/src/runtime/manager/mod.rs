@@ -2182,6 +2182,10 @@ impl Manager {
             Err("An update with this request ID is already pending".to_string())
         } else if pending >= MAX_PENDING_UPDATES_PER_PEER {
             Err("Too many pending updates from this peer".to_string())
+        } else if let Some(Err(refused)) = txn_id.as_ref().map(|tid| self.check_txn_active(tid)) {
+            // Its transaction has been decided: committing, it could finish
+            // and go before the update runs; aborted, it must not run
+            Err(refused.to_string())
         } else {
             codec::decode_update_service_request(service_name, source, &mut self.interner)
                 .map_err(|e| e.to_string())

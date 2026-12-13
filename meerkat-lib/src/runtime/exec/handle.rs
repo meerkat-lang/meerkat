@@ -1,7 +1,7 @@
 //! The one way suspended work reaches the `Manager` (#213).
 
 use crate::runtime::Manager;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use tokio::sync::Notify;
 
@@ -20,6 +20,9 @@ pub struct ManagerHandle {
 struct Shared {
     manager: RefCell<Manager>,
     changed: Notify,
+    /// A panic unwound out of `with`, perhaps leaving the `Manager`
+    /// half-mutated: nothing may reach it again
+    poisoned: Cell<bool>,
 }
 
 impl ManagerHandle {
@@ -28,18 +31,25 @@ impl ManagerHandle {
             shared: Rc::new(Shared {
                 manager: RefCell::new(manager),
                 changed: Notify::new(),
+                poisoned: Cell::new(false),
             }),
             signals: false,
         }
     }
 
     /// Run `f` on the `Manager`. A panic inside `f` may leave the `Manager`
-    /// half-mutated, so it is fatal to the node: nothing catches it and
-    /// continues serving. Through a forked handle, it wakes the runtime
-    /// loop, which then looks at what `f` may have changed: locks released,
-    /// deadlines added, values watched
+    /// half-mutated, so it is fatal to the node: every later `with`, through
+    /// any handle, panics too, rather than reach that state. Through a
+    /// forked handle, it wakes the runtime loop, which then looks at what `f`
+    /// may have changed: locks released, deadlines added, values watched
     pub fn with<R>(&mut self, f: impl FnOnce(&mut Manager) -> R) -> R {
+        assert!(
+            !self.shared.poisoned.get(),
+            "the Manager was left half-mutated by a panic"
+        );
+        let unwinding = Poison(&self.shared.poisoned);
         let result = f(&mut self.shared.manager.borrow_mut());
+        std::mem::forget(unwinding);
         if self.signals {
             self.shared.changed.notify_one();
         }
@@ -58,5 +68,14 @@ impl ManagerHandle {
     /// to drop: a signal it has not taken stays for the next wait
     pub(crate) async fn changed(&self) {
         self.shared.changed.notified().await
+    }
+}
+
+/// Poisons the `Manager` if dropped while a panic unwinds out of `with`
+struct Poison<'a>(&'a Cell<bool>);
+
+impl Drop for Poison<'_> {
+    fn drop(&mut self) {
+        self.0.set(true);
     }
 }

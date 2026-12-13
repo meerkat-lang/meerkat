@@ -596,11 +596,16 @@ As built:
   removes the `Aborted` entry it was the last execution of
   (`Manager::leave_txn`).
 - A peer's update under a transaction is entered when admitted, like
-  `Work::Parked`, so an abort arriving before its task runs stops it.
-- Each task runs supervised: a panic, perhaps inside `with`, is kept for the
-  loop, which raises it at its next event, so the node stops rather than
-  serve a half-mutated `Manager` (Rule 8). Embedders' tasks from
-  `Runtime::spawn` are supervised alike.
+  `Work::Parked`, so an abort arriving before its task runs stops it. One
+  whose transaction is already committing or aborted is refused then: a
+  commit could finish, and remove the entry, before the update ran.
+- Rule 8's panics are fatal. A panic unwinding out of `with` poisons the
+  shared `Manager`: every later `with`, through any handle, panics rather
+  than reach a half-mutated state, even in a task that runs before the loop
+  does. Each task also runs supervised, its panic kept for the loop, which
+  raises it at its next event, so the node stops, and shutdown is not left
+  counting the task. Embedders' tasks from `Runtime::spawn` are supervised
+  alike.
 - `Runtime` is `{ local_set, state }`. A sessionful command runs as a task
   with a copy of its session's bindings and clock and sends a `Boundary`
   after each statement; the loop records them, shows the output, checks

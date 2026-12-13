@@ -2410,26 +2410,46 @@ fn update_b(request_id: u64, source: &str, reply_to: &Address) -> MeerkatMessage
     }
 }
 
+/// As the owner of `r`, answer the read of `r.<member>` that `reply_to`
+/// asked for under `request_id` with `val`
+async fn answer_read(
+    owner: &mut NetworkActor,
+    (request_id, reply_to): (u64, &str),
+    member: &str,
+    val: i32,
+) {
+    let (value, clock) = wire_int(&mut Interner::new(), member, val, 1);
+    let reply = MeerkatMessage::LookupResponse {
+        request_id,
+        value,
+        clock: Some(clock),
+        sources: Some(vec![("r".into(), member.into())]),
+    };
+    send(owner, reply_to, reply).await;
+}
+
 /// As the owner of `r`, answer the read of `r.v` that `reply_to` asked for
-/// under `request_id` with 2, then commit what reads it, until dropped. The
-/// first `Commit` is answered only after `on_commit` runs
+/// under `request_id` with 2, then other reads with 10, and commit what reads
+/// them, until dropped. The first `Commit` is answered only after
+/// `on_commit` runs
 async fn answer_v_and_commit(
     owner: &mut NetworkActor,
     request_id: u64,
     reply_to: &str,
     on_commit: impl AsyncFnOnce(&mut NetworkActor),
 ) {
-    let (value, clock) = wire_int(&mut Interner::new(), "v", 2, 1);
-    let reply = MeerkatMessage::LookupResponse {
-        request_id,
-        value,
-        clock: Some(clock),
-        sources: Some(vec![("r".into(), "v".into())]),
-    };
-    send(owner, reply_to, reply).await;
+    answer_read(owner, (request_id, reply_to), "v", 2).await;
     let mut on_commit = Some(on_commit);
     loop {
         match receive(owner).await {
+            MeerkatMessage::LookupRequest {
+                request_id,
+                member,
+                reply_to,
+                ..
+            } => answer_read(owner, (request_id, &reply_to), &member, 10).await,
+            // Subscriptions go unanswered
+            MeerkatMessage::RequestUpdates { .. } => {}
             MeerkatMessage::Commit {
                 request_id,
                 reply_to,
@@ -2696,6 +2716,43 @@ async fn service_created_during_an_update_follows_what_its_functions_read_now() 
     assert_eq!(node.stored_value(c, def), Value::Int { val: 2 });
     node.execute_action(b, &[assign(other, 3)]).await.unwrap();
     assert_eq!(node.stored_value(c, def), Value::Int { val: 3 });
+}
+
+/// A code update applied while a service initializes may make a local
+/// function the service applies read a remote member. The pair
+/// initialization read stays the def's incorporated input, seeded for the
+/// graphs the service is published with, so a local change recomputes the
+/// def without waiting for the owner's first delivery
+#[tokio::test]
+async fn service_created_during_an_update_keeps_the_remote_pairs_it_read() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut node, address) = node_importing(
+        "service r { var v = 1; var w = 10; } service a { var x = 1; } \
+         service b { var y = 0; pub def f = fn () => y; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let (result, replies) = create_c_during_updates(
+        &mut node,
+        &address,
+        (&mut owner, &owner_address),
+        "service c { var z = r.v; pub def result = b.f() + a.x; }",
+        (&["service b { pub def f = fn () => r.w; }"], false),
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(
+            &replies[..],
+            [MeerkatMessage::UpdateServiceResponse { error: None, .. }]
+        ),
+        "{replies:?}"
+    );
+    let [a, c, x, def] = node.syms(["a", "c", "x", "result"]);
+    assert_eq!(node.stored_value(c, def), Value::Int { val: 11 });
+    node.execute_action(a, &[assign(x, 5)]).await.unwrap();
+    assert_eq!(node.stored_value(c, def), Value::Int { val: 15 });
 }
 
 /// A service that a failed creation set aside to replace is restored up to

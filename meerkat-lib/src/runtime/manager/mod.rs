@@ -180,6 +180,16 @@ impl InputState {
         }
     }
 
+    /// Make `entry`, read by initialization, the incorporated pair, keeping
+    /// the deliveries received meanwhile that it has not overtaken
+    fn seed(&mut self, entry: ReadEntry) {
+        let delivered = std::mem::take(&mut self.pending);
+        *self = Self::seeded(entry);
+        for delivery in delivered {
+            self.offer(delivery);
+        }
+    }
+
     /// The newest pair delivered for the input, incorporated or not
     pub fn newest(&self) -> Option<&ReadEntry> {
         self.pending.back().or(self.retained.as_ref())
@@ -1408,31 +1418,6 @@ impl Manager {
                 }
             }
 
-            // The remote pairs initialization read stay each def's incorporated
-            // inputs, with their clocks, including those its calls reached
-            let remote_inputs: Vec<_> = self.services[&svc_name]
-                .graphs
-                .cross_deps
-                .iter()
-                .flat_map(|(&def, inputs)| inputs.iter().map(move |&input| (def, input)))
-                .filter(|(_, (owner, _))| self.remote_services.contains_key(owner))
-                .filter_map(|(def, input)| {
-                    let key = (self.service_net_id_for_name(input.0), input.1);
-                    self.txn(&tid)
-                        .read_cache
-                        .get(&key)
-                        .map(|entry| (def, input, entry.clone()))
-                })
-                .collect();
-            let service = self.services.get_mut(&svc_name).unwrap();
-            for (def, input, entry) in remote_inputs {
-                service
-                    .dep_cache
-                    .entry(def)
-                    .or_default()
-                    .insert(input, InputState::seeded(entry));
-            }
-
             // Commit only after every initializer succeeds; participant failures
             // take the same rollback path as failed initialization
             self.begin_commit_txn(&tid)?;
@@ -1465,8 +1450,29 @@ impl Manager {
                 // receive their initial snapshot only after this instance commits.
                 let deferred_members: Vec<_> =
                     self.services[&svc_name].listeners.keys().copied().collect();
+                // The remote pairs initialization read stay each def's
+                // incorporated inputs, with their clocks, including those its
+                // calls reached: those of the graphs it is published with
+                let remote_inputs: Vec<_> = graphs
+                    .cross_deps
+                    .iter()
+                    .flat_map(|(&def, inputs)| inputs.iter().map(move |&input| (def, input)))
+                    .filter(|(_, (owner, _))| self.remote_services.contains_key(owner))
+                    .filter_map(|(def, input)| {
+                        let key = (self.service_net_id_for_name(input.0), input.1);
+                        self.txn(&tid)
+                            .read_cache
+                            .get(&key)
+                            .map(|entry| (def, input, entry.clone()))
+                    })
+                    .collect();
+                let service = self.services.get_mut(&svc_name).unwrap();
+                for (def, input, entry) in remote_inputs {
+                    let cache = service.dep_cache.entry(def).or_default();
+                    cache.entry(input).or_default().seed(entry);
+                }
                 // Initialization stored its graphs without following their inputs
-                self.services.get_mut(&svc_name).unwrap().graphs = ServiceGraphs::default();
+                service.graphs = ServiceGraphs::default();
                 self.update_service_graphs(svc_name, graphs);
                 self.services.get_mut(&svc_name).unwrap().initializing = None;
                 self.unified_ast.extend(declaration);
@@ -2329,36 +2335,40 @@ impl Manager {
                     crate::runtime::parser::parse_string(&source, &mut self.interner)
                 })
         };
-        let result = match stmts {
-            Ok(stmts) => {
-                let mut txn = match txn_id {
-                    Some(tid) => crate::runtime::update::Transaction::new_with_id(tid, stmts),
-                    None => crate::runtime::update::Transaction::new(stmts),
-                };
-                // The update counts, and its peer receives keepalives, from
-                // here on: applying it may wait on a remote call, during which
-                // the peer can ask for another
-                let admission = Admission {
-                    reply_to: reply_to.clone(),
-                    stage: AdmissionStage::Applying,
-                };
-                self.admitted_updates.insert(key.clone(), admission);
-                let result = Box::pin(txn.apply(self)).await;
-                self.admitted_updates.remove(&key);
-                result.map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e),
+        // A refused request is not admitted, and leaves any admission under
+        // its key alone
+        let stmts = match stmts {
+            Ok(stmts) => stmts,
+            Err(error) => return self.reply_update_service(request_id, &reply_to, Some(error)),
         };
+        let mut txn = match txn_id {
+            Some(tid) => crate::runtime::update::Transaction::new_with_id(tid, stmts),
+            None => crate::runtime::update::Transaction::new(stmts),
+        };
+        // The update counts, and its peer receives keepalives, from here on:
+        // applying it may wait on a remote call, during which the peer can
+        // ask for another
+        let admission = Admission {
+            reply_to,
+            stage: AdmissionStage::Applying,
+        };
+        self.admitted_updates.insert(key.clone(), admission);
+        let result = Box::pin(txn.apply(self)).await;
         match result {
             Ok(defs) => {
-                let stage = AdmissionStage::Completing {
-                    defs,
-                    deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
-                };
-                self.admitted_updates
-                    .insert(key, Admission { reply_to, stage });
+                if let Some(admission) = self.admitted_updates.get_mut(&key) {
+                    admission.stage = AdmissionStage::Completing {
+                        defs,
+                        deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
+                    };
+                }
             }
-            Err(error) => self.reply_update_service(request_id, &reply_to, Some(error)),
+            Err(error) => {
+                if let Some(admission) = self.admitted_updates.remove(&key) {
+                    let error = Some(error.to_string());
+                    self.reply_update_service(request_id, &admission.reply_to, error);
+                }
+            }
         }
     }
 
@@ -5379,6 +5389,29 @@ mod tests {
     use crate::runtime::graphs::free_var::cross_service_deps;
     use crate::runtime::testing::TestNode;
     use crate::runtime::{parser::parse_string, update::Transaction as CodeUpdate};
+
+    /// Seeding an edge with the pair initialization read keeps the
+    /// deliveries received meanwhile that it has not overtaken
+    #[test]
+    fn seed_keeps_only_deliveries_ahead_of_the_pair_read() {
+        let mut interner = Interner::new();
+        let w = (interner.insert("r"), interner.insert("w"));
+        let at = |counter: u64| {
+            (
+                Value::Int {
+                    val: counter as i32,
+                },
+                Some(VClock::from([(w, counter)])),
+                None,
+            )
+        };
+        let mut state = InputState::default();
+        assert!(state.offer(at(1)));
+        assert!(state.offer(at(3)));
+        state.seed(at(2));
+        assert_eq!(state.retained, Some(at(2)));
+        assert_eq!(state.pending, VecDeque::from([at(3)]));
+    }
 
     // #24: cross_service_deps pulls out exactly the (service, member) symbols
     // referenced via MemberAccess, and nothing for a purely local expression.

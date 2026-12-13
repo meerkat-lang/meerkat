@@ -131,6 +131,13 @@ def format_diagnostics(
     return "\n\n".join(sections)
 
 
+def _decode_output(output: bytes | str | None) -> str | None:
+    """Decode subprocess output (`TimeoutExpired.output` is `bytes` even with `text=True`)."""
+    if isinstance(output, bytes):
+        return output.decode("utf-8", errors="replace")
+    return output
+
+
 def _terminate_process(proc: subprocess.Popen[str]) -> None:
     """Stop `proc` (and its process group on POSIX) without leaving orphans."""
     if proc.poll() is not None:
@@ -402,7 +409,7 @@ def run_browser_test(
                             timeout=timeout,
                         )
                     except subprocess.TimeoutExpired as exc:
-                        poke_output = exc.output if isinstance(exc.output, str) else None
+                        poke_output = _decode_output(exc.output)
                         raise
                     poke_output = poke.stdout
                     if poke.returncode != 0:
@@ -505,6 +512,11 @@ class BrowserTestHelpersUnit(unittest.TestCase):
         self.assertIn("RuntimeError: unreachable", text)
         self.assertIn("error: connect failed", text)
         self.assertIn("Server listening at:", text)
+
+    def test_decode_output_handles_bytes_str_and_none(self) -> None:
+        self.assertEqual(_decode_output(b"hello \xff"), "hello \ufffd")
+        self.assertEqual(_decode_output("already str"), "already str")
+        self.assertIsNone(_decode_output(None))
 
 
 def main(argv: list[str] | None = None) -> int:

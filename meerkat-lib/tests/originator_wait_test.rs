@@ -1,20 +1,13 @@
-//! Wait-die's "wait" half has to reach the node that started the transaction.
+//! Wait-die's "wait" half at the node that started the transaction.
 //!
-//! A participant that cannot take a lock because the holder is younger returns
-//! `EvalError::WaitOn`, and the runtime parks the request on the contended
-//! key and re-runs it when the lock frees. An originator has no such queue: it
-//! drives its own transaction, so the only way it can wait is to abort and run
-//! the transaction again.
-//!
-//! Any cross-service read inside a transaction takes a read lock through
-//! `lookup`, so a plain `p.get_n` in an action is enough to come back `WaitOn`.
+//! An originator older than a lock's holder waits for the lock, with what it
+//! has locked held, until the holder commits or aborts, however long that
+//! takes. It no longer gives up after a bounded number of retries.
 
-use meerkat_lib::net::{Address, MeerkatMessage, NetworkCommand, NetworkEvent, ServiceNetId};
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Value};
-use meerkat_lib::runtime::testing::{listening, TestNode};
-use meerkat_lib::runtime::txn::{TxnId, VarLock};
-use meerkat_lib::runtime::Manager;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use meerkat_lib::runtime::testing::TestNode;
+use meerkat_lib::runtime::txn::TxnId;
+use std::time::{Duration, Instant};
 
 const PROGRAM: &str = "
     service p {
@@ -26,149 +19,55 @@ const PROGRAM: &str = "
     }
 ";
 
-/// `w = p.get_n`: a plain read across the service boundary, inside the
-/// transaction, which takes the contended read lock.
-fn read_get_n(m: &mut Manager) -> ActionStmt {
-    ActionStmt::Assign {
-        name: m.interner.insert("w"),
-        expr: Expr::MemberAccess {
-            service_name: m.interner.insert("p"),
-            member_name: m.interner.insert("get_n"),
-        },
-    }
-}
+/// How long the holder keeps its lock: well past the window an originator's
+/// bounded wait-die retries gave it before #213 (about 200ms of backoff)
+const HELD: Duration = Duration::from_millis(600);
 
-/// Write-lock `p.get_n` on behalf of a transaction younger than any this
-/// process is about to mint, which is the case wait-die resolves by waiting.
-fn hold_get_n_by_a_younger_transaction(m: &mut Manager) {
-    let p = m.interner.insert("p");
-    let get_n = m.interner.insert("get_n");
+/// An older originator outlasts the old retry window: reading `p.get_n`
+/// computes it from `p.n`, which a younger participant transaction holds, so
+/// the originator waits for that lock. When the holder aborts, the
+/// originator's read resumes and its transaction commits what it read.
+#[tokio::test]
+async fn test_older_originator_waits_for_a_younger_holder() {
+    let mut m = TestNode::new(PROGRAM).await;
+    let [p, q, n, w, get_n] = m.syms(["p", "q", "n", "w", "get_n"]);
     let younger = TxnId {
         timestamp: u128::MAX,
-        node_id: m.node_id,
+        node_id: m.with(|m| m.node_id),
         iteration: 0,
     };
-    m.services
-        .get_mut(&p)
-        .unwrap()
-        .vars
-        .get_mut(&get_n)
-        .unwrap()
-        .lock = VarLock::WriteLocked(younger);
-}
-
-/// A wait that never resolves must still be reported in terms of the program,
-/// not as the runtime's own control signal.
-#[tokio::test]
-async fn test_originator_reports_a_contended_member_not_a_wait_key() {
-    let mut m = TestNode::new(PROGRAM).await;
-    m.with(hold_get_n_by_a_younger_transaction);
-
-    let q = m.sym("q");
-    let stmts = vec![m.with(read_get_n)];
-
-    let err = m
-        .execute_action(q, &stmts)
+    let write = ActionStmt::Assign {
+        name: n,
+        expr: Expr::Literal {
+            val: Value::Int { val: 5 },
+        },
+    };
+    m.execute_action_participant(p, &[write], &[], younger.clone())
         .await
-        .expect_err("the contended read cannot succeed while the lock is held");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("p.get_n"),
-        "the message must name what was contended, got: {msg}"
-    );
-    assert!(
-        !msg.contains("Symbol(") && !msg.contains("ServiceNetId("),
-        "`WaitOn` carries interned ids that mean nothing outside this node and \
-         must not reach the caller, got: {msg}"
-    );
-}
-
-/// The transaction has to be run again, not abandoned at the first contention.
-///
-/// Each attempt aborts its participants before retrying, so a participant that
-/// counts the `Abort`s it is sent counts the attempts -- and the originator
-/// awaits each acknowledgement, so the count is not timing-dependent.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_originator_retries_the_transaction_on_a_wait() {
-    let (mut peer_net, peer_addr) = listening().await;
-
-    let (mut m, _) = TestNode::listening(PROGRAM).await;
-    m.with(hold_get_n_by_a_younger_transaction);
-
-    let q = m.sym("q");
-
-    // The `do` runs first so the peer is a registered participant by the time
-    // the read below contends.
-    let remote = ServiceNetId::new(format!("{}/rem", peer_addr.0));
-    let stmts = vec![
-        ActionStmt::Do(Expr::Literal {
-            val: Value::ActionClosure {
-                stmts: Vec::new(),
-                env: Vec::new(),
-                service_net_id: remote,
-            },
-        }),
-        m.with(read_get_n),
-    ];
-
-    let aborts = AtomicUsize::new(0);
-    let peer = async {
-        loop {
-            match peer_net.event_rx.try_recv() {
-                Ok(NetworkEvent::MessageReceived { msg, .. }) => match msg {
-                    MeerkatMessage::ActionRequest {
-                        request_id,
-                        reply_to,
-                        ..
-                    } => {
-                        let _ = peer_net
-                            .handle_command(NetworkCommand::SendMessage {
-                                addr: Address::new(&reply_to),
-                                msg: MeerkatMessage::ActionResponse {
-                                    request_id,
-                                    success: true,
-                                    error: None,
-                                    history: Vec::new(),
-                                    writes: Vec::new(),
-                                },
-                            })
-                            .await;
-                    }
-                    MeerkatMessage::Abort {
-                        request_id,
-                        reply_to,
-                        ..
-                    } => {
-                        aborts.fetch_add(1, Ordering::SeqCst);
-                        let _ = peer_net
-                            .handle_command(NetworkCommand::SendMessage {
-                                addr: Address::new(&reply_to),
-                                msg: MeerkatMessage::AbortResponse { request_id },
-                            })
-                            .await;
-                    }
-                    _ => {}
-                },
-                Ok(_) => {}
-                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(1)).await,
-            }
-        }
+        .unwrap();
+    let read = ActionStmt::Assign {
+        name: w,
+        expr: Expr::MemberAccess {
+            service_name: p,
+            member_name: get_n,
+        },
     };
 
-    let result = tokio::select! {
-        biased;
-        r = m.execute_action(q, &stmts) => r,
-        _ = peer => unreachable!("the stand-in participant runs until the transaction is done"),
-    };
-    result.expect_err("the contended read cannot succeed while the lock is held");
-
-    let attempts = aborts.load(Ordering::SeqCst);
-    assert_eq!(
-        attempts,
-        meerkat_lib::runtime::manager::MAX_WAIT_DIE_RETRIES as usize + 1,
-        "the transaction must be retried through the wait-die budget, not \
-         abandoned after the first contention"
-    );
+    let started = Instant::now();
+    let result = m
+        .run(move |mut h| async move {
+            let mut holder = h.fork();
+            let release = async move {
+                tokio::time::sleep(HELD).await;
+                holder.abort_participant(&younger).await;
+            };
+            let stmts = [read];
+            tokio::join!(h.execute_action(q, &stmts), release).0
+        })
+        .await;
+    result.expect("the older originator waits for the lock instead of giving up");
+    assert!(started.elapsed() >= HELD);
+    assert_eq!(m.stored_value(q, w), Value::Int { val: 1 });
 }
 
 /// Regression for #320 (Lecture Demo D3): two clients running opposite-direction

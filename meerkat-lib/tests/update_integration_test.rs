@@ -341,8 +341,7 @@ async fn test_update_new_field_conflict_service_lock_rejection() {
 
     let s1_sym = node.sym("s1");
     let holder_txn = TxnId::new(999);
-    node.with(|m| m.acquire_service_lock(s1_sym, &holder_txn))
-        .unwrap();
+    node.with(|m| m.services.get_mut(&s1_sym).unwrap().service_lock = Some(holder_txn));
 
     let update_code = "
         update s1 {

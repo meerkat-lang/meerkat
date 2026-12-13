@@ -695,7 +695,7 @@ impl LockClient {
     }
 
     /// Ask the node serving `service` to lock `member` for `txn_id`, for
-    /// writing if `write`, and return the error of a refusal. A parked
+    /// writing if `write`, and return the error of a refusal. A waiting
     /// request's keepalives (`WaitParked`) need no answer
     async fn lock(
         &mut self,
@@ -729,7 +729,7 @@ impl LockClient {
         };
         self.net.send_message(self.node(service)?, msg)?;
         // As an RPC's `ReplyWait`: a `WaitParked` keepalive for this request
-        // means its owner parked it and still holds it, so it moves the deadline
+        // means its owner still serves it, so it moves the deadline
         let mut deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
         loop {
             let event = tokio::time::timeout_at(deadline, self.net.recv_event())
@@ -821,14 +821,14 @@ async fn run_lock_test_client(
         }
 
         // An older transaction blocking on a younger transaction's lock
-        // parks, and is woken when the younger transaction commits.
+        // waits, and is granted it when the younger transaction commits.
         "cascade_lock_wait" => {
             println!("Acquiring younger write-lock on F...");
             let younger = txn(10000);
             assert_eq!(client.lock(&younger, "F", "val_f", true).await?, Ok(()));
 
             // Commit the younger transaction after a delay, releasing the
-            // lock and waking the parked older one. It only holds a lock,
+            // lock and granting it to the waiting older one. It only holds a lock,
             // so there is nothing to stamp
             let commit = MeerkatMessage::Commit {
                 request_id: 99,

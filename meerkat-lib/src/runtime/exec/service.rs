@@ -5,6 +5,7 @@ use crate::runtime::ast::{Decl, Stmt};
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::{eval, EvalContext, EvalError};
 use crate::runtime::manager::{local_service_names, Creation};
+use crate::runtime::txn::TxnId;
 use crate::runtime::update;
 use std::collections::HashMap;
 
@@ -19,9 +20,23 @@ impl ManagerHandle {
         name: Symbol,
         decls: Vec<Decl>,
     ) -> Result<(), EvalError> {
-        let (mut creation, execution) = self.with(|m| m.begin_creation(name, &decls))?;
+        let (tid, execution) = self.with(|m| {
+            let tid = TxnId::new(m.node_id);
+            let execution = m.enter_txn(&tid);
+            (tid, execution)
+        });
+        let begun = self.locking(|m| m.begin_creation(name, &decls, &tid)).await;
+        let mut creation = match begun {
+            Ok(creation) => creation,
+            Err(e) => {
+                self.with(|m| {
+                    m.release_all_locks(&tid);
+                    m.leave_and_remove_txn(&tid, execution);
+                });
+                return Err(e);
+            }
+        };
         let result = self.initialize(&mut creation, decls).await;
-        let tid = creation.tid.clone();
         match self.with(|m| m.check_creation(&creation, result)) {
             Ok(graphs) => {
                 self.with(|m| m.publish_creation(creation, graphs, execution));

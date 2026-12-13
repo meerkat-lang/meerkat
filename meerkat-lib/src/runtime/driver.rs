@@ -408,12 +408,12 @@ impl Runtime {
     /// already running finish first, with the requests they need served.
     /// Then session outputs close, and work owed to peers drains for up to
     /// `REPLY_TIMEOUT`: their requests running, participant transactions
-    /// awaiting their originators' decisions, requests parked behind them,
-    /// and held code updates. A request that would start new work meanwhile
-    /// is refused. At the deadline, every wait for a reply fails, so the
-    /// tasks waiting finish, a committing one after propagating locally and
-    /// releasing its locks; a held code update is answered as at its own
-    /// deadline, and a request still parked is refused. A participant
+    /// awaiting their originators' decisions, requests waiting for their
+    /// locks, and held code updates. A request that would start new work
+    /// meanwhile is refused. At the deadline, every wait for a reply or a
+    /// lock fails, so the tasks waiting finish, a committing one after
+    /// propagating locally and releasing its locks; a held code update is
+    /// answered as at its own deadline. A participant
     /// transaction still awaiting its originator's decision then is dropped
     /// unresolved: this node forwards no abort, so locks it took on other
     /// nodes stay held, and the originator's decision goes unanswered.
@@ -505,7 +505,7 @@ impl State {
 
     /// The next event, maintenance when its deadline comes first, or a
     /// change a task made to the `Manager` without sending an event, such as
-    /// releasing a lock a request is parked on or adding a deadline. The
+    /// committing what a watch reads or adding a deadline. The
     /// deadline is computed afresh on each call, so a handler that adds one
     /// needs to schedule nothing. Each wait is safe to drop; events are
     /// handled after the select, never in it
@@ -529,16 +529,9 @@ impl State {
         self.raise_panic();
         let mut after = Vec::new();
         self.take(event, &mut after);
-        // Locks it released wake their parked requests; its commits,
-        // deliveries and updates can give held updates their first values,
-        // and change what is watched
-        let woken = self.handle.with(|m| {
-            m.complete_code_updates();
-            m.take_woken()
-        });
-        for work in woken {
-            self.spawn_work(work);
-        }
+        // Its commits, deliveries and updates can give held updates their
+        // first values, and change what is watched
+        self.handle.with(|m| m.complete_code_updates());
         self.check_watches();
         for after in after {
             self.after(after);
@@ -835,7 +828,6 @@ impl State {
         self.handle.with(|m| {
             m.stop_waiting();
             m.finish_held_updates();
-            m.refuse_parked();
         });
         while self.tasks > 0 {
             let event = self.next().await;

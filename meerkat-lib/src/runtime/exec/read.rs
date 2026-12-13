@@ -48,7 +48,7 @@ impl ManagerHandle {
         tid: Option<&TxnId>,
         frames: &mut Vec<Computing>,
     ) -> Result<ReadEntry, EvalError> {
-        let entry = match self.with(|m| m.begin_read(member, service, tid))? {
+        let entry = match self.locking(|m| m.begin_read(member, service, tid)).await? {
             Read::Done(entry) => entry,
             Read::Compute(code) => {
                 let tid = tid.expect("only a transaction computes a def on read");
@@ -114,7 +114,9 @@ impl ManagerHandle {
         self.read_participant(service, member, tid, execution).await
     }
 
-    /// `remote_read_participant`, its transaction already entered
+    /// `remote_read_participant`, its transaction already entered. A
+    /// failure, such as dying for its lock, fails the transaction as an
+    /// action's does (`action_participant`)
     pub(crate) async fn read_participant(
         &mut self,
         service: Symbol,
@@ -123,17 +125,6 @@ impl ManagerHandle {
         execution: TxnExecution,
     ) -> Result<ReadEntry, EvalError> {
         let result = self.lookup_with_clock(member, service, Some(&tid)).await;
-        match self.with(|m| m.finish_txn(&tid, result)) {
-            Ok(entry) => Ok(entry),
-            // Wait-die wait: preserve the transaction so the parked read can
-            // resume on release
-            Err(e @ EvalError::WaitOn(_)) => Err(e),
-            Err(e) => {
-                // Could not acquire the read lock (e.g. conflict): release any
-                // locks taken and do not keep this transaction prepared.
-                self.with(|m| m.fail_txn(&tid, execution));
-                Err(e)
-            }
-        }
+        self.finish_participant(&tid, result, execution)
     }
 }

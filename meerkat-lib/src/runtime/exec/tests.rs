@@ -8,11 +8,9 @@ use crate::net::{
 };
 use crate::runtime::ast::{ActionStmt, BinOp, Expr, Stmt, Value};
 use crate::runtime::driver::{Command, CommandReply, Output, Runtime};
-use crate::runtime::exec::{ManagerHandle, Work};
-use crate::runtime::manager::ParkedRequest;
+use crate::runtime::exec::ManagerHandle;
 use crate::runtime::parser::parse_string;
 use crate::runtime::testing::{listening, TestNode};
-use crate::runtime::txn::WaitKey;
 use crate::runtime::txn::{Transaction, TxnEntry, TxnId, TxnState, VarLock};
 use crate::runtime::update;
 use crate::runtime::{Manager, Node, Symbol};
@@ -1002,66 +1000,6 @@ async fn bare_node() -> (ManagerHandle, Symbol, Symbol) {
     }];
     h.create_service(s, decls).await.unwrap();
     (h, s, x)
-}
-
-fn parked_read(service: Symbol, member: Symbol, timestamp: u128) -> ParkedRequest {
-    ParkedRequest::Lookup {
-        request_id: 1,
-        reply_to: String::new(),
-        service,
-        member,
-        tid: TxnId {
-            timestamp,
-            node_id: 1,
-            iteration: 0,
-        },
-    }
-}
-
-/// A woken waiter aborted before its task runs never takes the lock it was
-/// woken for, so it passes the lock to the next waiter, which would
-/// otherwise stay parked on a free lock
-#[tokio::test]
-async fn woken_waiter_aborted_before_it_runs_wakes_the_next() {
-    let (mut h, s, x) = bare_node().await;
-    let key = h.with(|m| {
-        let key = WaitKey::Member(m.service_net_id_for_name(s), x);
-        m.park_request_key(key.clone(), parked_read(s, x, 1));
-        m.park_request_key(key.clone(), parked_read(s, x, 2));
-        key
-    });
-    let tid_of = |work: &Work| match work {
-        Work::Parked { request, .. } => request.tid().timestamp,
-        _ => panic!("a parked request"),
-    };
-    let mut woken = h.with(|m| {
-        m.pass_on(key.clone());
-        m.take_woken()
-    });
-    assert_eq!(woken.iter().map(tid_of).collect::<Vec<_>>(), [1]);
-    let oldest = woken.remove(0);
-    let Work::Parked { request, .. } = &oldest else {
-        unreachable!()
-    };
-    let tid = request.tid().clone();
-    assert!(h.with(|m| m.abort_txn(&tid)).is_none());
-    h.serve(oldest).await;
-    let next = h.with(|m| m.take_woken());
-    assert_eq!(next.iter().map(tid_of).collect::<Vec<_>>(), [2]);
-}
-
-/// Past the shutdown deadline, a request that would park is refused: the
-/// deadline's sweep of parked requests has run, and nothing would answer it
-#[tokio::test]
-async fn request_that_would_park_after_the_shutdown_deadline_is_refused() {
-    let (mut h, s, x) = bare_node().await;
-    h.with(|m| {
-        let key = WaitKey::Member(m.service_net_id_for_name(s), x);
-        m.shutdown_deadline = Some(crate::runtime::manager::TimerInstant::now());
-        let wait = crate::runtime::interpreter::EvalError::WaitOn(key);
-        m.answer_parked(parked_read(s, x, 1), Err(wait));
-        assert!(m.wait_queue.is_empty());
-    });
 }
 
 /// A peer's second update under a transaction one of its updates already

@@ -10,6 +10,8 @@ mod lock;
 mod read;
 mod serve;
 mod service;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests;
 
 pub use handle::ManagerHandle;
 pub(crate) use serve::Work;

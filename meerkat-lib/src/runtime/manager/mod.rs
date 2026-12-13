@@ -2243,15 +2243,11 @@ impl Manager {
     ) {
         match result {
             Ok(defs) => {
-                // Past the shutdown deadline, held updates have been
-                // answered: this one is answered at once too
-                let now = TimerInstant::now();
-                let deadline = match self.shutdown_deadline {
-                    Some(at) if now >= at => now,
-                    _ => now + FIRST_VALUE_TIMEOUT,
-                };
                 if let Some(admission) = self.admitted_updates.get_mut(&key) {
-                    admission.stage = AdmissionStage::Completing { defs, deadline };
+                    admission.stage = AdmissionStage::Completing {
+                        defs,
+                        deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
+                    };
                 }
             }
             Err(error) => {
@@ -2285,9 +2281,23 @@ impl Manager {
     }
 
     /// Advance applied updates using paired inputs already available locally,
-    /// answering each whose new defs all have values, or whose deadline has
-    /// passed. This does not wait for a first value or start an RPC.
+    /// answering each whose new defs all have values, or cannot have them.
+    /// One still waiting is answered only by `expire_code_updates`, once
+    /// its deadline has passed. This does not wait for a first value or
+    /// start an RPC.
     pub fn complete_code_updates(&mut self) {
+        self.settle_code_updates(false)
+    }
+
+    /// `complete_code_updates`, also answering each update whose deadline
+    /// has passed as committed without its first values. The runtime loop
+    /// calls it only once it has taken the events queued at the deadline,
+    /// so a value already queued then still counts
+    pub(crate) fn expire_code_updates(&mut self) {
+        self.settle_code_updates(true)
+    }
+
+    fn settle_code_updates(&mut self, expire: bool) {
         let now = TimerInstant::now();
         let mut admitted = std::mem::take(&mut self.admitted_updates);
         let mut finished = Vec::new();
@@ -2297,7 +2307,7 @@ impl Manager {
             };
             let result = match self.first_values(defs) {
                 Ok(None) => Ok(()),
-                Ok(Some(_)) if now < *deadline => continue,
+                Ok(Some(_)) if !expire || now < *deadline => continue,
                 Ok(Some(waiting)) => Err(self.uninitialized(waiting)),
                 Err(e) => Err(e),
             };
@@ -2352,7 +2362,7 @@ impl Manager {
                 *deadline = (*deadline).min(now);
             }
         }
-        self.complete_code_updates();
+        self.expire_code_updates();
     }
 
     /// Refuse every parked request: a node shutting down cannot wait for the
@@ -2877,7 +2887,7 @@ impl Manager {
             self.keepalive_waiters();
             self.keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
         }
-        self.complete_code_updates();
+        self.expire_code_updates();
     }
 
     /// Handle a network event without yielding, returning the work it

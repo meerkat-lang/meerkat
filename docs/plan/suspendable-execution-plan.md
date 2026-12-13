@@ -606,7 +606,9 @@ As built:
   - Past the shutdown deadline, a request that would park is refused, and
     an update applied after the sweep is answered at once.
   - A held update past its deadline still takes the events already queued
-    then, in one bounded pass, as the first-value pump did.
+    then, in one bounded pass, as the first-value pump did. Only that
+    maintenance, and shutdown, time held updates out; handling another
+    event, or holding another update, answers only those ready.
   - A second update under a transaction another update has joined is
     refused on arrival.
   - Imports do not count a service another session is still creating.

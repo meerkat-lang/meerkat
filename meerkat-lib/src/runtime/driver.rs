@@ -834,6 +834,8 @@ impl State {
             let event = self.next().await;
             self.handle(event);
         }
+        // An update those tasks applied is answered too
+        self.handle.with(|m| m.finish_held_updates());
 
         // Dropping the actor lets the swarm finish its sends and close; its
         // forwarder then reports the network closed

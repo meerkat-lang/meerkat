@@ -1913,3 +1913,53 @@ async fn deadline_pass_keeps_the_stop_boundary() {
         "a command queued behind the stop ran: {result:?}"
     );
 }
+
+/// A held update, its first value queued as its deadline passes, ready for
+/// the loop to run: the runtime, not driven meanwhile, returned with the
+/// update's reply still to come
+async fn first_value_queued_past_deadline() -> (Runtime, CommandReply) {
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let reply = handle.submit(1, Command::Declaration(update)).unwrap();
+    let (listener_service, listener_def, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.serve_until(subscription(&mut peer)),
+    )
+    .await
+    .unwrap();
+    let mut view = runtime.fork();
+    let held = async {
+        while view.with(|m| m.admitted_updates.is_empty()) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(held))
+        .await
+        .unwrap();
+    tokio::time::pause();
+    handle
+        .deliver(message(delivery(listener_service, listener_def)))
+        .unwrap();
+    tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+    (runtime, reply)
+}
+
+/// Only the deadline's maintenance times a held update out, after its
+/// bounded pass: handling another event first, as when the deadline passes
+/// while the loop handles one, does not
+#[tokio::test]
+async fn another_event_at_the_deadline_does_not_time_out_a_held_update() {
+    let (mut runtime, reply) = first_value_queued_past_deadline().await;
+    runtime.state.handle(Event::Changed);
+    let result = runtime.serve_until(reply).await.unwrap();
+    assert_eq!(result.unwrap(), Vec::new());
+}
+
+/// Holding another update at the deadline does not time out the one before
+#[tokio::test]
+async fn holding_another_update_does_not_time_out_a_held_one() {
+    let (mut runtime, reply) = first_value_queued_past_deadline().await;
+    drop(runtime.with(|m| m.hold_for_first_values(Vec::new())));
+    let result = runtime.serve_until(reply).await.unwrap();
+    assert_eq!(result.unwrap(), Vec::new());
+}

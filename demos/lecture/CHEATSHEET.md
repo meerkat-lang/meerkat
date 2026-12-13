@@ -100,8 +100,8 @@ Watching: bottom.ok (current value: true)
 [watch] bottom.b: 2 => 4
 [watch] bottom.a: 2 => 3
 [watch] bottom.a: 3 => 4
-[watch] bottom.b: 4 => 8        <- right got ahead of left: b = 8 while a = 4
-[watch] bottom.b: 8 => 10
+[watch] bottom.b: 4 => 8
+[watch] bottom.b: 8 => 10      <- right got ahead of left: b = 10 while a = 4
 [watch] bottom.a: 4 => 5
 ...
 ```

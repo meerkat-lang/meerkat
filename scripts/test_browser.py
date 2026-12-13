@@ -360,23 +360,28 @@ def run_browser_test(
                 launch_kwargs: dict[str, object] = {"headless": True}
                 if resolved_channel is not None:
                     launch_kwargs["channel"] = resolved_channel
-                browser = p.chromium.launch(**launch_kwargs)
-                page = browser.new_page()
-                page.on("console", lambda msg: console_logs.append(f"[{msg.type}] {msg.text}"))
-                page.on("pageerror", lambda err: page_errors.append(str(err)))
-                page.on(
-                    "requestfailed",
-                    lambda req: failed_requests.append(f"{req.method} {req.url}: {req.failure}"),
-                )
+                browser = None
+                page = None
 
                 try:
+                    browser = p.chromium.launch(**launch_kwargs)
+                    page = browser.new_page()
+                    page.on("console", lambda msg: console_logs.append(f"[{msg.type}] {msg.text}"))
+                    page.on("pageerror", lambda err: page_errors.append(str(err)))
+                    page.on(
+                        "requestfailed",
+                        lambda req: failed_requests.append(f"{req.method} {req.url}: {req.failure}"),
+                    )
+
                     page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                     render = page.locator("#render")
 
                     # 1. Wait for initial render: s1.x=0 -> s1.y=1 -> s2.z=2.
                     expect(render).to_contain_text("z = 2", timeout=timeout_ms)
                     if page_errors:
-                        raise AssertionError(f"Uncaught browser error(s) during initial render: {page_errors}")
+                        raise AssertionError(
+                            f"Uncaught browser error(s) during initial render: {page_errors}"
+                        )
 
                     # 2. Mutate s1.x via native client over TCP.
                     poke_cmd = [
@@ -406,16 +411,19 @@ def run_browser_test(
                     # 3. Wait for reactive push over WebSocket: s1.x=1 -> s1.y=2 -> s2.z=4.
                     expect(render).to_contain_text("z = 4", timeout=timeout_ms)
                     if page_errors:
-                        raise AssertionError(f"Uncaught browser error(s) during reactive update: {page_errors}")
+                        raise AssertionError(
+                            f"Uncaught browser error(s) during reactive update: {page_errors}"
+                        )
                 except Exception as exc:
-                    try:
-                        render_text = page.locator("#render").inner_text(timeout=1000)
-                    except Exception:
-                        render_text = None
-                    try:
-                        out_text = page.locator("#out").inner_text(timeout=1000)
-                    except Exception:
-                        out_text = None
+                    if page is not None:
+                        try:
+                            render_text = page.locator("#render").inner_text(timeout=1000)
+                        except Exception:
+                            render_text = None
+                        try:
+                            out_text = page.locator("#out").inner_text(timeout=1000)
+                        except Exception:
+                            out_text = None
                     print(
                         format_diagnostics(
                             reason=str(exc),
@@ -431,7 +439,8 @@ def run_browser_test(
                     )
                     return False
                 finally:
-                    browser.close()
+                    if browser is not None:
+                        browser.close()
 
     elapsed = time.monotonic() - start
     print(

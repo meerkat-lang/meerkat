@@ -227,22 +227,24 @@ class MeerkatServer:
             # Wake waiter immediately if server exited before becoming ready.
             self._ready_event.set()
 
-        self._reader = threading.Thread(target=_read_stdout, daemon=True)
-        self._reader.start()
+        try:
+            self._reader = threading.Thread(target=_read_stdout, daemon=True)
+            self._reader.start()
 
-        if not self._ready_event.wait(timeout=self.startup_timeout):
-            self.__exit__(None, None, None)
-            raise RuntimeError(
-                f"Timed out after {self.startup_timeout}s waiting for Meerkat server to start.\n"
-                f"{self.log}"
-            )
+            if not self._ready_event.wait(timeout=self.startup_timeout):
+                raise RuntimeError(
+                    f"Timed out after {self.startup_timeout}s waiting for Meerkat server to start.\n"
+                    f"{self.log}"
+                )
 
-        if not self.tcp_addr or not self.ws_addr or self.proc.poll() is not None:
-            rc = self.proc.poll()
+            if not self.tcp_addr or not self.ws_addr or self.proc.poll() is not None:
+                rc = self.proc.poll()
+                raise RuntimeError(
+                    f"Meerkat server exited before becoming ready (returncode={rc}).\n{self.log}"
+                )
+        except BaseException:
             self.__exit__(None, None, None)
-            raise RuntimeError(
-                f"Meerkat server exited before becoming ready (returncode={rc}).\n{self.log}"
-            )
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -250,6 +252,8 @@ class MeerkatServer:
             _terminate_process(self.proc)
         if self._reader is not None:
             self._reader.join(timeout=2)
+        if self.proc is not None and self.proc.stdout is not None:
+            self.proc.stdout.close()
 
 
 class _WasmHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
@@ -384,7 +388,7 @@ def run_browser_test(
                     render = page.locator("#render")
 
                     # 1. Wait for initial render: s1.x=0 -> s1.y=1 -> s2.z=2.
-                    expect(render).to_contain_text("z = 2", timeout=timeout_ms)
+                    expect(render).to_have_text("z = 2", timeout=timeout_ms)
                     if page_errors:
                         raise AssertionError(
                             f"Uncaught browser error(s) during initial render: {page_errors}"
@@ -416,7 +420,7 @@ def run_browser_test(
                         raise RuntimeError(f"poke_s1 exited with status {poke.returncode}")
 
                     # 3. Wait for reactive push over WebSocket: s1.x=1 -> s1.y=2 -> s2.z=4.
-                    expect(render).to_contain_text("z = 4", timeout=timeout_ms)
+                    expect(render).to_have_text("z = 4", timeout=timeout_ms)
                     if page_errors:
                         raise AssertionError(
                             f"Uncaught browser error(s) during reactive update: {page_errors}"
@@ -517,6 +521,23 @@ class BrowserTestHelpersUnit(unittest.TestCase):
         self.assertEqual(_decode_output(b"hello \xff"), "hello \ufffd")
         self.assertEqual(_decode_output("already str"), "already str")
         self.assertIsNone(_decode_output(None))
+
+    @unittest.skipIf(sys.platform == "win32", "uses POSIX sh")
+    def test_meerkat_server_cleans_up_child_on_startup_interrupt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "hang.sh"
+            script.write_text("#!/bin/sh\nsleep 60\n", encoding="utf-8")
+            script.chmod(0o755)
+            server = MeerkatServer(script, S1_MKT, startup_timeout=5.0)
+            server._ready_event.wait = lambda timeout=None: (_ for _ in ()).throw(  # type: ignore[method-assign]
+                KeyboardInterrupt()
+            )
+            with self.assertRaises(KeyboardInterrupt):
+                with server:
+                    pass
+            self.assertIsNotNone(server.proc)
+            assert server.proc is not None
+            self.assertIsNotNone(server.proc.poll())
 
 
 def main(argv: list[str] | None = None) -> int:

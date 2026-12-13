@@ -7,7 +7,7 @@ use crate::net::{Address, MeerkatMessage};
 use crate::runtime::ast::{ActionStmt, Value};
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::EvalError;
-use crate::runtime::manager::{ParkedRequest, UpdateKey};
+use crate::runtime::manager::{action_response, commit_response, ParkedRequest, UpdateKey};
 use crate::runtime::txn::{TxnExecution, TxnId, VClock, WaitKey};
 use crate::runtime::update;
 
@@ -92,16 +92,8 @@ impl ManagerHandle {
                 env,
             } => {
                 let result = self.execute_action_with_env(service, &stmts, &env).await;
-                self.with(|m| {
-                    let response = MeerkatMessage::ActionResponse {
-                        request_id,
-                        success: result.is_ok(),
-                        error: result.err().map(|e| e.to_string()),
-                        history: Vec::new(),
-                        writes: Vec::new(),
-                    };
-                    m.send_oneway(Address::new(&reply_to), response);
-                });
+                let response = action_response(request_id, result.map_err(|e| e.to_string()));
+                self.with(|m| m.send_oneway(Address::new(&reply_to), response));
             }
             Work::Update { key, update } => self.apply_admitted_update(key, update).await,
             Work::ForwardCommit {
@@ -112,14 +104,8 @@ impl ManagerHandle {
                 changed,
             } => {
                 let result = self.forward_commit(&tid, &clock, changed).await;
-                self.with(|m| {
-                    let response = MeerkatMessage::CommitResponse {
-                        request_id,
-                        success: result.is_ok(),
-                        error: result.err().map(|e| e.to_string()),
-                    };
-                    m.send_oneway(Address::new(&reply_to), response);
-                });
+                let response = commit_response(request_id, result.map_err(|e| e.to_string()));
+                self.with(|m| m.send_oneway(Address::new(&reply_to), response));
             }
             Work::ForwardAbort {
                 tid,
@@ -133,11 +119,18 @@ impl ManagerHandle {
     /// transaction is older than a current lock holder (wait-die), park it on the
     /// contended variable's queue to be re-run when that lock frees.
     async fn serve_parked(&mut self, request: ParkedRequest, execution: TxnExecution) {
-        // Aborted since it was entered, it must not start: its abort has
-        // been forwarded already, and could not reach a participant added now
-        if let Err(error) = self.with(|m| m.check_txn(request.tid())) {
+        // Refused since it was entered, it must not start: an abort, or its
+        // owner's commit, has gone out already, and could not reach a
+        // participant added now
+        let refused = self.with(|m| match &request {
+            ParkedRequest::Lock { txn_id, .. } => m.check_locks_accepted(txn_id),
+            ParkedRequest::Action { tid, .. } | ParkedRequest::Lookup { tid, .. } => {
+                m.check_txn(tid)
+            }
+        });
+        if let Err(error) = refused {
             return self.with(|m| {
-                m.fail_txn(request.tid(), execution);
+                m.leave_txn(request.tid(), execution);
                 m.answer_parked(request, Err(error))
             });
         }

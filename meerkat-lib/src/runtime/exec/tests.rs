@@ -1091,3 +1091,40 @@ async fn second_update_under_one_transaction_is_refused() {
         assert_eq!(m.admitted_updates.len(), 1, "held for first values");
     });
 }
+
+/// A peer's lock request admitted while its transaction's owner commits, as
+/// an update's owner relocks its inputs while the update forwards, but run
+/// only once the owner has frozen its commit recipients, released its locks
+/// and left, is refused: it takes no lock, and leaves no entry behind
+#[tokio::test]
+async fn lock_request_run_after_its_owner_committed_takes_nothing() {
+    let (mut h, s, x) = bare_node().await;
+    let tid = TxnId::new(7);
+    let group = crate::net::LockGroup {
+        service_level_lock: false,
+        reads: ["x".into()].into_iter().collect(),
+        writes: Default::default(),
+    };
+    let work = h.with(|m| {
+        let owner = m.enter_txn(&tid);
+        m.begin_commit_txn(&tid).unwrap();
+        let request = MeerkatMessage::LockRequest {
+            request_id: 1,
+            txn_id: tid.clone(),
+            services: HashMap::from([("s".into(), group)]),
+            reply_to: String::new(),
+        };
+        let work = m
+            .dispatch(from_peer(request))
+            .expect("admitted while forwarding");
+        m.freeze_participants(&tid);
+        m.release_all_locks(&tid);
+        m.leave_and_remove_txn(&tid, owner);
+        work
+    });
+    h.serve(work).await;
+    h.with(|m| {
+        assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+        assert!(m.txns.is_empty(), "a committed transaction's entry stayed");
+    });
+}

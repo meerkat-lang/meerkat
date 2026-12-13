@@ -240,7 +240,8 @@ impl ManagerHandle {
             })
     }
 
-    fn name(&mut self, symbol: Symbol) -> String {
+    /// The name `symbol` stands for
+    pub(crate) fn name(&mut self, symbol: Symbol) -> String {
         self.with(|m| m.interner.get(symbol).to_string())
     }
 }

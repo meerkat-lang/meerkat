@@ -306,10 +306,8 @@ struct State {
     tasks: usize,
     /// Of those, local commands
     commands: usize,
-    /// A stop has arrived
+    /// A stop has arrived: commands are refused from then on
     stop: bool,
-    /// Shutting down: commands are refused
-    stopping: bool,
 }
 
 impl Runtime {
@@ -353,7 +351,6 @@ impl Runtime {
                 tasks: 0,
                 commands: 0,
                 stop: false,
-                stopping: false,
             },
         }
     }
@@ -460,7 +457,8 @@ impl Runtime {
     }
 
     /// Serve while awaiting `until`, returning its output. A stop arriving
-    /// meanwhile takes effect in `run`. Dropping this future stops serving
+    /// meanwhile refuses later commands at once; its shutdown waits for
+    /// `run`. Dropping this future stops serving
     /// between events; tasks keep their place, and continue when the
     /// runtime is next driven
     pub async fn serve_until<F: Future>(&mut self, until: F) -> F::Output {
@@ -580,7 +578,7 @@ impl State {
             // event
             Event::Changed => {}
             Event::Command(operation) => self.submit(operation),
-            Event::Stop => self.stop = true,
+            Event::Stop => self.stop(),
             Event::Boundary(boundary) => after.push(self.boundary(boundary)),
             Event::Finished(Finished::Work) => self.tasks -= 1,
             Event::Finished(Finished::Command {
@@ -637,7 +635,7 @@ impl State {
     /// A command arrives: an `Action` starts at once; a sessionful command
     /// waits for its session's earlier ones
     fn submit(&mut self, operation: Operation) {
-        if self.stopping {
+        if self.stop {
             return reject(operation);
         }
         let Operation {
@@ -804,12 +802,18 @@ impl State {
         }
     }
 
-    /// The shutdown `Runtime::run` describes
-    async fn shutdown(&mut self) {
-        self.stopping = true;
+    /// Refuse commands from now on: those arriving, and those waiting for
+    /// their session's earlier ones. Commands running finish
+    fn stop(&mut self) {
+        self.stop = true;
         for state in self.sessions.values_mut() {
             state.queue.drain(..).for_each(reject);
         }
+    }
+
+    /// The shutdown `Runtime::run` describes
+    async fn shutdown(&mut self) {
+        self.stop();
         while self.commands > 0 {
             let event = self.next().await;
             self.handle(event);
@@ -859,6 +863,8 @@ impl State {
                 reject(operation);
             }
         }
+        // A task's panic the drain did not raise
+        self.raise_panic();
     }
 }
 
@@ -1006,7 +1012,7 @@ impl SessionTask {
         let line = |line: String| Ok(Shown::Output(Output::Line(line)));
         match stmt {
             Stmt::Service { name, decls } => {
-                let label = name_of(handle, name);
+                let label = handle.name(name);
                 declare_service(handle, name, decls)
                     .await
                     .map_err(|e| format!("Service '{}': {}", label, e))?;
@@ -1016,7 +1022,7 @@ impl SessionTask {
                 service_name,
                 stmts,
             } => {
-                let name = name_of(handle, service_name);
+                let name = handle.name(service_name);
                 handle
                     .execute_test_block(service_name, &stmts)
                     .await
@@ -1024,7 +1030,7 @@ impl SessionTask {
                 line(format!("@test({}) passed.", name))
             }
             Stmt::Import { path, service_name } => {
-                let name = name_of(handle, service_name);
+                let name = handle.name(service_name);
                 let registered = handle.with(|m| {
                     if m.services.contains_key(&service_name) {
                         return Err(format!("service '{}' already exists", name));
@@ -1047,7 +1053,7 @@ impl SessionTask {
                 let mut loaded = Vec::new();
                 for stmt in stmts {
                     if let Stmt::Service { name, decls } = stmt {
-                        let label = name_of(handle, name);
+                        let label = handle.name(name);
                         declare_service(handle, name, decls)
                             .await
                             .map_err(|e| format!("Imported service '{}': {}", label, e))?;
@@ -1073,10 +1079,6 @@ impl SessionTask {
             Stmt::Connect { .. } => line("(not yet supported in REPL: Connect)".to_string()),
         }
     }
-}
-
-fn name_of(handle: &mut ManagerHandle, symbol: Symbol) -> String {
-    handle.with(|m| m.interner.get(symbol).to_string())
 }
 
 // João Costa Seco's duplicate-declaration guard (#211, carried by #283).

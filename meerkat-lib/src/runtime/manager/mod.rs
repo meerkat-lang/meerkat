@@ -513,13 +513,7 @@ fn refusal(request_id: u64, refused: Refused) -> MeerkatMessage {
     let error = "The node is shutting down".to_string();
     match refused {
         Refused::Lookup => MeerkatMessage::LookupError { request_id, error },
-        Refused::Action => MeerkatMessage::ActionResponse {
-            request_id,
-            success: false,
-            error: Some(error),
-            history: Vec::new(),
-            writes: Vec::new(),
-        },
+        Refused::Action => action_response(request_id, Err(error)),
         Refused::Lock(txn_id) => MeerkatMessage::LockResponse {
             request_id,
             txn_id,
@@ -613,6 +607,27 @@ pub fn local_service_names(prog: &[Stmt]) -> HashSet<Symbol> {
             _ => None,
         })
         .collect()
+}
+
+/// The answer to an action that reports no history: run outside a
+/// transaction, or failed
+pub(crate) fn action_response(request_id: u64, result: Result<(), String>) -> MeerkatMessage {
+    MeerkatMessage::ActionResponse {
+        request_id,
+        success: result.is_ok(),
+        error: result.err(),
+        history: Vec::new(),
+        writes: Vec::new(),
+    }
+}
+
+/// The answer to a participant's `Commit`
+pub(crate) fn commit_response(request_id: u64, result: Result<(), String>) -> MeerkatMessage {
+    MeerkatMessage::CommitResponse {
+        request_id,
+        success: result.is_ok(),
+        error: result.err(),
+    }
 }
 
 fn network_shut_down() -> EvalError {
@@ -2963,11 +2978,8 @@ impl Manager {
                         changed,
                     });
                 }
-                let response = MeerkatMessage::CommitResponse {
-                    request_id,
-                    success: begun.is_ok(),
-                    error: begun.err().map(|e| e.to_string()),
-                };
+                let response =
+                    commit_response(request_id, begun.map(|_| ()).map_err(|e| e.to_string()));
                 self.send_oneway(Address::new(&reply_to), response);
                 None
             }
@@ -2996,16 +3008,10 @@ impl Manager {
                 reply_to,
                 ..
             } if self.is_txn_executing(&tid) || self.refuses_work(&tid) => {
-                let error = Some(self.refused_request_error(&tid).to_string());
+                let error = self.refused_request_error(&tid).to_string();
                 self.send_oneway(
                     Address::new(reply_to),
-                    MeerkatMessage::ActionResponse {
-                        request_id,
-                        success: false,
-                        error,
-                        history: Vec::new(),
-                        writes: Vec::new(),
-                    },
+                    action_response(request_id, Err(error)),
                 );
                 None
             }
@@ -3773,13 +3779,7 @@ impl Manager {
             unreachable!("an action request");
         };
         if let Err(e) = codec::validate_action_request(&service) {
-            let response = MeerkatMessage::ActionResponse {
-                request_id,
-                success: false,
-                error: Some(e.to_string()),
-                history: Vec::new(),
-                writes: Vec::new(),
-            };
+            let response = action_response(request_id, Err(e.to_string()));
             self.send_oneway(Address::new(&reply_to), response);
             return None;
         }
@@ -3811,13 +3811,7 @@ impl Manager {
             }
         }
         if decode_failed {
-            let response = MeerkatMessage::ActionResponse {
-                request_id,
-                success: false,
-                error: error_msg,
-                history: Vec::new(),
-                writes: Vec::new(),
-            };
+            let response = action_response(request_id, Err(error_msg.unwrap_or_default()));
             self.send_oneway(Address::new(&reply_to), response);
             return None;
         }
@@ -4156,15 +4150,19 @@ impl Manager {
         }
     }
 
-    /// Leave an execution of `tid` that does not own it, removing an aborted
-    /// entry it was the last execution of, unless participants remain to be
-    /// told of the abort
+    /// Leave an execution of `tid` that does not own it, removing the entry
+    /// if it was the last execution of one finished: aborted, with no
+    /// participants left to tell, or committed by an owner that has left
+    /// already
     pub(crate) fn leave_txn(&mut self, tid: &TxnId, execution: TxnExecution) {
         drop(execution);
         if self.txns.get(tid).is_some_and(|entry| {
-            entry.state == TxnState::Aborted
-                && entry.active_execs() == 0
-                && entry.txn.participants.is_empty()
+            entry.active_execs() == 0
+                && match entry.state {
+                    TxnState::Aborted => entry.txn.participants.is_empty(),
+                    TxnState::Committing => entry.participants_frozen,
+                    TxnState::Active => false,
+                }
         }) {
             self.txns.remove(tid);
         }

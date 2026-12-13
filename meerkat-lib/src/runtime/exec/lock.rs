@@ -37,14 +37,26 @@ impl ManagerHandle {
         let result = self
             .acquire_lock_group(&txn_id, &services, &mut acquired)
             .await;
-        match self.with(|m| m.finish_txn(&txn_id, result)) {
+        // Its transaction may have stopped taking locks while it waited:
+        // aborted, or its owner past freezing its commit recipients
+        let result = self.with(|m| {
+            let result = result.and_then(|()| m.check_locks_accepted(&txn_id));
+            m.finish_txn(&txn_id, result)
+        });
+        match result {
             Ok(()) => {
-                self.with(|m| m.adopt(&txn_id, acquired.reused));
+                self.with(|m| {
+                    m.adopt(&txn_id, acquired.reused);
+                    m.leave_txn(&txn_id, execution)
+                });
                 Ok(())
             }
             Err(EvalError::WaitOn(key)) => {
                 // Local contention is discovered before any remote acquisition.
-                self.with(|m| m.rollback_locks(&txn_id, &acquired.locks));
+                self.with(|m| {
+                    m.rollback_locks(&txn_id, &acquired.locks);
+                    m.leave_txn(&txn_id, execution)
+                });
                 Err(EvalError::WaitOn(key))
             }
             Err(e) => {
@@ -75,9 +87,9 @@ impl ManagerHandle {
         let requests = self.with(|m| m.lock_locally(tid, services, acquired))?;
         for (addr, remote_services) in requests {
             let msg = self.with(|m| {
-                // No participant joins an aborted transaction: its abort may
-                // have been forwarded already
-                m.check_txn(tid)?;
+                // No participant joins a transaction that no longer takes
+                // locks: its abort, or its commit, may have gone out already
+                m.check_locks_accepted(tid)?;
                 if m.txn_mut(tid).participants.insert(addr.clone()) {
                     acquired.participants.insert(addr.clone());
                 }

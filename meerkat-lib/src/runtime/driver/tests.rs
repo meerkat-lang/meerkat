@@ -1963,3 +1963,30 @@ async fn holding_another_update_does_not_time_out_a_held_one() {
     let result = runtime.serve_until(reply).await.unwrap();
     assert_eq!(result.unwrap(), Vec::new());
 }
+
+/// A stop refuses commands as soon as the loop takes it, even before `run`
+/// shuts down: one still queued behind its session's running command, and
+/// one arriving after the stop. The running command is left to finish
+#[tokio::test]
+async fn stop_refuses_queued_and_later_commands_at_once() {
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let _running = handle.submit(1, Command::Declaration(update)).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.serve_until(subscription(&mut peer)),
+    )
+    .await
+    .unwrap();
+    let queued = handle.submit(1, expression(1)).unwrap();
+    handle.stop().unwrap();
+    let later = handle.submit(2, expression(2)).unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(5), async {
+        let queued = runtime.serve_until(queued).await.unwrap();
+        let later = runtime.serve_until(later).await.unwrap();
+        (queued, later)
+    })
+    .await
+    .expect("the stop left them waiting");
+    assert!(refused.0.is_err() && refused.1.is_err(), "{refused:?}");
+}

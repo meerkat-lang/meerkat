@@ -1,8 +1,8 @@
 //! A bounded queue for each delivered input of a def (#260).
 use meerkat_lib::net::ast::NetValue;
 use meerkat_lib::runtime::{
-    ast::Value, limits::MAX_PENDING_PER_INPUT, manager::InputState, parser::parse_string,
-    testing::TestNode, txn::VClock, Node, Symbol,
+    ast::Value, limits::MAX_PENDING_PER_INPUT, parser::parse_string, testing::TestNode,
+    txn::VClock, Node, Symbol,
 };
 use std::collections::HashMap;
 
@@ -66,11 +66,12 @@ impl Diamond {
         });
     }
 
-    fn edge(&mut self, arm: &str) -> InputState {
+    /// How many deliveries the `arm` input holds pending
+    fn pending(&mut self, arm: &str) -> usize {
         let arm = self.node.sym(arm);
         let (src, sink, z) = (self.src, self.sink, self.z);
         self.node
-            .with(|m| m.services[&sink].dep_cache[&z][&(src, arm)].clone())
+            .with(|m| m.services[&sink].dep_cache[&z][&(src, arm)].pending.len())
     }
 
     async fn published(&mut self, version: u64) {
@@ -99,9 +100,9 @@ async fn overflow_keeps_the_last_result_and_resumes_from_an_older_buffered_pair(
 
     for x in 2..=3 * LIMIT {
         d.push("a", x);
-        assert!(d.edge("a").pending.len() <= MAX_PENDING_PER_INPUT);
+        assert!(d.pending("a") <= MAX_PENDING_PER_INPUT);
     }
-    assert_eq!(d.edge("a").pending.len(), MAX_PENDING_PER_INPUT);
+    assert_eq!(d.pending("a"), MAX_PENDING_PER_INPUT);
     // Neither an evicted delivery arriving late nor a repeat displaces a newer pair.
     d.push("a", 2);
     d.push("a", 3 * LIMIT - 1);
@@ -118,8 +119,8 @@ async fn overflow_keeps_the_last_result_and_resumes_from_an_older_buffered_pair(
     }
     d.push("b", 3 * LIMIT + 12);
     d.published(3 * LIMIT + 12).await;
-    assert!(d.edge("a").pending.is_empty());
-    assert!(d.edge("b").pending.is_empty());
+    assert!((d.pending("a") == 0));
+    assert!((d.pending("b") == 0));
 }
 
 #[tokio::test]
@@ -129,11 +130,11 @@ async fn a_late_delivery_can_match_before_eviction_from_a_full_input() {
     for x in 2..=LIMIT + 1 {
         d.push("a", x);
     }
-    assert_eq!(d.edge("a").pending.len(), MAX_PENDING_PER_INPUT);
-    assert_eq!(d.edge("b").pending.len(), 1);
+    assert_eq!(d.pending("a"), MAX_PENDING_PER_INPUT);
+    assert_eq!(d.pending("b"), 1);
     d.push("a", 1);
     d.published(1).await;
-    assert_eq!(d.edge("a").pending.len(), MAX_PENDING_PER_INPUT);
+    assert_eq!(d.pending("a"), MAX_PENDING_PER_INPUT);
     d.push("b", 2);
     d.published(2).await;
 }
@@ -144,5 +145,5 @@ async fn a_repeat_is_recognized_even_after_clocks_cross() {
     d.push_at("a", 1, 0);
     d.push_at("a", 0, 1);
     d.push_at("a", 1, 0);
-    assert_eq!(d.edge("a").pending.len(), 2);
+    assert_eq!(d.pending("a"), 2);
 }

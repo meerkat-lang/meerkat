@@ -385,8 +385,10 @@ impl Runtime {
     }
 
     /// Run `task` beside the runtime's own, as an embedder's: it runs while
-    /// the runtime is driven, and is dropped with it. Like theirs, a panic
-    /// of it stops the runtime
+    /// the runtime is driven. Natively it is dropped with the runtime; a
+    /// browser's executor keeps it, and the runtime's own tasks, beyond the
+    /// runtime, so drop a browser runtime only once they are done. Like
+    /// theirs, a panic of it stops the runtime
     pub fn spawn(&mut self, task: impl Future<Output = ()> + 'static) {
         let task = self.state.supervised(task);
         #[cfg(not(target_arch = "wasm32"))]
@@ -558,13 +560,18 @@ impl State {
             Event::Maintenance => {
                 // A held update past its deadline still takes a first value
                 // already queued: one bounded pass over the events queued
-                // now, so later arrivals cannot postpone it
+                // now, so later arrivals cannot postpone it. It ends at a
+                // stop, leaving what follows to the shutdown, as ever
                 if self.handle.with(|m| m.holds_expired()) {
                     for _ in 0..self.inbox.rx.len() {
                         let Ok(event) = self.inbox.rx.try_recv() else {
                             break;
                         };
+                        let stop = matches!(event, Event::Stop);
                         self.take(event, after);
+                        if stop {
+                            break;
+                        }
                     }
                 }
                 self.handle.with(|m| m.maintain())

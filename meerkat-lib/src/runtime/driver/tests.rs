@@ -1872,3 +1872,44 @@ async fn serve_until_does_not_return_past_a_panic() {
         .await;
     assert!(returned.is_err(), "{returned:?}");
 }
+
+/// The bounded pass at a first-value deadline keeps the stop boundary: a
+/// command queued behind the stop is rejected, as it would be without the
+/// pass
+#[tokio::test]
+async fn deadline_pass_keeps_the_stop_boundary() {
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let _held = handle.submit(1, Command::Declaration(update)).unwrap();
+    let (listener_service, listener_def, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.serve_until(subscription(&mut peer)),
+    )
+    .await
+    .unwrap();
+    let mut view = runtime.fork();
+    let held = async {
+        while view.with(|m| m.admitted_updates.is_empty()) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(held))
+        .await
+        .unwrap();
+    handle.stop().unwrap();
+    let late = handle.submit(2, expression(99)).unwrap();
+    handle
+        .deliver(message(delivery(listener_service, listener_def)))
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), runtime.run())
+        .await
+        .unwrap();
+    let result = late.await.unwrap();
+    assert!(
+        result.is_err(),
+        "a command queued behind the stop ran: {result:?}"
+    );
+}

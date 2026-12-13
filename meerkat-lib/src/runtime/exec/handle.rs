@@ -26,6 +26,10 @@ struct Shared {
 }
 
 impl ManagerHandle {
+    /// A handle on its own, for a node no runtime serves. Nothing then
+    /// routes replies or keeps deadlines: an operation that awaits a peer,
+    /// or a code update's first values, may wait indefinitely. A `Runtime`
+    /// makes its own, for its loop and for `Runtime::fork`
     pub fn new(manager: Manager) -> Self {
         Self {
             shared: Rc::new(Shared {

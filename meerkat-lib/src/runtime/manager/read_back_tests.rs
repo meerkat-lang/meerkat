@@ -1318,7 +1318,12 @@ async fn send(net: &mut NetworkActor, to: &str, msg: MeerkatMessage) {
 /// In the late-abort case it probes the boundary after local commit, which
 /// this change deliberately leaves under the existing #191 behavior: the abort
 /// is acknowledged at once and the commit goes on. Returns the transaction ID
-async fn abort_then_success(peer: &mut NetworkActor, late: bool) -> TxnId {
+/// The transaction, and, for an early abort, the participant's success to
+/// send once the originator has failed, too late
+async fn abort_then_success(
+    peer: &mut NetworkActor,
+    late: bool,
+) -> (TxnId, Option<(String, MeerkatMessage)>) {
     let MeerkatMessage::ActionRequest {
         request_id,
         reply_to,
@@ -1406,10 +1411,10 @@ async fn abort_then_success(peer: &mut NetworkActor, late: bool) -> TxnId {
                 other => panic!("unexpected message: {other:?}"),
             }
         }
-        // Too late: the originator has stopped waiting for it
-        send(peer, &reply_to, success).await;
+        // Too late, once the originator has stopped waiting for it
+        return (tid, Some((reply_to, success)));
     }
-    tid
+    (tid, None)
 }
 
 /// Send `msg` from `probe` to the node at `to`, and await the reply while
@@ -1468,7 +1473,7 @@ async fn abort_wakes_a_waiting_originator_but_cannot_undo_its_commit() {
             h.execute_action(s, &stmts).await
         })
         .await;
-        let (result, tid) = tokio::time::timeout(
+        let (result, (tid, too_late)) = tokio::time::timeout(
             Duration::from_secs(5),
             serving(&mut origin, async {
                 tokio::join!(outcome, abort_then_success(&mut peer, late))
@@ -1476,6 +1481,10 @@ async fn abort_wakes_a_waiting_originator_but_cannot_undo_its_commit() {
         )
         .await
         .expect("protocol probe timed out");
+        // The originator failed before the participant's success arrived
+        if let Some((reply_to, success)) = too_late {
+            send(&mut peer, &reply_to, success).await;
+        }
         let result = result.unwrap();
         assert_eq!(result.is_ok(), late, "{result:?}");
         if !late {
@@ -3288,7 +3297,7 @@ async fn reply_queued_ahead_of_many_commands_reaches_its_waiter() {
     let wait = register_silent(&mut node, &address, id);
     node.inbox().send(reply_event(terminal(id))).unwrap();
     let handle = node.handle();
-    let results: Vec<_> = (0..1000)
+    let mut results: Vec<_> = (0..1000)
         .map(|_| {
             let statements = Command::Statements {
                 service: Symbol::empty(),
@@ -3308,6 +3317,14 @@ async fn reply_queued_ahead_of_many_commands_reaches_its_waiter() {
         reply,
         MeerkatMessage::LookupError { request_id, .. } if request_id == id
     ));
+    // It resumed while the backlog was still running
+    assert!(
+        matches!(
+            results.last_mut().unwrap().try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "the waiter resumed only after the backlog"
+    );
     let results = tokio::time::timeout(
         Duration::from_secs(5),
         serving(&mut node, join_all(results)),

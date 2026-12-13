@@ -1,0 +1,11 @@
+// Node B loads this import from its own disk, so it hosts a service of its
+// own that is also called `C`. The client imports the `C` of node C, and code
+// the client sends here must reach that one.
+import C
+
+service B {
+    var x = 5;
+    var hits = 0;
+    pub def inc = action { hits = hits + 1; };
+    pub def dec = action { hits = hits - 1; };
+}

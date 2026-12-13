@@ -75,16 +75,19 @@ impl ManagerHandle {
         let requests = self.with(|m| m.lock_locally(tid, services, acquired))?;
         for (addr, remote_services) in requests {
             let msg = self.with(|m| {
+                // No participant joins an aborted transaction: its abort may
+                // have been forwarded already
+                m.check_txn(tid)?;
                 if m.txn_mut(tid).participants.insert(addr.clone()) {
                     acquired.participants.insert(addr.clone());
                 }
-                MeerkatMessage::LockRequest {
+                Ok::<_, EvalError>(MeerkatMessage::LockRequest {
                     request_id: Manager::next_request_id(),
                     txn_id: tid.clone(),
                     services: remote_services,
                     reply_to: m.local_reply_addr(),
-                }
-            });
+                })
+            })?;
             let MeerkatMessage::LockRequest { request_id, .. } = msg else {
                 unreachable!()
             };

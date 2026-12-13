@@ -122,6 +122,14 @@ impl ManagerHandle {
     /// transaction is older than a current lock holder (wait-die), park it on the
     /// contended variable's queue to be re-run when that lock frees.
     async fn serve_parked(&mut self, request: ParkedRequest, execution: TxnExecution) {
+        // Aborted since it was entered, it must not start: its abort has
+        // been forwarded already, and could not reach a participant added now
+        if let Err(error) = self.with(|m| m.check_txn(request.tid())) {
+            return self.with(|m| {
+                m.fail_txn(request.tid(), execution);
+                m.answer_parked(request, Err(error))
+            });
+        }
         let result = match &request {
             ParkedRequest::Action {
                 service,

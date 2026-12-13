@@ -3361,6 +3361,11 @@ impl Manager {
         env: Vec<(Symbol, Value)>,
         tid: Option<&TxnId>,
     ) -> Result<Option<(ReplyWait, Option<(u64, ComposedCall)>)>, EvalError> {
+        // No participant joins an aborted transaction: its abort may have
+        // been forwarded already
+        if let Some(tid) = tid {
+            self.check_txn(tid)?;
+        }
         // Dial the node address embedded in the `ServiceNetId`; send the
         // slug as the service name the remote node uses to find its local
         // service. This works even if the service was never imported

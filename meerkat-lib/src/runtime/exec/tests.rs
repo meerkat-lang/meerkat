@@ -930,3 +930,59 @@ async fn update_under_a_committing_transaction_is_refused() {
         assert!(m.admitted_updates.is_empty() && m.txns.is_empty());
     });
 }
+
+/// A peer's request under a transaction, entered when dispatched and
+/// aborted before its task runs, does not start: neither a composed action
+/// nor a cascaded lock request it would make reaches a node the abort,
+/// already forwarded, could not tell. It is answered with the abort, and
+/// its entry goes
+#[tokio::test]
+async fn request_aborted_before_its_task_runs_adds_no_participant() {
+    let (mut far, far_address) = listening().await;
+    let (_origin, origin_address) = listening().await;
+    for lock in [false, true] {
+        let (mut node, _) = node_with_remotes(
+            "service r { var v = 0; } service s { var x = 0; }",
+            &["r"],
+            &far_address,
+        )
+        .await;
+        let tid = TxnId::new(7);
+        let request = if lock {
+            let group = crate::net::LockGroup {
+                service_level_lock: false,
+                reads: ["v".into()].into_iter().collect(),
+                writes: Default::default(),
+            };
+            MeerkatMessage::LockRequest {
+                request_id: 1,
+                txn_id: tid.clone(),
+                services: HashMap::from([("r".into(), group)]),
+                reply_to: origin_address.0.clone(),
+            }
+        } else {
+            let remote = Value::ActionClosure {
+                stmts: Vec::new(),
+                env: Vec::new(),
+                service_net_id: crate::net::ServiceNetId::new(format!("{}/r", far_address.0)),
+            };
+            let stmts = [ActionStmt::Do(Expr::Literal { val: remote })];
+            action_request(&mut node, 1, "s", &stmts, &origin_address, &tid)
+        };
+        node.run(move |mut h| async move {
+            let work = h.with(|m| m.dispatch(from_peer(request))).expect("entered");
+            assert!(h.with(|m| m.abort_txn(&tid)).is_none());
+            h.serve(work).await;
+            h.with(|m| assert!(m.txns.is_empty() && m.pending_replies.is_empty()));
+        })
+        .await;
+        let reached = tokio::time::timeout(Duration::from_millis(200), async {
+            tokio::select! {
+                msg = received(&mut far, Some) => msg,
+                () = node.serve() => unreachable!(),
+            }
+        })
+        .await;
+        assert!(reached.is_err(), "lock: {lock}: {reached:?}");
+    }
+}

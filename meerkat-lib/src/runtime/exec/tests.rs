@@ -879,20 +879,14 @@ async fn failed_participant_leaves_its_participants_to_its_originators_abort() {
 }
 
 /// A peer's update under a transaction already committing is refused when
-/// it arrives: the commit could finish, and its entry go, before the update
-/// ran under it
+/// it arrives: admitted, the commit could finish, and its entry go, before
+/// the update ran under it
 #[tokio::test]
 async fn update_under_a_committing_transaction_is_refused() {
     let (mut peer, peer_address) = listening().await;
-    let (mut node, address) = TestNode::listening("service s { var x = 0; }").await;
+    let (mut node, _) = TestNode::listening("service s { var x = 0; }").await;
     let [s, x] = node.syms(["s", "x"]);
     let tid = TxnId::new(7);
-    let changed = node.with(|m| {
-        drop(m.enter_txn(&tid));
-        m.begin_participant_commit(&tid, &Default::default())
-            .unwrap()
-            .expect("an idle participant commits")
-    });
     let update = MeerkatMessage::UpdateServiceRequest {
         request_id: 568,
         txn_id: Some(tid.clone()),
@@ -900,7 +894,25 @@ async fn update_under_a_committing_transaction_is_refused() {
         source: "update s { var x = 5; }".into(),
         reply_to: peer_address.0.clone(),
     };
-    send(&mut peer, &address, update).await;
+    node.run(move |mut h| async move {
+        let changed = h.with(|m| {
+            drop(m.enter_txn(&tid));
+            m.begin_participant_commit(&tid, &Default::default())
+                .unwrap()
+                .expect("an idle participant commits")
+        });
+        // Dispatched while committing; the commit then finishes before any
+        // work the update was admitted for runs
+        let work = h.with(|m| m.dispatch(from_peer(update)));
+        assert!(work.is_none(), "admitted under a committing transaction");
+        h.forward_commit(&tid, &Default::default(), changed)
+            .await
+            .unwrap();
+        if let Some(work) = work {
+            h.serve(work).await;
+        }
+    })
+    .await;
     let refused = serving(&mut node, async {
         received(&mut peer, |msg| match msg {
             MeerkatMessage::UpdateServiceResponse {
@@ -913,12 +925,6 @@ async fn update_under_a_committing_transaction_is_refused() {
     })
     .await;
     assert!(refused.is_some_and(|e| e.contains("committing")));
-    node.run(move |mut h| async move {
-        h.forward_commit(&tid, &Default::default(), changed)
-            .await
-            .unwrap()
-    })
-    .await;
     node.with(|m| {
         assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 0 });
         assert!(m.admitted_updates.is_empty() && m.txns.is_empty());

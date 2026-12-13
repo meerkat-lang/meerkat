@@ -2,14 +2,14 @@
 use meerkat_lib::net::ast::NetValue;
 use meerkat_lib::runtime::{
     ast::Value, limits::MAX_PENDING_PER_INPUT, manager::InputState, parser::parse_string,
-    txn::VClock, Manager, Node, Symbol,
+    testing::TestNode, txn::VClock, Node, Symbol,
 };
 use std::collections::HashMap;
 
 const LIMIT: u64 = MAX_PENDING_PER_INPUT as u64;
 
 struct Diamond {
-    manager: Manager,
+    node: TestNode,
     src: Symbol,
     sink: Symbol,
     z: Symbol,
@@ -28,13 +28,14 @@ impl Diamond {
         .unwrap();
         node.static_checks().unwrap();
         let ast = node.unified_ast.clone();
-        let mut manager = node
-            .on_manager_startup(true, None, HashMap::new(), &ast)
+        let runtime = node
+            .on_runtime_startup(true, None, HashMap::new(), &ast)
             .await
             .unwrap();
-        let [src, sink, z, x] = ["src", "sink", "z", "x"].map(|s| manager.interner.insert(s));
+        let mut node = TestNode::from_runtime(runtime);
+        let [src, sink, z, x] = node.syms(["src", "sink", "z", "x"]);
         Self {
-            manager,
+            node,
             src,
             sink,
             z,
@@ -48,29 +49,35 @@ impl Diamond {
 
     fn push_at(&mut self, arm: &str, x: u64, y: u64) {
         let value = if arm == "a" { 10 } else { 20 };
-        let [arm, y_dim] = [arm, "y"].map(|s| self.manager.interner.insert(s));
+        let [arm, y_dim] = self.node.syms([arm, "y"]);
         let clock = VClock::from([((self.src, self.x), x), ((self.src, y_dim), y)]);
-        self.manager.handle_update(
-            self.manager.services[&self.sink].id.clone(),
-            self.z,
-            (self.src, arm),
-            NetValue::Int {
-                val: value + (x + y) as i32,
-            },
-            clock.clone(),
-            Some(clock.keys().copied().collect()),
-        );
+        let (src, sink, z) = (self.src, self.sink, self.z);
+        self.node.with(|m| {
+            m.handle_update(
+                m.services[&sink].id.clone(),
+                z,
+                (src, arm),
+                NetValue::Int {
+                    val: value + (x + y) as i32,
+                },
+                clock.clone(),
+                Some(clock.keys().copied().collect()),
+            )
+        });
     }
 
-    fn edge(&mut self, arm: &str) -> &InputState {
-        let arm = self.manager.interner.insert(arm);
-        &self.manager.services[&self.sink].dep_cache[&self.z][&(self.src, arm)]
+    fn edge(&mut self, arm: &str) -> InputState {
+        let arm = self.node.sym(arm);
+        let (src, sink, z) = (self.src, self.sink, self.z);
+        self.node
+            .with(|m| m.services[&sink].dep_cache[&z][&(src, arm)].clone())
     }
 
     async fn published(&mut self, version: u64) {
+        let (sink, z) = (self.sink, self.z);
         let (value, clock, _) = self
-            .manager
-            .lookup_with_clock(self.z, self.sink, None)
+            .node
+            .run(|mut h| async move { h.lookup_with_clock(z, sink, None).await })
             .await
             .unwrap();
         assert_eq!(

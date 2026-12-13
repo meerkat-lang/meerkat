@@ -803,19 +803,21 @@ async fn test_local_only_resolution_clears_discovered_ownership() {
     );
 
     let helper = node.interner.insert("helper");
-    let manager = node
-        .on_manager_startup(true, None, HashMap::new(), &local_prog)
+    let mut runtime = node
+        .on_runtime_startup(true, None, HashMap::new(), &local_prog)
         .await
         .expect("startup succeeds");
 
-    assert!(
-        !manager.remote_services.contains_key(&helper),
-        "this program imports `helper` from local disk, so no peer owns it"
-    );
-    assert!(
-        manager.services.contains_key(&helper),
-        "and it must be instantiated here"
-    );
+    runtime.with(|manager| {
+        assert!(
+            !manager.remote_services.contains_key(&helper),
+            "this program imports `helper` from local disk, so no peer owns it"
+        );
+        assert!(
+            manager.services.contains_key(&helper),
+            "and it must be instantiated here"
+        );
+    });
 
     std::fs::remove_dir_all(&dir).ok();
 }

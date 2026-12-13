@@ -352,19 +352,17 @@ pub struct Transaction {
     /// buffered, where this node cannot roll them back
     ///
     /// Scaffolding: once a parked action is suspended and resumed rather than
-    /// re-run (#213), this and `composed_seq` go away
+    /// re-run (#213 PR 5), this and `composed_seq` go away
     pub composed_done: HashMap<u64, ComposedCall>,
     /// Position the next composed action dispatched under this transaction
     /// takes. A park rewinds it, so a replayed dispatch lands on the position
     /// the first attempt recorded
     pub composed_seq: u64,
-    /// The defs being computed on read, innermost last: a def already here is
-    /// a cycle. Kept per transaction, not on the `Manager`: while one
-    /// transaction awaits a remote read, another may compute the same def
-    pub(crate) computing: Vec<Computing>,
 }
 
-/// A def being computed on read, with the pair each member read returned
+/// A def an execution is computing on read, with the pair each member read
+/// returned. An execution keeps its own, innermost last: a def already there
+/// is a cycle
 #[derive(Debug)]
 pub(crate) struct Computing {
     pub(crate) def: (Symbol, Symbol),
@@ -395,7 +393,6 @@ impl Transaction {
             participant_writes: HashSet::new(),
             composed_done: HashMap::new(),
             composed_seq: 0,
-            computing: Vec::new(),
         }
     }
 }
@@ -431,6 +428,10 @@ pub struct TxnEntry {
     /// reservations or participants after that boundary, even if its owner
     /// is still executing while it waits for commit acknowledgements.
     pub(crate) participants_frozen: bool,
+    /// The reply addresses of the peers whose requests under this
+    /// transaction are running here, with how many: the nodes above its
+    /// executions in the transaction's chain
+    pub(crate) requesters: HashMap<String, usize>,
 }
 
 impl TxnEntry {
@@ -441,6 +442,7 @@ impl TxnEntry {
             active_execs: Rc::default(),
             adopted: HashSet::new(),
             participants_frozen: false,
+            requesters: HashMap::new(),
         }
     }
 
@@ -466,21 +468,9 @@ impl TxnEntry {
     }
 
     /// Whether an execution is running before commit, or forwarding aborts.
-    /// Read-backs into it are rejected until #213 PR 4c.
+    /// Read-backs into it are rejected until #213 PR 5.
     pub fn is_executing(&self) -> bool {
         self.active_execs() > 0 && self.state != TxnState::Committing
-    }
-
-    /// Whether a peer's `Abort` can discard it now: nothing executes on it
-    /// and its commit has not started.
-    pub fn can_abort(&self) -> bool {
-        self.active_execs() == 0 && self.state != TxnState::Committing
-    }
-
-    /// Whether a peer's `Commit` can apply it now: nothing executes on it
-    /// and no decision has been made.
-    pub fn can_commit(&self) -> bool {
-        self.active_execs() == 0 && self.state == TxnState::Active
     }
 
     pub(crate) fn enter(&self) -> TxnExecution {

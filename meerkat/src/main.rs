@@ -240,7 +240,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
             let prog = node.resolved_local_program();
 
             // `run_server` and `run_client` build their `Manager` directly
-            // rather than through `Node::on_manager_startup`, so they need
+            // rather than through `Node::on_runtime_startup`, so they need
             // the peers discovered during resolution merged in here.
             node.merge_discovered_remote_services(&mut remote_url_map);
 
@@ -417,7 +417,7 @@ async fn start_program(
                     service: *service_name,
                     statements: stmts.clone(),
                 };
-                let name = runtime.manager().interner.get(*service_name).to_string();
+                let name = runtime.with(|m| m.interner.get(*service_name).to_string());
                 runtime = runtime
                     .bootstrap(session, test)
                     .await
@@ -515,7 +515,7 @@ async fn run_server(
     // initialization's remote lookups
     let mut runtime = Runtime::new(manager);
     let outputs = runtime.attach(CONSOLE);
-    let runtime = start_program(
+    let mut runtime = start_program(
         runtime,
         node.unified_ast,
         node.local_imports,
@@ -525,7 +525,7 @@ async fn run_server(
     )
     .await?;
 
-    print_service_urls(runtime.manager(), &full_addr);
+    runtime.with(|m| print_service_urls(m, &full_addr));
 
     let ready = "Server running, press Ctrl+C to stop...";
     serve(runtime, outputs, config.interactive, false, Some(ready)).await?;
@@ -623,7 +623,7 @@ async fn run_client(
     let mut ready = None;
     if config.watch {
         ready = Some("Watching for changes, press Ctrl+C to stop...");
-        for expr in watched(&prog, runtime.manager()) {
+        for expr in runtime.with(|m| watched(&prog, m)) {
             runtime = runtime.bootstrap(CONSOLE, Command::Watch(expr)).await?;
         }
     } else if !config.interactive {
@@ -728,7 +728,7 @@ impl LockClient {
             reply_to: self.reply_to.clone(),
         };
         self.net.send_message(self.node(service)?, msg)?;
-        // As `send_and_await_reply`: a `WaitParked` keepalive for this request
+        // As an RPC's `ReplyWait`: a `WaitParked` keepalive for this request
         // means its owner parked it and still holds it, so it moves the deadline
         let mut deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
         loop {
@@ -862,8 +862,7 @@ mod tests {
     use super::*;
     use meerkat_lib::net::MessageId;
     use meerkat_lib::runtime::interner::Interner;
-    use meerkat_lib::runtime::manager::ParkedRequest;
-    use meerkat_lib::runtime::txn::{TxnId, WaitKey};
+    use meerkat_lib::runtime::txn::TxnId;
 
     #[cfg(debug_assertions)]
     /// `LockClient::lock` against events the test injects, at paused time:
@@ -983,10 +982,10 @@ mod tests {
         let app = interner.insert("app");
         let dep = interner.insert("dep");
 
-        let runtime = started(interner, full, imports, &prog, HashMap::new()).await;
+        let mut runtime = started(interner, full, imports, &prog, HashMap::new()).await;
 
         assert_eq!(
-            advertised_services(runtime.manager()),
+            runtime.with(|m| advertised_services(m)),
             vec![dep, app],
             "both the import and the program's own service are served here, \
              and in dependency order"
@@ -1013,10 +1012,10 @@ mod tests {
         let mut remotes = HashMap::new();
         remotes.insert("dep".to_string(), "/ip4/127.0.0.1/tcp/9000/dep".to_string());
 
-        let runtime = started(interner, full, Vec::new(), &prog, remotes).await;
+        let mut runtime = started(interner, full, Vec::new(), &prog, remotes).await;
 
         assert_eq!(
-            advertised_services(runtime.manager()),
+            runtime.with(|m| advertised_services(m)),
             vec![app],
             "a service the peer serves must not be advertised at this node"
         );
@@ -1066,13 +1065,13 @@ mod tests {
         let app = interner.insert("app");
         let dep = interner.insert("dep");
 
-        let runtime = started(interner, full, imports, &prog, HashMap::new()).await;
+        let mut runtime = started(interner, full, imports, &prog, HashMap::new()).await;
 
         assert!(
-            runtime.manager().services.contains_key(&dep),
+            runtime.with(|m| m.services.contains_key(&dep)),
             "the imported service must be instantiated"
         );
-        assert!(runtime.manager().services.contains_key(&app));
+        assert!(runtime.with(|m| m.services.contains_key(&app)));
     }
 
     /// The same, with an unrelated `-i` flag present.
@@ -1090,10 +1089,10 @@ mod tests {
         let mut remotes = HashMap::new();
         remotes.insert("far".to_string(), "/ip4/127.0.0.1/tcp/9000/far".to_string());
 
-        let runtime = started(interner, full, imports, &prog, remotes).await;
+        let mut runtime = started(interner, full, imports, &prog, remotes).await;
 
         assert!(
-            runtime.manager().services.contains_key(&dep),
+            runtime.with(|m| m.services.contains_key(&dep)),
             "an unrelated -i flag must not strip the program's imports"
         );
     }
@@ -1118,147 +1117,21 @@ mod tests {
         let app = interner.insert("app");
         let z = interner.insert("z");
 
-        let runtime = started(interner, full, imports, &prog, HashMap::new()).await;
+        let mut runtime = started(interner, full, imports, &prog, HashMap::new()).await;
 
         assert_eq!(
-            runtime.manager().services[&app].vars[&z].value,
+            runtime.with(|m| m.services[&app].vars[&z].value.clone()),
             meerkat_lib::ast::Value::Int { val: 3 },
             "the startup update must be applied"
         );
         assert!(
-            watched(&prog, runtime.manager()).contains(&Expr::ServiceAccess {
-                service: app,
-                member: z,
-            }),
+            runtime
+                .with(|m| watched(&prog, m))
+                .contains(&Expr::ServiceAccess {
+                    service: app,
+                    member: z,
+                }),
             "--watch must include defs introduced by startup updates"
-        );
-    }
-
-    /// Build a single-node `Manager` from source, with no network layer.
-    async fn manager_from(code: &str) -> Manager {
-        let mut interner = Interner::new();
-        let ast = parser::parse_string(code, &mut interner).expect("valid syntax");
-        let mut node = Node::new();
-        node.interner = interner;
-        node.unified_ast = ast.clone();
-        node.static_checks().expect("static checks must pass");
-        let local_ast = node.unified_ast.clone();
-        node.on_manager_startup(true, None, HashMap::new(), &local_ast)
-            .await
-            .expect("service init must succeed")
-    }
-
-    /// A read of `service.member` by some transaction, as it sits on the queue
-    fn parked_lookup(manager: &Manager, service: Symbol, member: Symbol) -> ParkedRequest {
-        ParkedRequest::Lookup {
-            request_id: 1,
-            reply_to: String::new(),
-            service,
-            member,
-            tid: TxnId::new(manager.node_id),
-        }
-    }
-
-    fn nothing_parked_on(manager: &Manager, key: &WaitKey) -> bool {
-        manager.wait_queue.get(key).is_none_or(|w| w.is_empty())
-    }
-
-    /// A participant action that fails terminally releases its locks, so
-    /// whatever was parked behind them has to be woken.
-    ///
-    /// The failure surfaces as an `EvalError`, with nowhere to return the freed
-    /// keys; without the deferred queue the parked request would wait for the
-    /// life of the process on a lock nobody holds.
-    #[tokio::test]
-    async fn test_terminal_participant_action_wakes_parked_requests() {
-        use meerkat_lib::runtime::ast::{ActionStmt, Expr, Value};
-
-        let mut manager = manager_from("service foo { var x = 0; }").await;
-        let foo = manager.interner.insert("foo");
-        let x = manager.interner.insert("x");
-        let key = WaitKey::Member(manager.service_net_id_for_name(foo), x);
-        let parked = parked_lookup(&manager, foo, x);
-        manager.park_request_key(key.clone(), parked);
-
-        // A composed action that write-locks `foo.x` and then fails terminally.
-        let stmts = vec![
-            ActionStmt::Assign {
-                name: x,
-                expr: Expr::Literal {
-                    val: Value::Int { val: 1 },
-                },
-            },
-            ActionStmt::Assert(
-                Expr::Literal {
-                    val: Value::Bool { val: false },
-                },
-                "always fails".to_string(),
-            ),
-        ];
-        let tid = TxnId::new(manager.node_id);
-        let action = ParkedRequest::Action {
-            request_id: 2,
-            reply_to: String::new(),
-            service: foo,
-            stmts,
-            env: Vec::new(),
-            tid,
-        };
-        manager.run_and_reply_or_park(action).await;
-
-        assert!(
-            nothing_parked_on(&manager, &key),
-            "the failed action released `foo.x`, so the request parked on it must \
-             have been re-dispatched"
-        );
-    }
-
-    /// The same for a read that dies under wait-die, on a different branch of
-    /// the dispatcher: the transaction had already locked `foo.y` before the
-    /// read of `foo.x` that killed it.
-    #[tokio::test]
-    async fn test_terminal_participant_lookup_wakes_parked_requests() {
-        use meerkat_lib::runtime::txn::{Transaction, TxnEntry, VarLock};
-
-        let mut manager = manager_from("service foo { var x = 0; var y = 0; }").await;
-        let foo = manager.interner.insert("foo");
-        let x = manager.interner.insert("x");
-        let y = manager.interner.insert("y");
-        let foo_sid = manager.service_net_id_for_name(foo);
-
-        // An older transaction holds `foo.x`, so a younger reader dies on it.
-        let older = TxnId {
-            timestamp: 1,
-            node_id: manager.node_id,
-            iteration: 0,
-        };
-        let vars = &mut manager.services.get_mut(&foo).unwrap().vars;
-        vars.get_mut(&x).unwrap().lock = VarLock::WriteLocked(older);
-
-        // Our transaction already holds `foo.y` from an earlier statement.
-        let mine = TxnId::new(manager.node_id);
-        vars.get_mut(&y).unwrap().lock = VarLock::WriteLocked(mine.clone());
-        let mut txn = Transaction::new(mine.clone());
-        txn.locked.insert((foo_sid.clone(), y));
-        manager.txns.insert(mine.clone(), TxnEntry::new(txn));
-
-        let key = WaitKey::Member(foo_sid, y);
-        let parked = parked_lookup(&manager, foo, y);
-        manager.park_request_key(key.clone(), parked);
-
-        let read = ParkedRequest::Lookup {
-            request_id: 2,
-            reply_to: String::new(),
-            service: foo,
-            member: x,
-            tid: mine,
-        };
-        manager.run_and_reply_or_park(read).await;
-
-        assert!(
-            nothing_parked_on(&manager, &key),
-            "the dead read released `foo.y`, so the request parked on it must have \
-             been re-dispatched"
         );
     }
 }

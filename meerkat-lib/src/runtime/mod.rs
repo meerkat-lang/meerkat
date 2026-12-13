@@ -6,6 +6,7 @@
 pub mod ast;
 pub mod driver;
 pub mod env;
+pub mod exec;
 pub mod graphs;
 pub mod html;
 pub mod imports;

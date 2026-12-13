@@ -6,8 +6,9 @@
 //! installed when it commits, and applies updates atomically once fully
 //! evaluated.
 
-use crate::net::LockGroup;
+use crate::net::{Address, LockGroup, MeerkatMessage};
 use crate::runtime::ast::{apply_updates_to_ast, Decl, Expr, Stmt, Value};
+use crate::runtime::exec::ManagerHandle;
 use crate::runtime::graphs::analysis::service_declarations;
 use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::interpreter::evaluator::{eval, EvalContext, EvalError};
@@ -58,24 +59,24 @@ impl Transaction {
     /// first value (see `apply`)
     ///
     /// Args:
-    ///     `manager` (`&mut Manager`): The active runtime manager
+    ///     `handle` (`&mut ManagerHandle`): The task's access to the manager
     ///
     /// Returns:
     ///     `Result<(), EvalError>`: `Ok(())` on completion or `Err`
     ///
     /// Raises:
     ///     `EvalError`: If lock acquisition, validation, or eval fails, or a
-    ///     committed new def gets no value (`Manager::await_first_values`)
-    pub async fn poll(&mut self, manager: &mut Manager) -> Result<(), EvalError> {
-        let introduced = self.apply(manager).await?;
-        manager.await_first_values(&introduced).await
+    ///     committed new def gets no value
+    pub async fn poll(&mut self, handle: &mut ManagerHandle) -> Result<(), EvalError> {
+        let introduced = self.apply(handle).await?;
+        handle.await_first_values(introduced).await
     }
 
     /// Takes the locks, validates and installs the update, forwards it to the
     /// remote owners it changes, and releases the locks
     ///
     /// Args:
-    ///     `manager` (`&mut Manager`): The active runtime manager
+    ///     `handle` (`&mut ManagerHandle`): The task's access to the manager
     ///
     /// Returns:
     ///     `Result<Vec<(Symbol, Symbol)>, EvalError>`: The defs the committed
@@ -87,73 +88,168 @@ impl Transaction {
     ///     `EvalError`: If lock acquisition, validation, or eval fails
     pub async fn apply(
         &mut self,
-        manager: &mut Manager,
+        handle: &mut ManagerHandle,
     ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
-        let mut tid = self
-            .txn_id
-            .take()
-            .unwrap_or_else(|| TxnId::new(manager.node_id));
-        manager.check_txn_active(&tid)?;
-        let mut execution = manager.enter_txn(&tid);
-        if execution.is_nested() {
-            // Only a peer reusing the ID of a transaction executing here
-            // sends this: updates are not action statements, and a forwarded
-            // update carries its own ID. Applying it would install values
-            // read from that transaction's uncommitted writes
-            return Err(EvalError::RunningTransaction(format!(
-                "cannot apply a code update inside executing transaction {tid:?}"
-            )));
-        }
-        let result = self.try_apply(manager, &mut tid, &mut execution).await;
-        let result = manager.finish_txn(&tid, result);
+        let given = self.txn_id.take();
+        let (mut tid, mut execution) = handle.with(|m| {
+            let tid = given.unwrap_or_else(|| TxnId::new(m.node_id));
+            m.check_txn_active(&tid)?;
+            let execution = m.enter_txn(&tid);
+            if execution.is_nested() {
+                // Only a peer reusing the ID of a transaction executing here
+                // sends this: updates are not action statements, and a forwarded
+                // update carries its own ID. Applying it would install values
+                // read from that transaction's uncommitted writes
+                return Err(EvalError::RunningTransaction(format!(
+                    "cannot apply a code update inside executing transaction {tid:?}"
+                )));
+            }
+            Ok((tid, execution))
+        })?;
+        let result = self.try_apply(handle, &mut tid, &mut execution).await;
+        let result = handle.with(|m| m.finish_txn(&tid, result));
         // Before installation, every failure discards this attempt, including
         // remote locks acquired by initializers and cascading lock requests.
         // After installation, failures cannot roll back the local update.
-        if result.is_err() && manager.is_txn_pre_commit(&tid) {
-            manager.abort_participants(&tid).await;
+        if result.is_err() && handle.with(|m| m.is_txn_pre_commit(&tid)) {
+            handle.abort_participants(&tid).await;
         }
-        manager.release_all_locks(&tid);
-        manager.leave_and_remove_txn(&tid, execution);
-        // Updates do not park. Render contention at this public boundary,
-        // after the doomed check, without exposing node-local wait keys.
-        result.map_err(|error| match error {
-            EvalError::WaitOn(key) => EvalError::RuntimeError(format!(
-                "Code update blocked waiting for {}",
-                manager.describe_wait_key(&key)
-            )),
-            other => other,
+        handle.with(|m| {
+            m.release_all_locks(&tid);
+            m.leave_and_remove_txn(&tid, execution);
+            // Updates do not park. Render contention at this public boundary,
+            // after the doomed check, without exposing node-local wait keys.
+            result.map_err(|error| match error {
+                EvalError::WaitOn(key) => EvalError::RuntimeError(format!(
+                    "Code update blocked waiting for {}",
+                    m.describe_wait_key(&key)
+                )),
+                other => other,
+            })
         })
     }
 
     /// `apply` up to the release of its locks
     async fn try_apply(
         &mut self,
-        manager: &mut Manager,
+        handle: &mut ManagerHandle,
         tid: &mut TxnId,
         execution: &mut TxnExecution,
     ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
+        let lock_groups = handle.with(|m| self.lock_groups(m))?;
+        loop {
+            let lock_res = handle
+                .acquire_lock_group(tid, &lock_groups, &mut Default::default())
+                .await;
+            if let Err(e) = handle.with(|m| m.finish_txn(tid, lock_res)) {
+                if matches!(e, EvalError::WaitDieAbort(_))
+                    && tid.iteration < crate::runtime::manager::MAX_WAIT_DIE_RETRIES
+                {
+                    handle.with(|m| m.release_all_locks(tid));
+                    handle.abort_participants(tid).await;
+                    // Abort callbacks during cleanup concern this discarded
+                    // attempt, not the fresh transaction ID used by the retry.
+                    let next = tid.retry();
+                    handle.with(|m| {
+                        let previous = std::mem::replace(execution, m.enter_txn(&next));
+                        m.leave_and_remove_txn(tid, previous);
+                    });
+                    *tid = next;
+                    continue;
+                }
+                return Err(e);
+            }
+            break;
+        }
+
+        // Checked against the declarations installed now, before evaluating
+        // its initializers, and again when it commits
+        handle.with(|m| self.patched_ast(m))?;
+        for (svc_name, decls) in declared(&self.updates) {
+            for decl in decls {
+                let (var_name, expr) = match decl {
+                    Decl::VarDecl { name, val, .. } => (*name, val),
+                    Decl::DefDecl { .. } => continue,
+                    Decl::TableDecl { .. } => {
+                        return Err(EvalError::NotImplemented);
+                    }
+                };
+
+                let mut ctx = EvalContext {
+                    handle,
+                    service_name: *svc_name,
+                    txn: Some(tid),
+                };
+                let value = eval(expr, &[], &mut ctx).await?;
+                self.values.insert((*svc_name, var_name), value);
+            }
+        }
+
+        // Patch the declarations installed when it commits, without yielding:
+        // a code update or service creation that committed while the
+        // initializers awaited must keep its own
+        let (introduced, forwarded) = handle.with(|m| self.install(m, tid))?;
+
+        // Locks are released through `release_locks` in `apply`, after the
+        // forwarding, so the parked requests waiting on them are woken
+        let mut remote_failure = None;
+        for (svc_str, addr, msg) in forwarded {
+            let MeerkatMessage::UpdateServiceRequest { request_id, .. } = msg else {
+                unreachable!()
+            };
+            let timeout = format!(
+                "Timeout waiting for service update response for '{}'",
+                svc_str
+            );
+            match handle.rpc(addr, msg, request_id, timeout, None).await {
+                // No answer, so no confirmed outcome either way
+                Err(ref e) => {
+                    eprintln!(
+                        "Warning: remote service update to {} failed: {}",
+                        svc_str, e
+                    );
+                    remote_failure.get_or_insert(EvalError::RuntimeError(format!(
+                        "Remote service update to '{}' was not confirmed and may have \
+                                 been applied: {}",
+                        svc_str, e
+                    )));
+                }
+                // The owner reports a failed or incomplete update
+                Ok(MeerkatMessage::UpdateServiceResponse {
+                    error: Some(error), ..
+                }) => {
+                    remote_failure.get_or_insert(EvalError::RuntimeError(format!(
+                        "Remote service update to '{}' failed: {}",
+                        svc_str, error
+                    )));
+                }
+                Ok(_) => {}
+            }
+        }
+        // Only releases the participants' locks: they buffered no
+        // writes to stamp, and the vars this update changed were
+        // stamped in `commit`
+        let _ = handle.commit_participants(tid, &VClock::new()).await;
+
+        remote_failure.map_or(Ok(introduced), Err)
+    }
+
+    /// The locks the update takes: each member it declares, written, and the
+    /// whole of a service it adds a member to, or creates
+    fn lock_groups(&self, manager: &Manager) -> Result<HashMap<String, LockGroup>, EvalError> {
         let mut lock_groups: HashMap<String, LockGroup> = HashMap::new();
         for (name, decls) in declared(&self.updates) {
             let svc_name_str = manager.interner.get(*name).to_string();
-            let mut has_new_field = false;
-            if let Some(service) = manager.services.get(name) {
-                for decl in decls {
-                    let decl_name = match decl {
-                        Decl::VarDecl { name: n, .. } | Decl::DefDecl { name: n, .. } => *n,
-                        Decl::TableDecl { .. } => continue,
-                    };
-                    if !service.vars.contains_key(&decl_name)
-                        && !service.defs.contains_key(&decl_name)
-                    {
-                        has_new_field = true;
-                        break;
+            let has_new_field = match manager.services.get(name) {
+                Some(service) => decls.iter().any(|decl| match decl {
+                    Decl::VarDecl { name: n, .. } | Decl::DefDecl { name: n, .. } => {
+                        !service.vars.contains_key(n) && !service.defs.contains_key(n)
                     }
-                }
-            } else {
+                    Decl::TableDecl { .. } => false,
+                }),
                 // If service doesn't exist yet, request service-level lock
-                has_new_field = true;
-            }
-
+                None => true,
+            };
             let mut group = LockGroup {
                 service_level_lock: has_new_field,
                 reads: HashSet::new(),
@@ -172,56 +268,25 @@ impl Transaction {
             }
             lock_groups.insert(svc_name_str, group);
         }
+        Ok(lock_groups)
+    }
 
-        loop {
-            let lock_res = manager
-                .acquire_lock_group_internal(tid, &lock_groups, &mut Default::default())
-                .await;
-            if let Err(e) = manager.finish_txn(tid, lock_res) {
-                if matches!(e, EvalError::WaitDieAbort(_))
-                    && tid.iteration < crate::runtime::manager::MAX_WAIT_DIE_RETRIES
-                {
-                    manager.release_all_locks(tid);
-                    manager.abort_participants(tid).await;
-                    // Abort callbacks during cleanup concern this discarded
-                    // attempt, not the fresh transaction ID used by the retry.
-                    let next = tid.retry();
-                    let previous = std::mem::replace(execution, manager.enter_txn(&next));
-                    manager.leave_and_remove_txn(tid, previous);
-                    *tid = next;
-                    continue;
-                }
-                return Err(e);
-            }
-            break;
-        }
-
-        // Checked against the declarations installed now, before evaluating
-        // its initializers, and again when it commits
-        self.patched_ast(manager)?;
-        for (svc_name, decls) in declared(&self.updates) {
-            for decl in decls {
-                let (var_name, expr) = match decl {
-                    Decl::VarDecl { name, val, .. } => (*name, val),
-                    Decl::DefDecl { .. } => continue,
-                    Decl::TableDecl { .. } => {
-                        return Err(EvalError::NotImplemented);
-                    }
-                };
-
-                let mut ctx = EvalContext {
-                    manager,
-                    service_name: *svc_name,
-                    txn: Some(tid),
-                };
-                let value = eval(expr, &[], &mut ctx).await?;
-                self.values.insert((*svc_name, var_name), value);
-            }
-        }
-
-        // Patch the declarations installed when it commits, without yielding:
-        // a code update or service creation that committed while the
-        // initializers awaited must keep its own
+    /// Check the update against the declarations installed now, install it,
+    /// and enter `Committing`, without yielding. Returns the defs it
+    /// introduces, and the requests forwarding it to the remote owners of
+    /// the services it updates
+    #[allow(clippy::type_complexity)]
+    fn install(
+        &mut self,
+        manager: &mut Manager,
+        tid: &TxnId,
+    ) -> Result<
+        (
+            Vec<(Symbol, Symbol)>,
+            Vec<(String, Address, MeerkatMessage)>,
+        ),
+        EvalError,
+    > {
         let ast = self.patched_ast(manager)?;
         let introduced = self.unvalued_defs(manager);
         // The declarations passed the static checks; with the remote code
@@ -254,16 +319,12 @@ impl Transaction {
         self.commit(manager, tid, ast)?;
         manager.begin_commit_txn(tid)?;
 
-        let updated_services: Vec<_> = declared(&self.updates).collect();
         // The staged values and declarations were installed without
         // yielding; their checked graphs are still the ones to install
         manager.install_graphs(graphs);
         manager.retry_deferred_deliveries();
-        // Locks are released through `release_locks` in `apply`, after the
-        // forwarding, so the parked requests waiting on them are woken
-        let mut remote_failure = None;
-
-        for (svc_name, decls) in updated_services {
+        let mut forwarded = Vec::new();
+        for (svc_name, decls) in declared(&self.updates) {
             if manager.services.contains_key(svc_name) {
                 for decl in decls {
                     match decl {
@@ -284,56 +345,18 @@ impl Transaction {
                 }
             }
             if let Some(addr) = manager.remote_services.get(svc_name).cloned() {
-                let source = format_update_source(*svc_name, decls, &manager.interner);
                 let svc_str = manager.interner.get(*svc_name).to_string();
-                let request_id = Manager::next_request_id();
-                let reply_to = manager.local_reply_addr();
-                let msg = crate::net::types::MeerkatMessage::UpdateServiceRequest {
-                    request_id,
+                let msg = MeerkatMessage::UpdateServiceRequest {
+                    request_id: Manager::next_request_id(),
                     txn_id: Some(tid.clone()),
                     service_name: svc_str.clone(),
-                    source,
-                    reply_to,
+                    source: format_update_source(*svc_name, decls, &manager.interner),
+                    reply_to: manager.local_reply_addr(),
                 };
-                let timeout = format!(
-                    "Timeout waiting for service update response for '{}'",
-                    svc_str
-                );
-                let res =
-                    Box::pin(manager.send_and_await_reply(addr, msg, request_id, timeout)).await;
-                match res {
-                    // No answer, so no confirmed outcome either way
-                    Err(ref e) => {
-                        eprintln!(
-                            "Warning: remote service update to {} failed: {}",
-                            svc_str, e
-                        );
-                        remote_failure.get_or_insert(EvalError::RuntimeError(format!(
-                            "Remote service update to '{}' was not confirmed and may have \
-                                     been applied: {}",
-                            svc_str, e
-                        )));
-                    }
-                    // The owner reports a failed or incomplete update
-                    Ok(crate::net::types::MeerkatMessage::UpdateServiceResponse {
-                        error: Some(error),
-                        ..
-                    }) => {
-                        remote_failure.get_or_insert(EvalError::RuntimeError(format!(
-                            "Remote service update to '{}' failed: {}",
-                            svc_str, error
-                        )));
-                    }
-                    Ok(_) => {}
-                }
+                forwarded.push((svc_str, addr, msg));
             }
         }
-        // Only releases the participants' locks: they buffered no
-        // writes to stamp, and the vars this update changed were
-        // stamped in `commit`
-        let _ = manager.commit_participants(tid, &VClock::new()).await;
-
-        remote_failure.map_or(Ok(introduced), Err)
+        Ok((introduced, forwarded))
     }
 
     /// The defs this update declares on local services that have no value

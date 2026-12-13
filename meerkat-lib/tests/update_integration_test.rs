@@ -782,8 +782,8 @@ async fn setup_gate_test_node() -> (TestNode, NetworkActor, Address) {
     node.interner = interner;
     node.unified_ast = ast;
     node.static_checks().unwrap();
-    let manager = node
-        .on_manager_startup(
+    let runtime = node
+        .on_runtime_startup(
             true,
             Some(network),
             HashMap::from([("remote".to_string(), format!("{}/remote", address.0))]),
@@ -791,7 +791,7 @@ async fn setup_gate_test_node() -> (TestNode, NetworkActor, Address) {
         )
         .await
         .unwrap();
-    (TestNode::from_manager(manager), peer, address)
+    (TestNode::from_runtime(runtime), peer, address)
 }
 
 fn subscribe(node: &mut TestNode, address: &Address) {
@@ -1225,7 +1225,9 @@ async fn test_update_being_applied_counts_toward_the_peer_limit() {
         send(&mut peer, &Address::new(reply_to), committed).await;
         outcome
     };
-    let serve = m.wait_until(|m| m.services[&local].defs.contains_key(&held));
+    // The update installs its defs before it commits its participant, so
+    // serve until its transaction ends
+    let serve = m.wait_until(|m| m.services[&local].defs.contains_key(&held) && m.txns.is_empty());
     let exchange = async { tokio::join!(participant, serve) };
     let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), exchange)
         .await

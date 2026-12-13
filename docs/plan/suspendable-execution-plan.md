@@ -690,8 +690,8 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
 ## Verification
 
 For every PR, run the checks in `.github/workflows/ci.yml`: formatting, Clippy
-with `-D warnings`, the wasm check of `meerkat-lib`, all workspace tests with
-the `multiple_message` exclusion, and CLI `--help`; then
+with `-D warnings`, the wasm check of `meerkat-lib`, all workspace tests,
+and CLI `--help`; then
 `cargo build -p meerkat` and `python3 scripts/test_mkn.py`.
 Separately, run `cargo check -p meerkat-wasm --target wasm32-unknown-unknown`:
 CI does not currently check that crate. Check #244 and #313 before attributing

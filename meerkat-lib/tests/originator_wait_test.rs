@@ -219,7 +219,7 @@ async fn test_opposite_direction_transfers_complete_under_contention() {
         }
     };
 
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         tokio::select! {
             biased;
             _ = async {

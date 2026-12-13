@@ -20,7 +20,7 @@ use libp2p::swarm::{
 };
 use libp2p::{Multiaddr, PeerId};
 use std::collections::VecDeque;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use tokio::sync::oneshot;
 
 type OutboundSender = oneshot::Sender<Result<Stream, String>>;
@@ -36,6 +36,7 @@ pub(super) struct InboundStream {
 #[derive(Default)]
 pub(super) struct Behaviour {
     events: VecDeque<ToSwarm<InboundStream, OutboundSender>>,
+    waker: Option<Waker>,
 }
 
 impl Behaviour {
@@ -56,6 +57,9 @@ impl Behaviour {
             handler: NotifyHandler::Any,
             event: tx,
         });
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
         rx
     }
 }
@@ -97,10 +101,19 @@ impl NetworkBehaviour for Behaviour {
             .push_back(ToSwarm::GenerateEvent(InboundStream { peer, stream }));
     }
 
-    fn poll(&mut self, _: &mut Context<'_>) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
+    fn poll(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<ToSwarm<Self::ToSwarm, THandlerInEvent<Self>>> {
         match self.events.pop_front() {
             Some(event) => Poll::Ready(event),
-            None => Poll::Pending,
+            None => {
+                match &mut self.waker {
+                    Some(waker) => waker.clone_from(cx.waker()),
+                    None => self.waker = Some(cx.waker().clone()),
+                }
+                Poll::Pending
+            }
         }
     }
 }

@@ -68,18 +68,17 @@ Watching: view.total (current value: 200)
 
 `a` and `b` copy the two balances, so each update shows as it arrives, in either order. `total` never prints, because it never changes from 200.
 
-## D3: contention (RISKY: see note)
+## D3: contention
 
 ```bash
 mk -f demos/lecture/stress10_alice_bob.mkt -i $ALICE -i $BOB & mk -f demos/lecture/stress10_bob_alice.mkt -i $ALICE -i $BOB; wait
 ```
 
-**Dry-run result:** the invariant always held: the watcher saw `total` stay 200 in every run, including failed ones. With the current `--watch`, that means no `view.total` line. But most client runs **failed** with one of:
-- `Wait-die abort: transaction died contending for read lock on 'balance'` (retry limit reached)
-- `Timeout waiting for remote action on service 'alice'`
-- `Timeout waiting for remote lookup of 'bob.deposit'`
+Both clients pass (`@test(teller) passed` each), and the watcher from D2 never prints a `view.total` line: `total` stays 200 throughout.
 
-It failed in 8 of 12 client runs with 50 transfers each, and was no better with 10. Once failures start, the servers degrade until restarted (related: #54 lock leaks after silent aborts, #302 spurious commit timeouts, and Derek's RQ3). If you show it, frame it as *safety holds, liveness doesn't yet*. Restart the servers afterwards.
+Rechecked Dec 13 on localhost, release build: 6 of 6 runs passed on `main` @ 2e19bb3 and on the #213 PR 4c branch (#364), each run of both clients taking 0.1–0.2 s. This is not yet tried on the VM.
+
+The Dec 3 dry run, on `issue-315-cli-frontends` @ fc1b69a, failed in 8 of 12 client runs, with wait-die aborts after the retry limit and timeouts waiting for remote actions and lookups, and the servers degraded until restarted. Fixes merged since then, likely #359's to dropped inbound streams and the #213 transaction work, appear to have resolved this. The invariant held in every run then too, so if a run does fail, frame it as *safety holds, liveness doesn't yet*, and restart the servers afterwards.
 
 ## D4: glitch freedom across machines
 

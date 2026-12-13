@@ -170,3 +170,76 @@ async fn test_originator_retries_the_transaction_on_a_wait() {
          abandoned after the first contention"
     );
 }
+
+/// Regression for #320 (Lecture Demo D3): two clients running opposite-direction
+/// transfers between two servers concurrently must both complete without losing
+/// messages or breaking the balance invariant.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_opposite_direction_transfers_complete_under_contention() {
+    let account = |name: &str| {
+        format!(
+            "service {name} {{
+                var balance = 100;
+                pub def withdraw = fn (n: int) => action {{ balance = balance - n; }};
+                pub def deposit  = fn (n: int) => action {{ balance = balance + n; }};
+            }}"
+        )
+    };
+
+    let (mut alice, alice_addr) = TestNode::listening(&account("alice")).await;
+    let (mut bob, bob_addr) = TestNode::listening(&account("bob")).await;
+    let (mut alice_to_bob, _) = TestNode::listening("service teller {}").await;
+    let (mut bob_to_alice, _) = TestNode::listening("service teller {}").await;
+
+    for client in [&mut alice_to_bob, &mut bob_to_alice] {
+        client.import("alice", &alice_addr);
+        client.import("bob", &bob_addr);
+    }
+
+    let run_client = |mut client: TestNode, from: &'static str, to: &'static str, amount: i32| async move {
+        let [teller, from_sym, to_sym, withdraw, deposit] =
+            client.syms(["teller", from, to, "withdraw", "deposit"]);
+        let call = |service_name, member_name| {
+            ActionStmt::Do(Expr::Call {
+                func: Box::new(Expr::MemberAccess {
+                    service_name,
+                    member_name,
+                }),
+                args: vec![Expr::Literal {
+                    val: Value::Int { val: amount },
+                }],
+            })
+        };
+        let stmts = vec![call(from_sym, withdraw), call(to_sym, deposit)];
+        for i in 0..10 {
+            client
+                .execute_action(teller, &stmts)
+                .await
+                .unwrap_or_else(|e| panic!("transfer {from}->{to} #{i} failed: {e}"));
+        }
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            biased;
+            _ = async {
+                tokio::join!(
+                    run_client(alice_to_bob, "alice", "bob", 2),
+                    run_client(bob_to_alice, "bob", "alice", 1),
+                )
+            } => {}
+            _ = alice.serve() => unreachable!("alice serves until transfers finish"),
+            _ = bob.serve() => unreachable!("bob serves until transfers finish"),
+        }
+    })
+    .await
+    .expect("concurrent opposite-direction transfers must finish without timing out");
+
+    // 10 transfers of 2 (alice -> bob) and 10 transfers of 1 (bob -> alice)
+    // yield a net -10 on alice and +10 on bob, proving both servers executed
+    // the remote writes and preserved the total balance (200).
+    let [a_svc, a_bal] = alice.syms(["alice", "balance"]);
+    let [b_svc, b_bal] = bob.syms(["bob", "balance"]);
+    assert_eq!(alice.stored_value(a_svc, a_bal), Value::Int { val: 90 });
+    assert_eq!(bob.stored_value(b_svc, b_bal), Value::Int { val: 110 });
+}

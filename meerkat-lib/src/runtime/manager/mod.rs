@@ -26,7 +26,7 @@ use crate::runtime::txn::{
     TxnExecution, TxnId, TxnState, VClock, VarState, WaitKey,
 };
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -177,6 +177,16 @@ impl InputState {
         InputState {
             retained: Some(entry),
             ..Self::default()
+        }
+    }
+
+    /// Make `entry`, read by initialization, the incorporated pair, keeping
+    /// the deliveries received meanwhile that it has not overtaken
+    fn seed(&mut self, entry: ReadEntry) {
+        let delivered = std::mem::take(&mut self.pending);
+        *self = Self::seeded(entry);
+        for delivery in delivered {
+            self.offer(delivery);
         }
     }
 
@@ -440,20 +450,26 @@ impl ParkedRequest {
     }
 }
 
+/// A peer's code update request, keyed by the peer that sent it and its
+/// request ID: IDs are counters local to each peer, so two peers can use the
+/// same one
+type UpdateKey = (String, u64);
+
 /// A peer's code update request, from its admission until it is answered
-struct UpdateRequest {
-    request_id: u64,
-    /// The peer that sent the request
-    peer: String,
+struct Admission {
     /// Where the request is answered
     reply_to: String,
+    stage: AdmissionStage,
 }
 
-/// An applied code update awaiting the first values of its new defs
-struct Completing {
-    request: UpdateRequest,
-    defs: Vec<(Symbol, Symbol)>,
-    deadline: TimerInstant,
+enum AdmissionStage {
+    /// Being applied
+    Applying,
+    /// Applied, awaiting the first values of its new defs
+    Completing {
+        defs: Vec<(Symbol, Symbol)>,
+        deadline: TimerInstant,
+    },
 }
 
 /// Why a watch that reads a remote service is refused
@@ -517,11 +533,12 @@ pub struct Manager {
     /// graphs change: with later versions of the other inputs they may be
     /// taken (the owner's transaction may have changed several functions)
     deferred_deliveries: Vec<DeferredDelivery>,
-    /// Shared by server dispatch and RPC waits; completing never starts an RPC.
-    completing_updates: Vec<Completing>,
-    /// The code updates being applied, innermost last: one that waits on a
-    /// remote call lets the node serve other requests, more updates among them
-    applying_updates: Vec<UpdateRequest>,
+    /// The peers' code update requests being applied or awaiting first
+    /// values, each admitted once and retired once when answered. One being
+    /// applied may wait on a remote call, during which the node serves other
+    /// requests, more updates among them. Shared by server dispatch and RPC
+    /// waits; completing never starts an RPC.
+    admitted_updates: BTreeMap<UpdateKey, Admission>,
     /// (Probabilistically) unique identifier of this node, used in transaction
     /// ids so ids minted on different nodes never collide.
     pub node_id: u64,
@@ -642,8 +659,7 @@ impl Manager {
             network_closed: false,
             shutdown_deadline: None,
             deferred_deliveries: Vec::new(),
-            completing_updates: Vec::new(),
-            applying_updates: Vec::new(),
+            admitted_updates: BTreeMap::new(),
             node_id: Self::random_node_id(),
             txns: HashMap::new(),
             wait_queue: HashMap::new(),
@@ -1267,19 +1283,15 @@ impl Manager {
         }
         let execution = self.enter_txn(&tid);
         self.txn_mut(&tid).service_locked.insert(id.clone());
-        // Register the service (with its real `ServiceNetId`) before
-        // evaluating any declarations, so action closures built during
-        // initialization are stamped with the correct `ServiceNetId`
-        // instead of `service_net_id_for_name`'s bare-name fallback
-        let inserted = !local_service_names(&self.unified_ast).contains(&name);
-        if inserted {
-            self.unified_ast.push(Stmt::Service {
+        // A declaration the installed ones lack joins them only once the
+        // service commits, so a code update applied while it initializes
+        // neither reads nor erases it
+        let declaration =
+            (!local_service_names(&self.unified_ast).contains(&name)).then(|| Stmt::Service {
                 name,
                 decls: decls.clone(),
             });
-        }
-
-        let mut graphs = self.service_graphs([name]);
+        let installed_before = declaration.as_ref().map(|_| self.unified_ast.clone());
 
         // Earlier services may already depend on this not-yet-created owner.
         // Reuse initialization's deferred publication to complete those inputs.
@@ -1305,10 +1317,13 @@ impl Manager {
         let mut installed = false;
 
         let result = async {
-            // The graphs must be complete and acyclic, as those recomputed
-            // below; the other services' follow from the same declarations
+            // The other services' graphs follow from the same declarations
             // and do not change
-            self.check_graphs(&graphs)?;
+            let graphs = self.creation_graphs(name, declaration.as_ref(), &tid)?;
+            // Register the service (with its real `ServiceNetId`) before
+            // evaluating any declarations, so action closures built during
+            // initialization are stamped with the correct `ServiceNetId`
+            // instead of `service_net_id_for_name`'s bare-name fallback
             previous_service = self.services.insert(
                 name,
                 Service {
@@ -1316,7 +1331,7 @@ impl Manager {
                     name,
                     vars: HashMap::new(),
                     defs: HashMap::new(),
-                    graphs: graphs.remove(&name).unwrap_or_default(),
+                    graphs,
                     listeners,
                     dep_cache: HashMap::new(),
                     initializing: Some(tid.clone()),
@@ -1367,13 +1382,11 @@ impl Manager {
                     // The functions initialization read from remote owners are
                     // part of the types of the members read: the graphs follow
                     // them before the def's inputs are settled
-                    let read = self.remote_functions_read(self.txn(&tid));
-                    if read.len() > published {
-                        published = read.len();
-                        let mut graphs = self.graphs_of(&self.unified_ast, [svc_name], &read);
-                        self.check_graphs(&graphs)?;
-                        self.services.get_mut(&svc_name).unwrap().graphs =
-                            graphs.remove(&svc_name).unwrap_or_default();
+                    let read = self.remote_functions_read(self.txn(&tid)).len();
+                    if read > published {
+                        published = read;
+                        let graphs = self.creation_graphs(svc_name, declaration.as_ref(), &tid)?;
+                        self.services.get_mut(&svc_name).unwrap().graphs = graphs;
                     }
                     // Paired, as a def computed on read, with what it read,
                     // which must form a batch, as any the def later selects
@@ -1405,86 +1418,138 @@ impl Manager {
                 }
             }
 
-            // The remote pairs initialization read stay each def's incorporated
-            // inputs, with their clocks, including those its calls reached
-            let remote_inputs: Vec<_> = self.services[&svc_name]
-                .graphs
-                .cross_deps
-                .iter()
-                .flat_map(|(&def, inputs)| inputs.iter().map(move |&input| (def, input)))
-                .filter(|(_, (owner, _))| self.remote_services.contains_key(owner))
-                .filter_map(|(def, input)| {
-                    let key = (self.service_net_id_for_name(input.0), input.1);
-                    self.txn(&tid)
-                        .read_cache
-                        .get(&key)
-                        .map(|entry| (def, input, entry.clone()))
-                })
-                .collect();
-            let service = self.services.get_mut(&svc_name).unwrap();
-            for (def, input, entry) in remote_inputs {
-                service
-                    .dep_cache
-                    .entry(def)
-                    .or_default()
-                    .insert(input, InputState::seeded(entry));
-            }
-
             // Commit only after every initializer succeeds; participant failures
             // take the same rollback path as failed initialization
             self.begin_commit_txn(&tid)?;
             self.commit_txn(&tid, None).await
         }
         .await;
-        let result = self.finish_txn(&tid, result);
-        if result.is_ok() {
-            // Requests received during initialization remain registered, but
-            // receive their initial snapshot only after this instance commits.
-            let deferred_members: Vec<_> =
-                self.services[&svc_name].listeners.keys().copied().collect();
-            let graphs = std::mem::take(&mut self.services.get_mut(&svc_name).unwrap().graphs);
-            self.update_service_graphs(svc_name, graphs);
-            self.services.get_mut(&svc_name).unwrap().initializing = None;
-            self.release_all_locks(&tid);
-            self.leave_and_remove_txn(&tid, execution);
-            for member in deferred_members {
-                self.propagate(svc_name, member);
+        // Validated against the declarations installed now, and published
+        // with graphs matching them, without yielding: a code update applied
+        // while the service initialized or committed could not see it. One
+        // that changed no declaration needs no new static check
+        let result = self.finish_txn(&tid, result).and_then(|()| {
+            if let Some(declaration) = declaration
+                .as_ref()
+                .filter(|_| installed_before.as_ref() != Some(&self.unified_ast))
+            {
+                let mut ast = [&self.unified_ast[..], std::slice::from_ref(declaration)].concat();
+                crate::runtime::node::check_program(&mut ast).map_err(|e| {
+                    EvalError::RuntimeError(format!(
+                        "Static check failed on service '{}': {}",
+                        self.interner.get(svc_name),
+                        e.message(&self.interner)
+                    ))
+                })?;
             }
-        } else {
-            // Initialization only reads participants. Abort releases their locks.
-            let pre_commit = self.is_txn_pre_commit(&tid);
-            self.abort_participants(&tid).await;
-            if installed {
-                self.services.remove(&svc_name);
-                if let Some(previous) = previous_service.filter(|_| pre_commit) {
-                    self.services.insert(svc_name, previous);
+            self.creation_graphs(svc_name, declaration.as_ref(), &tid)
+        });
+        match result {
+            Ok(graphs) => {
+                // Requests received during initialization remain registered, but
+                // receive their initial snapshot only after this instance commits.
+                let deferred_members: Vec<_> =
+                    self.services[&svc_name].listeners.keys().copied().collect();
+                // The remote pairs initialization read stay each def's
+                // incorporated inputs, with their clocks, including those its
+                // calls reached: those of the graphs it is published with
+                let remote_inputs: Vec<_> = graphs
+                    .cross_deps
+                    .iter()
+                    .flat_map(|(&def, inputs)| inputs.iter().map(move |&input| (def, input)))
+                    .filter(|(_, (owner, _))| self.remote_services.contains_key(owner))
+                    .filter_map(|(def, input)| {
+                        let key = (self.service_net_id_for_name(input.0), input.1);
+                        self.txn(&tid)
+                            .read_cache
+                            .get(&key)
+                            .map(|entry| (def, input, entry.clone()))
+                    })
+                    .collect();
+                let service = self.services.get_mut(&svc_name).unwrap();
+                for (def, input, entry) in remote_inputs {
+                    let cache = service.dep_cache.entry(def).or_default();
+                    cache.entry(input).or_default().seed(entry);
                 }
+                // Initialization stored its graphs without following their inputs
+                service.graphs = ServiceGraphs::default();
+                self.update_service_graphs(svc_name, graphs);
+                self.services.get_mut(&svc_name).unwrap().initializing = None;
+                self.unified_ast.extend(declaration);
+                self.release_all_locks(&tid);
+                self.leave_and_remove_txn(&tid, execution);
+                for member in deferred_members {
+                    self.propagate(svc_name, member);
+                }
+                Ok(())
             }
-            // A failed local instance must not erase an existing import
-            if inserted {
-                self.unified_ast.retain(
-                    |stmt| !matches!(stmt, Stmt::Service { name, .. } if *name == svc_name),
-                );
-            }
-            self.release_all_locks(&tid);
-            self.leave_and_remove_txn(&tid, execution);
-        }
-
-        // Post-condition: If we return an error, ensure no phantom service was left in the AST
-        debug_assert!(
-            result.is_ok()
-                || !inserted
-                || !self.unified_ast.iter().any(|s| {
-                    if let Stmt::Service { name: existing, .. } = s {
-                        *existing == svc_name
-                    } else {
-                        false
+            Err(e) => {
+                // Initialization only reads participants: an abort releases
+                // their locks, and once they have committed, discarding the
+                // instance is as good as an abort
+                if self.is_txn_pre_commit(&tid) {
+                    self.abort_participants(&tid).await;
+                }
+                if installed {
+                    self.services.remove(&svc_name);
+                    if let Some(previous) = previous_service {
+                        self.restore_service(previous);
                     }
-                }),
-            "Invariant violation: phantom service leaked into unified_ast on failure"
-        );
+                }
+                self.release_all_locks(&tid);
+                self.leave_and_remove_txn(&tid, execution);
+                Err(e)
+            }
+        }
+    }
 
-        result
+    /// Bring back `previous`, the instance of a service that a failed
+    /// creation set aside to replace. Nothing reached it meanwhile, though
+    /// the members its defs read may have changed, and a code update may have
+    /// changed what they read. Its graphs follow the declarations installed
+    /// now, its remote inputs are subscribed to afresh, which their owners
+    /// answer with their current values, and its defs are recomputed
+    fn restore_service(&mut self, previous: Service) {
+        let (name, id) = (previous.name, previous.id.clone());
+        self.services.insert(name, previous);
+        if let Some(graphs) = self.service_graphs([name]).remove(&name) {
+            self.update_service_graphs(name, graphs);
+        }
+        let service = &self.services[&name];
+        let remote: Vec<_> = Self::listener_edges(name, service)
+            .filter(|(owner, ..)| !self.services.contains_key(owner))
+            .collect();
+        for (owner, member, def) in remote {
+            self.subscribe_remote(owner, member, id.clone(), def);
+        }
+        let defs: Vec<_> = self.services[&name].graphs.defs.iter().copied().collect();
+        for def in defs {
+            if self.recompute_def(name, def) {
+                self.propagate(name, def);
+            }
+        }
+    }
+
+    /// The graphs of service `name`, being created under `tid`: from the
+    /// declarations installed now, with `declaration`, its own, if they lack
+    /// it, and the functions `tid` read from remote owners, which are part of
+    /// the types of the members read. They must be complete and acyclic
+    fn creation_graphs(
+        &self,
+        name: Symbol,
+        declaration: Option<&Stmt>,
+        tid: &TxnId,
+    ) -> Result<ServiceGraphs, EvalError> {
+        let ast = match declaration {
+            Some(declaration) => {
+                Cow::Owned([&self.unified_ast[..], std::slice::from_ref(declaration)].concat())
+            }
+            None => Cow::Borrowed(&self.unified_ast[..]),
+        };
+        let read = self.remote_functions_read(self.txn(tid));
+        let mut graphs = self.graphs_of(&ast, [name], &read);
+        self.check_graphs(&graphs)?;
+        Ok(graphs.remove(&name).unwrap_or_default())
     }
 
     /// Update pre-computed dependency graphs for a service, drop the cached
@@ -2253,16 +2318,15 @@ impl Manager {
         source: &str,
         reply_to: String,
     ) {
-        let mut request = UpdateRequest {
-            request_id,
-            peer,
-            reply_to,
-        };
+        let key = (peer, request_id);
         let pending = self
-            .admitted_updates()
-            .filter(|admitted| admitted.peer == request.peer)
+            .admitted_updates
+            .keys()
+            .filter(|(admitted, _)| *admitted == key.0)
             .count();
-        let stmts = if pending >= MAX_PENDING_UPDATES_PER_PEER {
+        let stmts = if self.admitted_updates.contains_key(&key) {
+            Err("An update with this request ID is already pending".to_string())
+        } else if pending >= MAX_PENDING_UPDATES_PER_PEER {
             Err("Too many pending updates from this peer".to_string())
         } else {
             codec::decode_update_service_request(service_name, source, &mut self.interner)
@@ -2271,67 +2335,69 @@ impl Manager {
                     crate::runtime::parser::parse_string(&source, &mut self.interner)
                 })
         };
-        let result = match stmts {
-            Ok(stmts) => {
-                let mut txn = match txn_id {
-                    Some(tid) => crate::runtime::update::Transaction::new_with_id(tid, stmts),
-                    None => crate::runtime::update::Transaction::new(stmts),
-                };
-                // The update counts, and its peer receives keepalives, from
-                // here on: applying it may wait on a remote call, during which
-                // the peer can ask for another. Nested applications finish
-                // first, so the innermost is this one
-                self.applying_updates.push(request);
-                let result = Box::pin(txn.apply(self)).await;
-                request = self.applying_updates.pop().expect("pushed above");
-                result.map_err(|e| e.to_string())
-            }
-            Err(e) => Err(e),
+        // A refused request is not admitted, and leaves any admission under
+        // its key alone
+        let stmts = match stmts {
+            Ok(stmts) => stmts,
+            Err(error) => return self.reply_update_service(request_id, &reply_to, Some(error)),
         };
+        let mut txn = match txn_id {
+            Some(tid) => crate::runtime::update::Transaction::new_with_id(tid, stmts),
+            None => crate::runtime::update::Transaction::new(stmts),
+        };
+        // The update counts, and its peer receives keepalives, from here on:
+        // applying it may wait on a remote call, during which the peer can
+        // ask for another
+        let admission = Admission {
+            reply_to,
+            stage: AdmissionStage::Applying,
+        };
+        self.admitted_updates.insert(key.clone(), admission);
+        let result = Box::pin(txn.apply(self)).await;
         match result {
-            Ok(defs) => self.completing_updates.push(Completing {
-                request,
-                defs,
-                deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
-            }),
-            Err(error) => self.reply_update_service(&request, Some(error)),
+            Ok(defs) => {
+                if let Some(admission) = self.admitted_updates.get_mut(&key) {
+                    admission.stage = AdmissionStage::Completing {
+                        defs,
+                        deadline: TimerInstant::now() + FIRST_VALUE_TIMEOUT,
+                    };
+                }
+            }
+            Err(error) => {
+                if let Some(admission) = self.admitted_updates.remove(&key) {
+                    let error = Some(error.to_string());
+                    self.reply_update_service(request_id, &admission.reply_to, error);
+                }
+            }
         }
-    }
-
-    /// The peers' code update requests being applied or held, each once
-    fn admitted_updates(&self) -> impl Iterator<Item = &UpdateRequest> {
-        self.completing_updates
-            .iter()
-            .map(|held| &held.request)
-            .chain(&self.applying_updates)
     }
 
     /// Advance applied updates using paired inputs already available locally.
     /// This does not wait for a first value or enter another network dispatcher.
     pub fn complete_code_updates(&mut self) {
-        for held in std::mem::take(&mut self.completing_updates) {
-            let error = match self.first_values(&held.defs) {
+        let mut admitted = std::mem::take(&mut self.admitted_updates);
+        admitted.retain(|&(_, request_id), admission| {
+            let AdmissionStage::Completing { defs, deadline } = &admission.stage else {
+                return true;
+            };
+            let error = match self.first_values(defs) {
                 Ok(None) => None,
-                Ok(Some(_)) if TimerInstant::now() < held.deadline => {
-                    self.completing_updates.push(held);
-                    continue;
-                }
+                Ok(Some(_)) if TimerInstant::now() < *deadline => return true,
                 Ok(Some(waiting)) => Some(self.uninitialized(waiting).to_string()),
                 Err(e) => Some(e.to_string()),
             };
-            self.reply_update_service(&held.request, error);
-        }
+            self.reply_update_service(request_id, &admission.reply_to, error);
+            false
+        });
+        self.admitted_updates.extend(admitted);
     }
 
     /// Answer an `UpdateServiceRequest`, unless its sender gave no address
-    fn reply_update_service(&self, request: &UpdateRequest, error: Option<String>) {
-        if !request.reply_to.is_empty() {
+    fn reply_update_service(&self, request_id: u64, reply_to: &str, error: Option<String>) {
+        if !reply_to.is_empty() {
             self.send_oneway(
-                Address::new(&request.reply_to),
-                MeerkatMessage::UpdateServiceResponse {
-                    request_id: request.request_id,
-                    error,
-                },
+                Address::new(reply_to),
+                MeerkatMessage::UpdateServiceResponse { request_id, error },
             );
         }
     }
@@ -2341,7 +2407,7 @@ impl Manager {
     pub(crate) fn owes_peers(&self) -> bool {
         !self.txns.is_empty()
             || self.wait_queue.values().any(|parked| !parked.is_empty())
-            || self.admitted_updates().next().is_some()
+            || !self.admitted_updates.is_empty()
             || self
                 .deferred_events
                 .iter()
@@ -2353,8 +2419,10 @@ impl Manager {
     /// them. A node shutting down cannot wait for them any longer.
     pub(crate) fn finish_held_updates(&mut self) {
         let now = TimerInstant::now();
-        for held in &mut self.completing_updates {
-            held.deadline = held.deadline.min(now);
+        for admission in self.admitted_updates.values_mut() {
+            if let AdmissionStage::Completing { deadline, .. } = &mut admission.stage {
+                *deadline = (*deadline).min(now);
+            }
         }
         self.complete_code_updates();
     }
@@ -2442,9 +2510,10 @@ impl Manager {
     pub fn keepalive_waiters(&self) {
         let mut targets = self.parked_keepalive_targets();
         targets.extend(
-            self.admitted_updates()
-                .filter(|request| !request.reply_to.is_empty())
-                .map(|request| (request.request_id, request.reply_to.clone())),
+            self.admitted_updates
+                .iter()
+                .filter(|(_, admission)| !admission.reply_to.is_empty())
+                .map(|(&(_, request_id), admission)| (request_id, admission.reply_to.clone())),
         );
         for (request_id, reply_to) in targets {
             self.send_oneway(
@@ -2934,11 +3003,14 @@ impl Manager {
     /// admitted updates need keepalives, so an idle node sets no timer. After
     /// an idle spell the first keepalive may come early, which is harmless
     fn maintenance_due(&self) -> Option<TimerInstant> {
-        let awaited = self.admitted_updates().next().is_some()
+        let awaited = !self.admitted_updates.is_empty()
             || self.wait_queue.values().any(|parked| !parked.is_empty());
-        self.completing_updates
-            .iter()
-            .map(|held| held.deadline)
+        self.admitted_updates
+            .values()
+            .filter_map(|admission| match admission.stage {
+                AdmissionStage::Completing { deadline, .. } => Some(deadline),
+                AdmissionStage::Applying => None,
+            })
             .chain(awaited.then_some(self.keepalive_due))
             .min()
     }
@@ -5317,6 +5389,29 @@ mod tests {
     use crate::runtime::graphs::free_var::cross_service_deps;
     use crate::runtime::testing::TestNode;
     use crate::runtime::{parser::parse_string, update::Transaction as CodeUpdate};
+
+    /// Seeding an edge with the pair initialization read keeps the
+    /// deliveries received meanwhile that it has not overtaken
+    #[test]
+    fn seed_keeps_only_deliveries_ahead_of_the_pair_read() {
+        let mut interner = Interner::new();
+        let w = (interner.insert("r"), interner.insert("w"));
+        let at = |counter: u64| {
+            (
+                Value::Int {
+                    val: counter as i32,
+                },
+                Some(VClock::from([(w, counter)])),
+                None,
+            )
+        };
+        let mut state = InputState::default();
+        assert!(state.offer(at(1)));
+        assert!(state.offer(at(3)));
+        state.seed(at(2));
+        assert_eq!(state.retained, Some(at(2)));
+        assert_eq!(state.pending, VecDeque::from([at(3)]));
+    }
 
     // #24: cross_service_deps pulls out exactly the (service, member) symbols
     // referenced via MemberAccess, and nothing for a purely local expression.

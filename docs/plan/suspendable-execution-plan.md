@@ -1,7 +1,7 @@
 # Implementation plan: suspendable execution (#213)
 
-Status: PR 1 (#346), PR 2 (#347) and PR 3 (#350) merged; PR 4a in review (#352);
-PRs 4b, 4c and 5 remain. Originally drafted 2026-12-06 after #28
+Status: PR 1 (#346), PR 2 (#347), PR 3 (#350) and PR 4a (#352) merged; PR 4b
+in review; PRs 4c and 5 remain. Originally drafted 2026-12-06 after #28
 completed with slice F (#335).
 
 The design is [Suspendable execution](../design/suspendable-execution.md),
@@ -358,6 +358,45 @@ overwrite is likely reachable before PR 4c: the RPC pump serves an incoming
 `UpdateServiceRequest` while another update awaits a remote reply. Reproduce it
 that way if so, rather than only after suspension lands.
 
+As built:
+
+- An update checks its patch against the declarations installed before
+  evaluating initializers, for early errors, then re-patches and re-checks
+  against those installed when it commits, with no await in between, and
+  installs that. It replaces the `defs` only of the services it declares, so
+  a service initializing meanwhile keeps its own. `Transaction`'s staged `ast`
+  goes.
+- `create_service` computes its graphs from the installed declarations plus
+  its own, and adds its own to `unified_ast` only on commit. A code update
+  applied while it initializes cannot read the uncommitted service, and the
+  failure path's removal and its debug assertion go. Once its participants
+  have committed, it recomputes its graphs from the declarations installed
+  then and, if an update changed them meanwhile, statically checks its own
+  against them, publishing with no await in between. A failure discards the
+  instance and restores any service it replaced: initialization only reads
+  participants, so discarding it after their commit is as good as an abort.
+  Nothing reached the replaced service while it was set aside, so it is
+  restored with its graphs rebuilt, its remote inputs subscribed to afresh
+  and its defs recomputed. The remote pairs initialization read seed each
+  def's inputs for the graphs it is published with, keeping deliveries
+  received meanwhile that they have not overtaken.
+  What initialization read stays locked until then, but not what its
+  closures would read when applied, nor the types it relies on.
+- `admitted_updates: BTreeMap<(peer, request_id), Admission>` holds each
+  admission as `Applying` or `Completing`. A peer repeating a request ID still
+  pending is refused without touching the admission under it.
+- Reproduced through the RPC pump:
+  `update_applied_during_another_keeps_its_declarations` and
+  `update_applied_during_service_creation_sees_only_installed_services` fail
+  with their fixes reverted, as do
+  `service_creation_is_refused_when_an_update_meanwhile_breaks_its_types`
+  (an update during initialization or during the commit) and
+  `service_created_during_an_update_follows_what_its_functions_read_now`,
+  `service_created_during_an_update_keeps_the_remote_pairs_it_read` and
+  `service_restored_after_a_failed_replacement_is_recomputed`.
+  Also `updates_from_two_peers_under_one_request_id_are_admitted_apart` and
+  `committed_update_reports_its_freed_locks_for_waking`.
+
 ### PR 4c: the handle and suspended execution
 
 The behaviour change. With PRs 4a and 4b merged, this PR stays focused on the
@@ -659,12 +698,12 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
   ages `T1 < T2 < T3`: T2 and T3 hold reads, T1 queues for a write, T2 queues
   an upgrade, then T3 releases. T2 upgrades and completes; T1 then progresses.
   This must not deadlock behind the older queued writer.
-- **Concurrent updates and service creation.** Two concurrent updates to
-  disjoint services (and an update interleaved with `create_service`) preserve
-  both services' `unified_ast` entries and `defs`, and release locks only via
-  `release_locks` after commit.
+- **Concurrent updates and service creation** (written in PR 4b). Two
+  concurrent updates to disjoint services (and an update interleaved with
+  `create_service`) preserve both services' `unified_ast` entries and `defs`,
+  and release locks only via `release_locks` after commit.
 - **Update admission** under interleaving, including two peers using the same
-  request ID, and #213's cancellation regression: the peer's full quota is
+  request ID (written in PR 4b), and #213's cancellation regression: the peer's full quota is
   restored exactly once along with RPC/transaction cleanup. Separately drop
   only a command result and verify that execution still completes.
 - **Watches and browser concurrency.** A delivery arriving while a session's

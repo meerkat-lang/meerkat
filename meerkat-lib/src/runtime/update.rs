@@ -2,8 +2,9 @@
 //!
 //! This module provides the `Transaction` state machine that manages
 //! hot-reloading updates on local and distributed services. It isolates
-//! staged changes, validates AST and types against the old state, and
-//! applies updates atomically once fully evaluated.
+//! staged changes, validates AST and types against the declarations
+//! installed when it commits, and applies updates atomically once fully
+//! evaluated.
 
 use crate::net::LockGroup;
 use crate::runtime::ast::{apply_updates_to_ast, Decl, Expr, Stmt, Value};
@@ -17,7 +18,6 @@ use std::collections::{HashMap, HashSet};
 /// Encapsulates the temporary isolated state during an atomic update
 pub struct Transaction {
     updates: Vec<Stmt>,
-    ast: Vec<Stmt>,
     values: HashMap<(Symbol, Symbol), Value>,
     txn_id: Option<TxnId>,
 }
@@ -33,7 +33,6 @@ impl Transaction {
     pub fn new(updates: Vec<Stmt>) -> Self {
         Self {
             updates,
-            ast: Vec::new(),
             values: HashMap::new(),
             txn_id: None,
         }
@@ -50,7 +49,6 @@ impl Transaction {
     pub fn new_with_id(txn_id: TxnId, updates: Vec<Stmt>) -> Self {
         Self {
             updates,
-            ast: Vec::new(),
             values: HashMap::new(),
             txn_id: Some(txn_id),
         }
@@ -135,15 +133,7 @@ impl Transaction {
         execution: &mut TxnExecution,
     ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
         let mut lock_groups: HashMap<String, LockGroup> = HashMap::new();
-        for stmt in &self.updates {
-            let (name, decls) = match stmt {
-                Stmt::Service { name, decls } => (name, decls),
-                Stmt::Update {
-                    service_name: name,
-                    decls,
-                } => (name, decls),
-                _ => continue,
-            };
+        for (name, decls) in declared(&self.updates) {
             let svc_name_str = manager.interner.get(*name).to_string();
             let mut has_new_field = false;
             if let Some(service) = manager.services.get(name) {
@@ -206,37 +196,10 @@ impl Transaction {
             break;
         }
 
-        match apply_updates_to_ast(manager.unified_ast(), &self.updates) {
-            Ok(patched) => self.ast = patched,
-            Err(sym) => {
-                let name_str = manager.interner.get(sym);
-                return Err(EvalError::RuntimeError(format!(
-                    "Target service '{}' for update not found",
-                    name_str
-                )));
-            }
-        }
-
-        if let Err(e) = crate::runtime::node::check_program(&mut self.ast) {
-            return Err(EvalError::RuntimeError(format!(
-                "Static check failed on update: {}",
-                e.message(&manager.interner)
-            )));
-        }
-        for stmt in &self.updates {
-            let (svc_name, decls) = match stmt {
-                Stmt::Service { name, decls } => (name, decls),
-                Stmt::Update {
-                    service_name: name,
-                    decls,
-                } => (name, decls),
-                Stmt::ActionStmt(_)
-                | Stmt::Atomic { .. }
-                | Stmt::Connect { .. }
-                | Stmt::Import { .. }
-                | Stmt::Test { .. }
-                | Stmt::Watch { .. } => continue,
-            };
+        // Checked against the declarations installed now, before evaluating
+        // its initializers, and again when it commits
+        self.patched_ast(manager)?;
+        for (svc_name, decls) in declared(&self.updates) {
             for decl in decls {
                 let (var_name, expr) = match decl {
                     Decl::VarDecl { name, val, .. } => (*name, val),
@@ -246,26 +209,20 @@ impl Transaction {
                     }
                 };
 
-                let env: Vec<(Symbol, Value)> = Vec::new();
-                let eval_res = {
-                    let mut ctx = EvalContext {
-                        manager,
-                        service_name: *svc_name,
-                        txn: Some(tid),
-                    };
-                    eval(expr, &env, &mut ctx).await
+                let mut ctx = EvalContext {
+                    manager,
+                    service_name: *svc_name,
+                    txn: Some(tid),
                 };
-
-                let val = match eval_res {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return Err(e);
-                    }
-                };
-                self.values.insert((*svc_name, var_name), val);
+                let value = eval(expr, &[], &mut ctx).await?;
+                self.values.insert((*svc_name, var_name), value);
             }
         }
 
+        // Patch the declarations installed when it commits, without yielding:
+        // a code update or service creation that committed while the
+        // initializers awaited must keep its own
+        let ast = self.patched_ast(manager)?;
         let introduced = self.unvalued_defs(manager);
         // The declarations passed the static checks; with the remote code
         // the running services hold, their graphs must stay complete and
@@ -288,13 +245,13 @@ impl Transaction {
             .iter()
             .map(|(&var, value)| (var, value))
             .collect();
-        let graphs = manager.graphs_of(&self.ast, services, &staged);
+        let graphs = manager.graphs_of(&ast, services, &staged);
         manager.check_graphs(&graphs)?;
         // `commit` is synchronous and only errors before mutating local state,
         // so entering `Committing` afterwards lets `apply` abort participants
         // once on pre-commit failure without sending duplicate `Abort`s.
         manager.check_txn(tid)?;
-        self.commit(manager, tid)?;
+        self.commit(manager, tid, ast)?;
         manager.begin_commit_txn(tid)?;
 
         let updated_services: Vec<_> = declared(&self.updates).collect();
@@ -387,17 +344,8 @@ impl Transaction {
     /// Returns:
     ///     `Vec<(Symbol, Symbol)>`: `(service, def)` pairs
     fn unvalued_defs(&self, manager: &Manager) -> Vec<(Symbol, Symbol)> {
-        self.updates
-            .iter()
-            .filter_map(|stmt| match stmt {
-                Stmt::Service { name, decls }
-                | Stmt::Update {
-                    service_name: name,
-                    decls,
-                } => Some((*name, decls)),
-                _ => None,
-            })
-            .flat_map(|(svc, decls)| {
+        declared(&self.updates)
+            .flat_map(|(&svc, decls)| {
                 decls.iter().filter_map(move |decl| match decl {
                     Decl::DefDecl { name, .. } => Some((svc, *name)),
                     Decl::VarDecl { .. } | Decl::TableDecl { .. } => None,
@@ -412,11 +360,48 @@ impl Transaction {
             .collect()
     }
 
-    /// Consumes the fully evaluated isolated state and overwrites Manager
+    /// The installed declarations with this update's applied, statically
+    /// checked
+    ///
+    /// Args:
+    ///     `manager` (`&Manager`): The active runtime manager
+    ///
+    /// Returns:
+    ///     `Result<Vec<Stmt>, EvalError>`: The patched declarations
+    ///
+    /// Raises:
+    ///     `EvalError`: If a service it updates is not declared, or the
+    ///     static checks fail
+    fn patched_ast(&self, manager: &Manager) -> Result<Vec<Stmt>, EvalError> {
+        let mut ast =
+            apply_updates_to_ast(manager.unified_ast(), &self.updates).map_err(|sym| {
+                EvalError::RuntimeError(format!(
+                    "Target service '{}' for update not found",
+                    manager.interner.get(sym)
+                ))
+            })?;
+        crate::runtime::node::check_program(&mut ast).map_err(|e| {
+            EvalError::RuntimeError(format!(
+                "Static check failed on update: {}",
+                e.message(&manager.interner)
+            ))
+        })?;
+        Ok(ast)
+    }
+
+    /// Install the evaluated values and `ast`, the patched declarations, in
+    /// `manager`
     ///
     /// Args:
     ///     `manager` (`&mut Manager`): The active runtime manager
-    fn commit(&mut self, manager: &mut Manager, tid: &TxnId) -> Result<(), EvalError> {
+    ///     `tid` (`&TxnId`): The update's transaction
+    ///     `ast` (`Vec<Stmt>`): The declarations to install
+    fn commit(
+        &mut self,
+        manager: &mut Manager,
+        tid: &TxnId,
+        ast: Vec<Stmt>,
+    ) -> Result<(), EvalError> {
         let write_set: HashSet<_> = self
             .values
             .keys()
@@ -447,9 +432,12 @@ impl Transaction {
             }
         }
 
-        for (name, stmt) in service_declarations(&self.ast) {
-            if let (Some(service), Stmt::Service { decls, .. }) =
-                (manager.services.get_mut(&name), stmt)
+        // Only the services it declares change: another service may be
+        // initializing, its defs still being installed one by one
+        let declarations = service_declarations(&ast);
+        for (name, _) in declared(&self.updates) {
+            if let (Some(service), Some(Stmt::Service { decls, .. })) =
+                (manager.services.get_mut(name), declarations.get(name))
             {
                 service.defs = decls
                     .iter()
@@ -460,7 +448,7 @@ impl Transaction {
                     .collect();
             }
         }
-        manager.install_unified_ast(std::mem::take(&mut self.ast));
+        manager.install_unified_ast(ast);
         Ok(())
     }
 }
@@ -892,6 +880,37 @@ mod tests {
             let service = m.services.get(&s1_sym).unwrap();
             let var_state = service.vars.get(&x_sym).unwrap();
             assert!(matches!(var_state.lock, VarLock::Unlocked));
+        });
+    }
+
+    /// A committed update releases its locks through `release_locks`, so a
+    /// request parked on one of them is reported to be woken
+    #[tokio::test]
+    async fn committed_update_reports_its_freed_locks_for_waking() {
+        use crate::runtime::manager::ParkedRequest;
+        use crate::runtime::txn::WaitKey;
+        let mut node = TestNode::new("service s { var x = 0; }").await;
+        let [s, x] = node.syms(["s", "x"]);
+        let (key, update) = node.with(|m| {
+            let key = WaitKey::Member(m.service_net_id_for_name(s), x);
+            let waiter = ParkedRequest::Lookup {
+                request_id: 1,
+                reply_to: String::new(),
+                service: s,
+                member: x,
+                tid: TxnId::new(m.node_id),
+            };
+            m.park_request_key(key.clone(), waiter);
+            let update =
+                crate::runtime::parser::parse_string("update s { var x = 5; }", &mut m.interner);
+            (key, update.unwrap())
+        });
+        node.apply_update(&mut Transaction::new(update))
+            .await
+            .unwrap();
+        node.with(|m| {
+            assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 5 });
+            assert!(m.take_freed_awaiting_wake().contains(&key));
         });
     }
 

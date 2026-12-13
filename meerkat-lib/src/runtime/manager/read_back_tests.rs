@@ -2325,26 +2325,36 @@ async fn update_aborts_before_retry_but_not_after_installation() {
     });
 }
 
+/// Hold an applied code update from `peer`, answered at `reply_to`, whose
+/// new def `missing.x` never gets a value, until `deadline`
+fn hold_update(manager: &mut Manager, request_id: u64, reply_to: String, deadline: TimerInstant) {
+    let missing = (
+        manager.interner.insert("missing"),
+        manager.interner.insert("x"),
+    );
+    let stage = AdmissionStage::Completing {
+        defs: vec![missing],
+        deadline,
+    };
+    let admission = Admission { reply_to, stage };
+    manager
+        .admitted_updates
+        .insert(("peer".into(), request_id), admission);
+}
+
 /// An otherwise idle driver wakes at each keepalive and at the held update's
 /// exact deadline, without another network event or command to notice it.
 #[tokio::test(start_paused = true)]
 async fn runtime_maintenance_wakes_for_idle_held_update_deadline() {
     use crate::runtime::driver::{Event, Runtime};
     let mut manager = Manager::default();
-    let missing = (
-        manager.interner.insert("missing"),
-        manager.interner.insert("x"),
-    );
     let start = TimerInstant::now();
-    manager.completing_updates.push(Completing {
-        request: UpdateRequest {
-            request_id: 1,
-            peer: "peer".into(),
-            reply_to: String::new(),
-        },
-        defs: vec![missing],
-        deadline: start + Duration::from_secs(12),
-    });
+    hold_update(
+        &mut manager,
+        1,
+        String::new(),
+        start + Duration::from_secs(12),
+    );
     let mut runtime = Runtime::new(manager);
     for second in [5, 10, 12] {
         let event = runtime.manager.receive_event().await;
@@ -2352,7 +2362,7 @@ async fn runtime_maintenance_wakes_for_idle_held_update_deadline() {
         assert_eq!(TimerInstant::now(), start + Duration::from_secs(second));
         runtime.manager.dispatch_runtime_event(event, true).await;
         assert_eq!(
-            runtime.manager.completing_updates.len(),
+            runtime.manager.admitted_updates.len(),
             usize::from(second < 12)
         );
     }
@@ -2366,17 +2376,542 @@ async fn keepalives_cover_updates_being_applied() {
     let (mut manager, _) = node("s").await;
     let (mut peer, address) = listening().await;
     assert!(manager.maintenance_due().is_none());
-    manager.applying_updates.push(UpdateRequest {
-        request_id: 7,
-        peer: "peer".into(),
+    let admission = Admission {
         reply_to: address.0.clone(),
-    });
+        stage: AdmissionStage::Applying,
+    };
+    manager
+        .admitted_updates
+        .insert(("peer".into(), 7), admission);
     assert!(manager.maintenance_due().is_some());
     manager.keepalive_waiters();
     assert!(matches!(
         receive(&mut peer).await,
         MeerkatMessage::WaitParked { request_id: 7 }
     ));
+}
+
+/// Whether the installed declarations of `service` declare `member`
+fn declares(m: &Manager, service: Symbol, member: Symbol) -> bool {
+    matches!(
+        service_declarations(m.unified_ast()).get(&service),
+        Some(Stmt::Service { decls, .. }) if decls.iter().any(|decl| decl.name() == member)
+    )
+}
+
+/// A peer's request for the code update `source` to service `b`
+fn update_b(request_id: u64, source: &str, reply_to: &Address) -> MeerkatMessage {
+    MeerkatMessage::UpdateServiceRequest {
+        request_id,
+        txn_id: None,
+        service_name: "b".into(),
+        source: source.into(),
+        reply_to: reply_to.0.clone(),
+    }
+}
+
+/// As the owner of `r`, answer the read of `r.<member>` that `reply_to`
+/// asked for under `request_id` with `val`
+async fn answer_read(
+    owner: &mut NetworkActor,
+    (request_id, reply_to): (u64, &str),
+    member: &str,
+    val: i32,
+) {
+    let (value, clock) = wire_int(&mut Interner::new(), member, val, 1);
+    let reply = MeerkatMessage::LookupResponse {
+        request_id,
+        value,
+        clock: Some(clock),
+        sources: Some(vec![("r".into(), member.into())]),
+    };
+    send(owner, reply_to, reply).await;
+}
+
+/// As the owner of `r`, answer the read of `r.v` that `reply_to` asked for
+/// under `request_id` with 2, then other reads with 10, and commit what reads
+/// them, until dropped. The first `Commit` is answered only after
+/// `on_commit` runs
+async fn answer_v_and_commit(
+    owner: &mut NetworkActor,
+    request_id: u64,
+    reply_to: &str,
+    on_commit: impl AsyncFnOnce(&mut NetworkActor),
+) {
+    answer_read(owner, (request_id, reply_to), "v", 2).await;
+    let mut on_commit = Some(on_commit);
+    loop {
+        match receive(owner).await {
+            MeerkatMessage::LookupRequest {
+                request_id,
+                member,
+                reply_to,
+                ..
+            } => answer_read(owner, (request_id, &reply_to), &member, 10).await,
+            // Subscriptions go unanswered
+            MeerkatMessage::RequestUpdates { .. } => {}
+            MeerkatMessage::Commit {
+                request_id,
+                reply_to,
+                ..
+            } => {
+                if let Some(on_commit) = on_commit.take() {
+                    on_commit(owner).await;
+                }
+                let reply = MeerkatMessage::CommitResponse {
+                    request_id,
+                    success: true,
+                    error: None,
+                };
+                send(owner, &reply_to, reply).await;
+            }
+            other => panic!("unexpected message: {other:?}"),
+        }
+    }
+}
+
+/// The RPC pump applies a peer's code update while another update's
+/// initializer waits on a remote read. Each commits its declarations into
+/// those installed when it commits, so the first does not erase the
+/// second's: neither its declaration nor its service's defs
+#[tokio::test]
+async fn update_applied_during_another_keeps_its_declarations() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut node, address) = node_importing(
+        "service r { var v = 1; } service a { var x = 0; } service b { var y = 0; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let [a, z, b, w] = node.syms(["a", "z", "b", "w"]);
+    let update = node
+        .with(|m| parse_string("update a { var z = r.v; }", &mut m.interner))
+        .unwrap();
+    let mut update = crate::runtime::update::Transaction::new(update);
+    let script = async {
+        let MeerkatMessage::LookupRequest {
+            request_id,
+            reply_to,
+            ..
+        } = receive(&mut owner).await
+        else {
+            panic!("expected the initializer's read of `r.v`");
+        };
+        let request = update_b(9920, "service b { pub def w = y + 1; }", &owner_address);
+        send(&mut owner, &address.0, request).await;
+        let reply = receive(&mut owner).await;
+        assert!(
+            matches!(
+                reply,
+                MeerkatMessage::UpdateServiceResponse {
+                    request_id: 9920,
+                    error: None
+                }
+            ),
+            "{reply:?}"
+        );
+        answer_v_and_commit(&mut owner, request_id, &reply_to, async |_| {}).await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = node.apply_update(&mut update) => result,
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_ok(), "{result:?}");
+    node.with(|m| {
+        assert!(declares(m, a, z));
+        assert!(declares(m, b, w));
+        assert!(m.services[&b].defs.contains_key(&w));
+        assert_eq!(m.services[&a].vars[&z].value, Value::Int { val: 2 });
+        assert_eq!(m.services[&b].vars[&w].value, Value::Int { val: 1 });
+    });
+}
+
+/// Create service `c`, declared by `source`, on `node`, which imports `r`
+/// from the scripted `owner`. While an initializer reads `r.v`, or while
+/// the creation commits (`at_commit`), the owner asks for each code update
+/// to `b` in `updates`. The creation's result and the owner's replies to the
+/// updates
+async fn create_c_during_updates(
+    node: &mut TestNode,
+    address: &Address,
+    (owner, owner_address): (&mut NetworkActor, &Address),
+    source: &str,
+    (updates, at_commit): (&[&str], bool),
+) -> (Result<(), EvalError>, Vec<MeerkatMessage>) {
+    let c = node.sym("c");
+    let program = node
+        .with(|m| parse_string(source, &mut m.interner))
+        .unwrap();
+    let Some(Stmt::Service { decls, .. }) = program.into_iter().next() else {
+        unreachable!()
+    };
+    let mut replies = Vec::new();
+    let script = async {
+        let MeerkatMessage::LookupRequest {
+            request_id,
+            reply_to,
+            ..
+        } = receive(owner).await
+        else {
+            panic!("expected the initializer's read of `r.v`");
+        };
+        let mut ask = async |owner: &mut NetworkActor| {
+            for (id, update) in (9921..).zip(updates) {
+                send(owner, &address.0, update_b(id, update, owner_address)).await;
+                replies.push(receive(owner).await);
+            }
+        };
+        if at_commit {
+            answer_v_and_commit(owner, request_id, &reply_to, ask).await;
+        } else {
+            ask(owner).await;
+            answer_v_and_commit(owner, request_id, &reply_to, async |_| {}).await;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = node.create_service(c, decls) => result,
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    (result, replies)
+}
+
+/// A code update the RPC pump applies while a service initializes sees only
+/// the services installed, so one reading the new service is refused. The
+/// new service's declaration is installed once it commits, alongside the
+/// declarations an update installed meanwhile
+#[tokio::test]
+async fn update_applied_during_service_creation_sees_only_installed_services() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut node, address) = node_importing(
+        "service r { var v = 1; } service b { var y = 0; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let (result, replies) = create_c_during_updates(
+        &mut node,
+        &address,
+        (&mut owner, &owner_address),
+        "service c { var x = r.v; }",
+        (
+            &[
+                "service b { pub def w = c.x; }",
+                "service b { pub def w = y + 1; }",
+            ],
+            false,
+        ),
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(
+            &replies[..],
+            [
+                MeerkatMessage::UpdateServiceResponse {
+                    request_id: 9921,
+                    error: Some(error)
+                },
+                MeerkatMessage::UpdateServiceResponse {
+                    request_id: 9922,
+                    error: None
+                },
+            ] if error.contains("Unknown identifier 'c'")
+        ),
+        "{replies:?}"
+    );
+    let [b, c, w, x] = node.syms(["b", "c", "w", "x"]);
+    node.with(|m| {
+        assert!(declares(m, c, x));
+        assert!(declares(m, b, w));
+        assert_eq!(m.services[&c].vars[&x].value, Value::Int { val: 2 });
+        assert_eq!(m.services[&b].vars[&w].value, Value::Int { val: 1 });
+    });
+}
+
+/// A code update applied while a service initializes or commits, which
+/// cannot see the service, may change the type of a member the service's
+/// declarations use without initialization reading it. Checked against the
+/// declarations installed once it has committed, the service is refused and
+/// discarded; the update stays
+#[tokio::test]
+async fn service_creation_is_refused_when_an_update_meanwhile_breaks_its_types() {
+    for at_commit in [false, true] {
+        let (mut owner, owner_address) = listening().await;
+        let (mut node, address) = node_importing(
+            "service r { var v = 1; } service b { var y = 0; }",
+            "r",
+            &owner_address,
+        )
+        .await;
+        let (result, replies) = create_c_during_updates(
+            &mut node,
+            &address,
+            (&mut owner, &owner_address),
+            "service c { pub def f = fn () => b.y + 1; var z = r.v; }",
+            (&["service b { var y = true; }"], at_commit),
+        )
+        .await;
+        assert!(
+            matches!(
+                &replies[..],
+                [MeerkatMessage::UpdateServiceResponse { error: None, .. }]
+            ),
+            "{replies:?}"
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("Static check failed on service 'c'"),
+            "{error}"
+        );
+        let [b, c, y] = node.syms(["b", "c", "y"]);
+        node.with(|m| {
+            assert!(!m.services.contains_key(&c));
+            assert!(!local_service_names(m.unified_ast()).contains(&c));
+            assert_eq!(m.services[&b].vars[&y].value, Value::Bool { val: true });
+            assert!(m.txns.is_empty());
+        });
+    }
+}
+
+/// A code update applied while a service initializes may change what a
+/// function the service applies reads. The service's graphs follow the
+/// declarations installed once it has committed, so its def tracks what the
+/// function reads now. (While it commits, the read lock initialization took
+/// on the function refuses such an update.)
+#[tokio::test]
+async fn service_created_during_an_update_follows_what_its_functions_read_now() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut node, address) = node_importing(
+        "service r { var v = 1; } \
+         service b { var y = 1; var other = 2; pub def f = fn () => y; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let (result, replies) = create_c_during_updates(
+        &mut node,
+        &address,
+        (&mut owner, &owner_address),
+        "service c { var z = r.v; pub def result = b.f(); }",
+        (&["service b { pub def f = fn () => other; }"], false),
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(
+            &replies[..],
+            [MeerkatMessage::UpdateServiceResponse { error: None, .. }]
+        ),
+        "{replies:?}"
+    );
+    let [b, c, other, def] = node.syms(["b", "c", "other", "result"]);
+    assert_eq!(node.stored_value(c, def), Value::Int { val: 2 });
+    node.execute_action(b, &[assign(other, 3)]).await.unwrap();
+    assert_eq!(node.stored_value(c, def), Value::Int { val: 3 });
+}
+
+/// A code update applied while a service initializes may make a local
+/// function the service applies read a remote member. The pair
+/// initialization read stays the def's incorporated input, seeded for the
+/// graphs the service is published with, so a local change recomputes the
+/// def without waiting for the owner's first delivery
+#[tokio::test]
+async fn service_created_during_an_update_keeps_the_remote_pairs_it_read() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut node, address) = node_importing(
+        "service r { var v = 1; var w = 10; } service a { var x = 1; } \
+         service b { var y = 0; pub def f = fn () => y; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let (result, replies) = create_c_during_updates(
+        &mut node,
+        &address,
+        (&mut owner, &owner_address),
+        "service c { var z = r.v; pub def result = b.f() + a.x; }",
+        (&["service b { pub def f = fn () => r.w; }"], false),
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(
+            &replies[..],
+            [MeerkatMessage::UpdateServiceResponse { error: None, .. }]
+        ),
+        "{replies:?}"
+    );
+    let [a, c, x, def] = node.syms(["a", "c", "x", "result"]);
+    assert_eq!(node.stored_value(c, def), Value::Int { val: 11 });
+    node.execute_action(a, &[assign(x, 5)]).await.unwrap();
+    assert_eq!(node.stored_value(c, def), Value::Int { val: 15 });
+}
+
+/// A service that a failed creation set aside to replace is restored up to
+/// date: here a code update applied while the replacement initialized
+/// changed a member the old instance's def reads
+#[tokio::test]
+async fn service_restored_after_a_failed_replacement_is_recomputed() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut node, address) = node_importing(
+        "service r { var v = 1; } service b { var y = 0; } \
+         service c { pub def d = b.y + 1; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let [c, d] = node.syms(["c", "d"]);
+    let program = node
+        .with(|m| parse_string("service c { var z = r.v; pub def d = 0; }", &mut m.interner))
+        .unwrap();
+    let Some(Stmt::Service { decls, .. }) = program.into_iter().next() else {
+        unreachable!()
+    };
+    let script = async {
+        let MeerkatMessage::LookupRequest {
+            request_id,
+            reply_to,
+            ..
+        } = receive(&mut owner).await
+        else {
+            panic!("expected the initializer's read of `r.v`");
+        };
+        let request = update_b(9923, "service b { var y = 5; }", &owner_address);
+        send(&mut owner, &address.0, request).await;
+        let reply = receive(&mut owner).await;
+        assert!(
+            matches!(
+                reply,
+                MeerkatMessage::UpdateServiceResponse {
+                    request_id: 9923,
+                    error: None
+                }
+            ),
+            "{reply:?}"
+        );
+        let error = MeerkatMessage::LookupError {
+            request_id,
+            error: "refused".into(),
+        };
+        send(&mut owner, &reply_to, error).await;
+        loop {
+            match receive(&mut owner).await {
+                MeerkatMessage::Abort {
+                    request_id,
+                    reply_to,
+                    ..
+                } => {
+                    let reply = MeerkatMessage::AbortResponse { request_id };
+                    send(&mut owner, &reply_to, reply).await;
+                }
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = node.create_service(c, decls) => result,
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
+    assert_eq!(node.stored_value(c, d), Value::Int { val: 6 });
+    node.with(|m| {
+        assert!(m.services[&c].initializing.is_none());
+        assert!(m.txns.is_empty());
+    });
+}
+
+/// Request IDs are counters local to each peer, so two peers can send code
+/// updates under the same one: each is admitted, held and answered on its
+/// own. A peer repeating an ID still pending is refused, leaving the update
+/// admitted under it alone
+#[tokio::test]
+async fn updates_from_two_peers_under_one_request_id_are_admitted_apart() {
+    let (_owner, owner_address) = listening().await;
+    let (mut node, _) = node_importing(
+        "service r { var v = 1; } service s { var x = 0; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let (mut first, first_address) = listening().await;
+    let (mut second, second_address) = listening().await;
+    let queue = node.inbox();
+    // Each new def waits for a first value of `r.v` its owner never sends
+    let request = |peer: &str, def: &str, reply_to: &Address| NetworkEvent::MessageReceived {
+        peer: peer.into(),
+        msg: MeerkatMessage::UpdateServiceRequest {
+            request_id: 1,
+            txn_id: None,
+            service_name: "s".into(),
+            source: format!("service s {{ pub def {def} = r.v; }}"),
+            reply_to: reply_to.0.clone(),
+        },
+    };
+    queue.send(request("first", "d", &first_address)).unwrap();
+    queue.send(request("second", "e", &second_address)).unwrap();
+    queue.send(request("first", "f", &first_address)).unwrap();
+    let refusal = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            reply = receive(&mut first) => reply,
+            _ = node.serve() => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            &refusal,
+            MeerkatMessage::UpdateServiceResponse {
+                request_id: 1,
+                error: Some(error)
+            } if error.contains("already pending")
+        ),
+        "{refusal:?}"
+    );
+    let [s, d, e, f] = node.syms(["s", "d", "e", "f"]);
+    node.with(|m| {
+        let admitted: Vec<_> = m.admitted_updates.keys().cloned().collect();
+        assert_eq!(admitted, [("first".into(), 1), ("second".into(), 1)]);
+        assert!(m.services[&s].defs.contains_key(&d));
+        assert!(m.services[&s].defs.contains_key(&e));
+        assert!(!m.services[&s].defs.contains_key(&f));
+        m.finish_held_updates();
+        assert!(m.admitted_updates.is_empty());
+    });
+    for peer in [&mut first, &mut second] {
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match receive(peer).await {
+                    MeerkatMessage::WaitParked { .. } => {}
+                    reply => break reply,
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                &reply,
+                MeerkatMessage::UpdateServiceResponse {
+                    request_id: 1,
+                    error: Some(error)
+                } if error.contains("has not received consistent inputs yet")
+            ),
+            "{reply:?}"
+        );
+    }
 }
 
 /// The same maintenance source runs inside the RPC pump: a held update times
@@ -2405,20 +2940,8 @@ async fn runtime_maintenance_runs_during_rpc_wait() {
             reply_to: address.0.clone(),
         }))
         .unwrap();
-    let missing = (
-        manager.interner.insert("missing"),
-        manager.interner.insert("x"),
-    );
     let deadline = TimerInstant::now() + Duration::from_secs(2);
-    manager.completing_updates.push(Completing {
-        request: UpdateRequest {
-            request_id: 1,
-            peer: "peer".into(),
-            reply_to: child_address.0.clone(),
-        },
-        defs: vec![missing],
-        deadline,
-    });
+    hold_update(&mut manager, 1, child_address.0.clone(), deadline);
     let mut runtime = Runtime::new(manager);
     let script = async move {
         let MeerkatMessage::LockRequest { request_id, .. } = receive(&mut child).await else {
@@ -2463,7 +2986,7 @@ async fn runtime_maintenance_runs_during_rpc_wait() {
         reply,
         MeerkatMessage::LookupError { request_id: 21, .. }
     ));
-    assert!(runtime.manager.completing_updates.is_empty());
+    assert!(runtime.manager.admitted_updates.is_empty());
 }
 
 /// A routed reply wins over closure; closure remains visible to subsequent RPCs
@@ -2640,19 +3163,12 @@ async fn shutdown_answers_held_updates_before_closing() {
     use crate::runtime::driver::Runtime;
     let (mut manager, _) = node("s").await;
     let (mut peer, address) = listening().await;
-    let missing = (
-        manager.interner.insert("missing"),
-        manager.interner.insert("x"),
+    hold_update(
+        &mut manager,
+        31,
+        address.0.clone(),
+        TimerInstant::now() + 10 * REPLY_TIMEOUT,
     );
-    manager.completing_updates.push(Completing {
-        request: UpdateRequest {
-            request_id: 31,
-            peer: "peer".into(),
-            reply_to: address.0.clone(),
-        },
-        defs: vec![missing],
-        deadline: TimerInstant::now() + 10 * REPLY_TIMEOUT,
-    });
     let runtime = Runtime::new(manager);
     runtime.handle().stop().unwrap();
     tokio::time::pause();

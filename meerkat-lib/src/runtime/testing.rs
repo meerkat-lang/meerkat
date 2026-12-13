@@ -1,16 +1,16 @@
-//! A node for tests: a `Manager` reached only through `with` and the
-//! operations below, never by reference, so tests already have the shape
-//! #213's PR 4c needs when it moves the `Manager` behind a handle owned by a
-//! persistent runtime. Then this module drives that runtime while an
-//! operation is awaited, keeps tasks an operation leaves suspended alive
-//! across calls, tears them down when the node is dropped, and still lets a
-//! test inject inbox events in a fixed order. Tests that poll and drop an
-//! operation's future to check its cleanup test the pre-4c mechanism and stay
-//! on a bare `Manager`: after 4c, dropping a result does not cancel the work.
+//! A node for tests: a persistent `Runtime`, whose `Manager` a test reaches
+//! only through `with` and the operations below, never by reference. Each
+//! operation runs as a task of the runtime's, which the node serves while
+//! the test awaits it. Tasks an operation leaves suspended stay alive across
+//! calls, until the node is dropped; dropping an operation's future, as a
+//! timeout does, leaves its task running, as dropping a command's result
+//! does.
 
 use crate::ast::{ActionStmt, Decl, Expr, Value};
 use crate::net::LockGroup;
 use crate::net::{Address, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType};
+use crate::runtime::driver::{Runtime, RuntimeHandle};
+use crate::runtime::exec::ManagerHandle;
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::{eval, EvalContext, EvalError};
 use crate::runtime::parser::parse_string;
@@ -18,11 +18,11 @@ use crate::runtime::txn::{ReadEntry, TxnId, VClock};
 use crate::runtime::update::Transaction;
 use crate::runtime::{Manager, Node};
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::Duration;
-use tokio::sync::mpsc;
 
 pub struct TestNode {
-    manager: Manager,
+    runtime: Runtime,
 }
 
 impl TestNode {
@@ -33,18 +33,23 @@ impl TestNode {
         node.unified_ast = parse_string(source, &mut node.interner).map_err(|e| e.to_string())?;
         node.static_checks().map_err(|e| e.to_string())?;
         let ast = node.resolved_local_program();
-        let manager = node
-            .on_manager_startup(true, network, HashMap::new(), &ast)
+        let runtime = node
+            .on_runtime_startup(true, network, HashMap::new(), &ast)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(Self::from_manager(manager))
+        Ok(Self { runtime })
     }
 
-    /// A node for a `Manager` a test set up itself, such as from a prepared
-    /// `Node`. The test gives it up: from here on it reaches it only through
-    /// the node
+    /// A node for a `Manager` a test set up itself. The test gives it up:
+    /// from here on it reaches it only through the node
     pub fn from_manager(manager: Manager) -> Self {
-        Self { manager }
+        Self::from_runtime(Runtime::new(manager))
+    }
+
+    /// A node for a runtime a test started itself, such as from a prepared
+    /// `Node`
+    pub fn from_runtime(runtime: Runtime) -> Self {
+        Self { runtime }
     }
 
     /// A node running `source`, with no network
@@ -62,65 +67,79 @@ impl TestNode {
     /// Run `f` on the node's `Manager`. It cannot await, so no state it
     /// reads can change underneath it
     pub fn with<R>(&mut self, f: impl FnOnce(&mut Manager) -> R) -> R {
-        f(&mut self.manager)
-    }
-
-    /// Hand network reception to a `Runtime`, as the CLI does. Only once,
-    /// and after any [`inbox`](Self::inbox)
-    #[cfg(test)]
-    pub(crate) fn attach_runtime(&mut self) {
-        assert!(self.manager.inbox.is_none(), "runtime already attached");
-        self.manager =
-            crate::runtime::driver::Runtime::new(std::mem::take(&mut self.manager)).manager;
+        self.runtime.with(f)
     }
 
     /// Reach `service` at the node listening on `address`
     pub fn import(&mut self, service: &str, address: &Address) {
         let symbol = self.sym(service);
         let address = Address::new(format!("{}/{service}", address.0));
-        self.manager.remote_services.insert(symbol, address);
+        self.with(|m| m.remote_services.insert(symbol, address));
     }
 
-    /// A sender for events the node receives as if from the network. See
-    /// [`inbox`]. In this crate's tests, call it before `attach_runtime`
-    pub fn inbox(&mut self) -> mpsc::UnboundedSender<NetworkEvent> {
-        inbox(&mut self.manager)
+    /// An endpoint for events the node receives as if from the network,
+    /// queued in order with what the network delivers. Each network message
+    /// travels on its own stream, so two messages can arrive in either
+    /// order; a test that needs a delivery enqueued before a reply injects it
+    /// here first
+    pub fn inbox(&self) -> Inbox {
+        Inbox(self.runtime.handle())
+    }
+
+    /// The node's command endpoint
+    pub fn handle(&self) -> RuntimeHandle {
+        self.runtime.handle()
+    }
+
+    /// Run `operation` as a task of the node's own, on a handle to its
+    /// `Manager`, serving the node until it finishes. Dropped before then,
+    /// it stops serving, and the task keeps its place
+    pub async fn run<F, R>(&mut self, operation: impl FnOnce(ManagerHandle) -> F) -> R
+    where
+        F: Future<Output = R> + 'static,
+        R: 'static,
+    {
+        let task = operation(self.runtime.fork());
+        let (result, outcome) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let _ = result.send(task.await);
+        });
+        self.runtime
+            .serve_until(outcome)
+            .await
+            .expect("the node's tasks live as long as it does")
     }
 
     /// Serve peers' requests, never returning: for a node a test does not
-    /// drive, raced against one it does. Dropping it while a handler awaits,
-    /// such as on an RPC, drops that handler and its reply: drop it only once
-    /// what it serves has been answered. PR 4c's version must not lose
-    /// suspended work when dropped
+    /// drive, raced against one it does. Dropping it stops serving between
+    /// events; suspended work keeps its place
     pub async fn serve(&mut self) {
-        loop {
-            self.manager.serve_network_events().await;
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        self.runtime.serve_until(std::future::pending::<()>()).await
     }
 
     /// Serve, as [`serve`](Self::serve) does, until `ready` holds
     pub async fn wait_until(&mut self, mut ready: impl FnMut(&Manager) -> bool) {
-        while !ready(&self.manager) {
-            self.manager.serve_network_events().await;
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        while !self.with(|m| ready(m)) {
+            self.runtime
+                .serve_until(tokio::time::sleep(Duration::from_millis(1)))
+                .await;
         }
     }
 
     /// The symbol for `name`
     pub fn sym(&mut self, name: &str) -> Symbol {
-        self.manager.interner.insert(name)
+        self.with(|m| m.interner.insert(name))
     }
 
     /// The symbols for `names`
     pub fn syms<const N: usize>(&mut self, names: [&str; N]) -> [Symbol; N] {
-        names.map(|name| self.manager.interner.insert(name))
+        self.with(|m| names.map(|name| m.interner.insert(name)))
     }
 
     /// The value stored for `service.member`, as propagation left it,
     /// without evaluating anything (unlike `lookup`)
-    pub fn stored_value(&self, service: Symbol, member: Symbol) -> Value {
-        self.manager.services[&service].vars[&member].value.clone()
+    pub fn stored_value(&mut self, service: Symbol, member: Symbol) -> Value {
+        self.with(|m| m.services[&service].vars[&member].value.clone())
     }
 
     pub async fn execute_action(
@@ -128,7 +147,9 @@ impl TestNode {
         service: Symbol,
         stmts: &[ActionStmt],
     ) -> Result<(), EvalError> {
-        self.manager.execute_action(service, stmts).await
+        let stmts = stmts.to_vec();
+        self.run(|mut h| async move { h.execute_action(service, &stmts).await })
+            .await
     }
 
     pub async fn execute_test_block(
@@ -136,7 +157,9 @@ impl TestNode {
         service: Symbol,
         stmts: &[ActionStmt],
     ) -> Result<(), EvalError> {
-        self.manager.execute_test_block(service, stmts).await
+        let stmts = stmts.to_vec();
+        self.run(|mut h| async move { h.execute_test_block(service, &stmts).await })
+            .await
     }
 
     pub async fn execute_statement(
@@ -146,9 +169,16 @@ impl TestNode {
         env: &mut Vec<(Symbol, Value)>,
         clock: &mut VClock,
     ) -> Result<Option<Value>, EvalError> {
-        self.manager
-            .execute_statement(service, stmt, env, clock)
-            .await
+        let (stmt, mut state) = (stmt.clone(), (env.clone(), clock.clone()));
+        let (result, (new_env, new_clock)) = self
+            .run(|mut h| async move {
+                let (env, clock) = &mut state;
+                let result = h.execute_statement(service, &stmt, env, clock).await;
+                (result, state)
+            })
+            .await;
+        (*env, *clock) = (new_env, new_clock);
+        result
     }
 
     pub async fn lookup(
@@ -157,7 +187,9 @@ impl TestNode {
         service: Symbol,
         tid: Option<&TxnId>,
     ) -> Result<Value, EvalError> {
-        self.manager.lookup(member, service, tid).await
+        let tid = tid.cloned();
+        self.run(|mut h| async move { h.lookup(member, service, tid.as_ref()).await })
+            .await
     }
 
     pub async fn create_service(
@@ -165,7 +197,8 @@ impl TestNode {
         name: Symbol,
         decls: Vec<Decl>,
     ) -> Result<(), EvalError> {
-        self.manager.create_service(name, decls).await
+        self.run(|mut h| async move { h.create_service(name, decls).await })
+            .await
     }
 
     pub async fn execute_action_participant(
@@ -175,9 +208,12 @@ impl TestNode {
         env: &[(Symbol, Value)],
         tid: TxnId,
     ) -> Result<(), EvalError> {
-        self.manager
-            .execute_action_participant(service, stmts, env, tid)
-            .await
+        let (stmts, env) = (stmts.to_vec(), env.to_vec());
+        self.run(|mut h| async move {
+            h.execute_action_participant(service, &stmts, &env, tid)
+                .await
+        })
+        .await
     }
 
     pub async fn remote_read_participant(
@@ -186,13 +222,14 @@ impl TestNode {
         member: Symbol,
         tid: TxnId,
     ) -> Result<ReadEntry, EvalError> {
-        self.manager
-            .remote_read_participant(service, member, tid)
+        self.run(|mut h| async move { h.remote_read_participant(service, member, tid).await })
             .await
     }
 
     pub async fn abort_participant(&mut self, tid: &TxnId) {
-        self.manager.abort_participant(tid).await
+        let tid = tid.clone();
+        self.run(|mut h| async move { h.abort_participant(&tid).await })
+            .await
     }
 
     pub async fn commit_participant(
@@ -200,7 +237,9 @@ impl TestNode {
         tid: &TxnId,
         clock: &VClock,
     ) -> Result<(), EvalError> {
-        self.manager.commit_participant(tid, clock).await
+        let (tid, clock) = (tid.clone(), clock.clone());
+        self.run(|mut h| async move { h.commit_participant(&tid, &clock).await })
+            .await
     }
 
     pub async fn handle_lock_request(
@@ -208,21 +247,25 @@ impl TestNode {
         txn_id: TxnId,
         services: HashMap<String, LockGroup>,
     ) -> Result<(), EvalError> {
-        self.manager.handle_lock_request(txn_id, services).await
+        self.run(|mut h| async move { h.handle_lock_request(txn_id, services).await })
+            .await
     }
 
     /// `update.poll`: apply a code update and wait for the first values of
-    /// what it introduces
-    pub async fn poll_update(&mut self, update: &mut Transaction) -> Result<(), EvalError> {
-        update.poll(&mut self.manager).await
+    /// what it introduces. It runs as a task of the node's, which takes it:
+    /// a wait dropped leaves it to finish there
+    pub async fn poll_update(&mut self, mut update: Transaction) -> Result<(), EvalError> {
+        self.run(|mut h| async move { update.poll(&mut h).await })
+            .await
     }
 
     /// `update.apply`: apply a code update, returning what it introduces
     pub async fn apply_update(
         &mut self,
-        update: &mut Transaction,
+        mut update: Transaction,
     ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
-        update.apply(&mut self.manager).await
+        self.run(|mut h| async move { update.apply(&mut h).await })
+            .await
     }
 
     /// Evaluate `expr` in `service`, outside any transaction
@@ -232,36 +275,26 @@ impl TestNode {
         expr: &Expr,
         env: &[(Symbol, Value)],
     ) -> Result<Value, EvalError> {
-        let mut ctx = EvalContext {
-            manager: &mut self.manager,
-            service_name: service,
-            txn: None,
-        };
-        eval(expr, env, &mut ctx).await
+        let (expr, env) = (expr.clone(), env.to_vec());
+        self.run(|mut handle| async move {
+            let mut ctx = EvalContext {
+                handle: &mut handle,
+                service_name: service,
+                txn: None,
+            };
+            eval(&expr, &env, &mut ctx).await
+        })
+        .await
     }
 }
 
-/// Put a channel the test writes to in front of `manager`'s network inbox,
-/// still forwarding everything the network receives. Each network message
-/// travels on its own stream, so two messages can arrive in either order; a
-/// test that needs a delivery enqueued before a reply injects it here first
-pub(crate) fn inbox(manager: &mut Manager) -> mpsc::UnboundedSender<NetworkEvent> {
-    assert!(
-        manager.inbox.is_none(),
-        "inject before attaching a runtime: it takes the network's receiver"
-    );
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let net = manager.network.as_mut().unwrap();
-    let mut received = std::mem::replace(&mut net.event_rx, receiver);
-    let forward = sender.clone();
-    tokio::spawn(async move {
-        while let Some(event) = received.recv().await {
-            if forward.send(event).is_err() {
-                break;
-            }
-        }
-    });
-    sender
+/// See [`TestNode::inbox`]
+pub struct Inbox(RuntimeHandle);
+
+impl Inbox {
+    pub fn send(&self, event: NetworkEvent) -> Result<(), EvalError> {
+        self.0.deliver(event)
+    }
 }
 
 /// A network layer listening on an ephemeral port, with its dialable address

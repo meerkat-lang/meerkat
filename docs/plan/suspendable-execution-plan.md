@@ -1,7 +1,7 @@
 # Implementation plan: suspendable execution (#213)
 
-Status: PR 1 (#346), PR 2 (#347), PR 3 (#350) and PR 4a (#352) merged; PR 4b
-in review; PRs 4c and 5 remain. Originally drafted 2026-12-06 after #28
+Status: PR 1 (#346), PR 2 (#347), PR 3 (#350), PR 4a (#352) and PR 4b (#361)
+merged; PR 4c in review; PR 5 remains. Originally drafted 2026-12-06 after #28
 completed with slice F (#335).
 
 The design is [Suspendable execution](../design/suspendable-execution.md),
@@ -532,6 +532,139 @@ interleaving tests.
   `wake_freed` at its boundary, and each woken `ParkedRequest` is spawned as its
   own task in oldest-first order rather than run inline. PR 5 deletes this
   re-dispatch.
+
+As built:
+
+- `ManagerHandle` (`runtime/exec/handle.rs`) and the operations over it in
+  `runtime/exec/`: `read.rs` (reads, compute-on-read, participant reads),
+  `action.rs` (originator transactions and their retry, participant actions,
+  composed actions), `commit.rs` (commit, abort and their forwarding),
+  `lock.rs` (lock groups), `serve.rs` (`Work` and serving it, source fetches)
+  and `service.rs` (service creation, imports, declarations, first-value
+  waits). Each is `with`, await, `with` again, over synchronous `Manager`
+  steps such as `begin_read`/`memoise`/`finish_lookup`,
+  `send_remote_action`/`finish_remote_action`, `commit_stamp`/
+  `install_writes`/`freeze_participants`, `lock_locally`, and
+  `begin_creation`/`install_creation`/`add_def`/`check_creation`/
+  `publish_creation`. `update::Transaction::{apply, poll}` take the handle; an
+  update now installs and propagates locally before forwarding to remote
+  owners, with no await between.
+- The evaluator's live source is `Txn { handle, tid, frames }`. Each
+  execution owns its computation frames, so `Transaction.computing` goes; a
+  frame already on the stack is a cycle. `begin_read` returns
+  `Read::{Done, Compute, Remote}`; `Wait` comes with PR 5's lock waits.
+- A `ReplyWait`'s mailbox carries `Result<MeerkatMessage, EvalError>`, so the
+  `Manager` can fail a wait it no longer serves: an abort fails the pending
+  requests made for its transaction (reads, actions, lock requests), and the
+  shutdown deadline (`stop_waiting`) and the network's closure fail them all.
+  A wait that ends without a reply reports its transaction's abort, if that
+  is why; a reply that came is decoded first, and only a success is refused
+  under an aborted transaction, so a failure keeps its cause.
+- `Manager::dispatch` returns `Option<Work>`: `Parked` (a lookup, action or
+  lock request under a transaction, entered synchronously so an abort that
+  arrives before its task runs finds it; it may still park), `Lookup` and
+  `Action` outside a transaction, `Update` (admitted synchronously),
+  `ForwardCommit` and `ForwardAbort`. `take_woken` starts the woken parked
+  requests, oldest first, for the loop to spawn after each event.
+- The transition table is `Manager::begin_participant_commit` and
+  `Manager::abort_txn`. An originator's `check_commit` also refuses while
+  another execution of its transaction runs, before anything is installed.
+  A participant request still executing when its transaction is aborted
+  answers with its error. An `Abort` of an `Aborted` entry forwards to the
+  participants not yet told, so none is told twice and none is left out.
+- Aborts flow down from the originator. A participant whose execution fails
+  (`Manager::fail_txn`) marks its entry `Aborted` and releases its locks, but
+  leaves its own participants to its originator's abort, which reaches them
+  through that entry; the entry goes once they are told. Before, it aborted
+  them itself, and along a cycle that abort reached a node above it and,
+  under this PR's wake on abort, woke that node's wait for this very reply,
+  replacing the failure's cause, such as a refused read-back, with
+  "received an abort" on every node up the chain.
+  `real_network_readback_cycles` covers this for five cycle shapes.
+- A local update's first-value wait is an admission like a peer's, whose
+  outcome goes to a oneshot (`UpdateReply::Local`), completed by
+  `complete_code_updates` after each event or at its deadline. A peer's
+  admitted update runs under an `Admitted` guard (`exec/serve.rs`) that,
+  dropped unretired with its task, retires the admission and answers the peer.
+- A task's `with` (through a forked handle) signals the loop
+  (`ManagerHandle::changed`, a `Notify` beside its two waits), which then
+  does what it does after every event: start woken parked requests, complete
+  held updates, recompute its deadline and check watches. Without it, a lock
+  released or a first-value deadline added by a task waiting on nothing the
+  loop could see was noticed only when unrelated traffic arrived.
+- A nested lock request that fails after its outer execution finished
+  removes the `Aborted` entry it was the last execution of
+  (`Manager::leave_txn`).
+- A peer's update under a transaction is entered when admitted, like
+  `Work::Parked`, so an abort arriving before its task runs stops it. One
+  whose transaction is already committing or aborted is refused then: a
+  commit could finish, and remove the entry, before the update ran.
+- Smaller lifecycle edges, from review:
+  - A woken waiter that ends without taking the lock it was woken for, such
+    as one aborted before its task ran, passes the lock to the next waiter
+    (`Manager::pass_on`).
+  - Past the shutdown deadline, a request that would park is refused, and
+    an update applied after the sweep is answered at once.
+  - A held update past its deadline still takes the events already queued
+    then, in one bounded pass, as the first-value pump did. Only that
+    maintenance, and shutdown, time held updates out; handling another
+    event, or holding another update, answers only those ready.
+  - A second update under a transaction another update has joined is
+    refused on arrival.
+  - Imports do not count a service another session is still creating.
+  - Registrations of waits dropped before their reply are reaped.
+  - Operations on a forked handle are not safe to cancel midway: an
+    embedder drives them to completion or spawns them, as the runtime does
+    with commands.
+- Rule 8's panics are fatal. A panic unwinding out of `with` poisons the
+  shared `Manager`: every later `with`, through any handle, panics rather
+  than reach a half-mutated state, even in a task that runs before the loop
+  does. Each task also runs supervised, its panic kept for the loop, which
+  raises it at its next event, so the node stops, and shutdown is not left
+  counting the task. Embedders' tasks from `Runtime::spawn` are supervised
+  alike.
+- `Runtime` is `{ local_set, state }`. A sessionful command runs as a task
+  with a copy of its session's bindings and clock and sends a `Boundary`
+  after each statement; the loop records them, shows the output, checks
+  watches and acknowledges. A `Watch` command is handled by the loop when its
+  turn comes. Commands submitted during `bootstrap` run then; a stop waits for
+  `run`. `Runtime::{with, fork, spawn, serve_until}` serve embedders and the
+  fixture, `Runtime::manager` goes, and `Node::on_manager_startup` became
+  `on_runtime_startup`, returning the runtime.
+- `meerkat-wasm` runs on a `Runtime`. A click submits
+  `Command::Action { statements: [do <handler>] }`, so the server runs the
+  handler as a participant of the click's transaction, committed by a
+  `Commit`, where it was a standalone remote action. Checked in headless
+  Chrome against `meerkat/tests/s1.mkt` served over WebSocket: loading
+  `client_button.mkt` renders `z = 2`, a click re-renders `z = 4`, and two
+  simultaneous clicks run as concurrent actions and both apply (`z = 8`).
+- Deleted: `Manager::{serve_until, send_and_await_reply,
+  serve_network_events, dispatch_network_events, dispatch_events,
+  dispatch_runtime_event, receive_event, try_incoming, take_deferred_network,
+  serve_request, run_and_reply_or_park, wake_freed, doom_running_txn,
+  await_first_values}`, the `serve` flag, `deferred_events`, `inbox`,
+  `Transaction.computing` and `TxnEntry::{can_commit, can_abort}`; in the
+  fixture, `attach_runtime` and `testing::inbox`; in the browser client, the
+  `try_borrow_mut` spin loops and its `await_holding_refcell_ref` allowance.
+- Evidence: `exec::tests` covers the abort of a suspended participant (a
+  racing `Commit` refused, its locks released while its abort forwarding
+  waits, that forwarding sent once), Option A on a participant (refused while
+  executing, first commit of an idle one, repeated and diamond commits
+  answered without forwarding, an abort during commit), the two-node update
+  cycle completing well within the reply timeout, a dropped update task
+  retiring its admission, actions and peer reads proceeding while an action
+  waits, sessions ordered beside each other with watches using their
+  session's bindings, and shutdown with a dropped result and with a
+  participant still committing at the drain deadline. Each was checked to
+  fail with the behaviour it covers removed, except the update cycle, which
+  guards against the deadlock the pump's deferral caused.
+  `driver::tests` and `manager::read_back_tests` keep each earlier test's
+  checks; those of the pump were rewritten for what replaces it (for
+  example `rpc_wait_blocks_no_command_or_commit_and_an_abort_is_acknowledged_at_once`,
+  `outer_request_resumes_while_a_nested_request_still_waits`,
+  `abort_forwarding_keeps_the_entry_aborted_until_acknowledged`). A
+  sessionful command queued behind its session's running one when the stop
+  arrives is rejected, as for one behind the stop.
 
 ### PR 5: lock waits replace parking, replay and wait retries
 

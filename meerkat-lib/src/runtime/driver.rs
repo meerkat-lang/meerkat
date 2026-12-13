@@ -1,11 +1,15 @@
-//! One owner for commands, frontend sessions and network dispatch. Commands
-//! still run to completion here; #213 will spawn them as local tasks and
-//! remove the nested RPC pump. Native embedders drive this on their existing
-//! Tokio runtime. Frontends use a current-thread Tokio runtime with a
-//! `LocalSet`, reading blocking input on a thread of their own; browsers use
-//! their executor.
+//! One owner for commands, frontend sessions and network dispatch (#28). The
+//! loop handles each event without yielding, and runs each piece of work
+//! that may wait as a task of its own (#213): local commands, and peers'
+//! requests that run actions, reads, lock groups or updates, or forward
+//! commits and aborts. A task reaches the `Manager` only between its awaits,
+//! through its `ManagerHandle`, so the node stays responsive while it waits.
+//! Native embedders run the loop on a current-thread Tokio runtime; the
+//! `Runtime` owns the `LocalSet` its tasks run on. Frontends read blocking
+//! input on a thread of their own. Browsers use their executor.
 
 use super::ast::{ActionStmt, Decl, Expr, Stmt, Value};
+use super::exec::{ManagerHandle, Work};
 use super::interpreter::{eval_now, EvalError, Snapshot};
 use super::limits::REPLY_TIMEOUT;
 use super::manager::{sleep_until, TimerInstant, REMOTE_WATCH_UNSUPPORTED};
@@ -15,12 +19,19 @@ use super::update::format_expr;
 use super::{Manager, Symbol};
 use crate::net::NetworkEvent;
 use futures::future::{AbortHandle, Abortable};
-use std::collections::{HashMap, HashSet};
+use futures::FutureExt;
+use std::any::Any;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::rc::Rc;
 use tokio::sync::{mpsc, oneshot};
 
 /// Commands for embedding and frontends, using this runtime's interner. No
-/// command borrows the Manager.
+/// command borrows the Manager. An `Action` runs as soon as it arrives, beside
+/// any other; the others, sessionful, run one at a time per session, in the
+/// order they arrive.
 pub enum Command {
     /// Each statement commits separately, retaining this session's bindings and clock.
     Statements {
@@ -81,13 +92,53 @@ pub(crate) enum Event {
     Network(NetworkEvent),
     NetworkClosed,
     Command(Operation),
+    /// Not queued: due when `State::next` says so
     Maintenance,
+    /// Not queued: a task changed the `Manager` (`ManagerHandle::changed`)
+    Changed,
     Stop,
+    /// A sessionful command's statement committed or failed
+    Boundary(Boundary),
+    Finished(Finished),
+}
+
+/// A sessionful command between two statements. The loop records the
+/// session's bindings and clock, shows what the statement shows, and checks
+/// the watches, then acknowledges, before the command starts its next
+/// statement, so each statement's changes are observed
+pub(crate) struct Boundary {
+    session: u64,
+    env: Vec<(Symbol, Value)>,
+    clock: VClock,
+    shown: Shown,
+    ack: oneshot::Sender<()>,
+}
+
+/// What a statement shows its session
+enum Shown {
+    Nothing,
+    Output(Output),
+    /// A watch it starts, with the line that says so
+    Watch(Expr),
+}
+
+/// A task's end
+pub(crate) enum Finished {
+    /// Work for a peer
+    Work,
+    /// A local command, sessionful if from `session`, with its outcome for
+    /// `reply`, and for input whether it was incomplete
+    Command {
+        session: Option<u64>,
+        reply: oneshot::Sender<CommandResult>,
+        result: CommandResult,
+        prompt: Option<bool>,
+    },
 }
 
 /// A cloneable input endpoint. Dropping a result receiver does not cancel an
-/// executing transaction. Stop is ordered with commands and takes effect only
-/// at a command boundary; it never drops an executing future.
+/// executing command: the runtime runs it to its end. Stop is ordered with
+/// commands; commands behind it are rejected.
 #[derive(Clone)]
 pub struct RuntimeHandle(mpsc::UnboundedSender<Event>);
 
@@ -104,10 +155,17 @@ impl RuntimeHandle {
         Ok(result)
     }
 
-    /// Enqueue shutdown. Commands ahead of this event finish; commands behind
-    /// it are rejected. Success means queued, not that shutdown has begun.
+    /// Enqueue shutdown. Commands running when it is handled finish; those
+    /// still waiting for their session's earlier commands, and those behind
+    /// it, are rejected. Success means queued, not that shutdown has begun.
     pub fn stop(&self) -> Result<(), EvalError> {
         self.0.send(Event::Stop).map_err(|_| stopped())
+    }
+
+    /// Enqueue `event` as if the network had received it
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn deliver(&self, event: NetworkEvent) -> Result<(), EvalError> {
+        self.0.send(Event::Network(event)).map_err(|_| stopped())
     }
 }
 
@@ -129,17 +187,127 @@ struct Watch {
 
 #[derive(Default)]
 struct Session {
+    /// The bindings and clock of the statements committed so far
     env: Vec<(Symbol, Value)>,
     clock: VClock,
     watches: Vec<Watch>,
     output: Option<mpsc::UnboundedSender<Output>>,
+    /// Sessionful commands not yet started, in order
+    queue: VecDeque<Operation>,
+    /// Whether one is running
+    busy: bool,
+}
+
+impl Session {
+    /// Start watching `expr`, returning the line that says so. A watch that
+    /// reads a remote service, directly or through a function it calls, is
+    /// refused: it would see no change until #317
+    fn watch(&mut self, expr: Expr, manager: &Manager) -> Result<String, EvalError> {
+        let last = match eval_now(&expr, &self.env, manager, Symbol::empty(), Snapshot::Local) {
+            Ok(value) => Some(value),
+            Err(EvalError::RuntimeError(msg)) if msg == REMOTE_WATCH_UNSUPPORTED => {
+                return Err(EvalError::RuntimeError(msg));
+            }
+            Err(_) => None,
+        };
+        let label = format_expr(&expr, &manager.interner);
+        let line = match &last {
+            Some(value) => format!(
+                "Watching: {} (current value: {})",
+                label,
+                value.display(&manager.interner)
+            ),
+            None => format!("Watching: {} (not yet available)", label),
+        };
+        self.watches.push(Watch {
+            label,
+            expr,
+            last,
+            error: None,
+        });
+        Ok(line)
+    }
+
+    /// Show each watch's new value or error. Watches read only stored local
+    /// values without locks or RPCs
+    fn check_watches(&mut self, manager: &Manager) {
+        for watch in &mut self.watches {
+            let result = eval_now(
+                &watch.expr,
+                &self.env,
+                manager,
+                Symbol::empty(),
+                Snapshot::Local,
+            );
+            let output = match result {
+                Ok(value) if watch.error.is_none() && watch.last.as_ref() == Some(&value) => {
+                    continue
+                }
+                Ok(value) => {
+                    let line = match &watch.last {
+                        None => format!(
+                            "[watch] {} = {}",
+                            watch.label,
+                            value.display(&manager.interner)
+                        ),
+                        Some(old) => {
+                            format!(
+                                "[watch] {}: {} => {}",
+                                watch.label,
+                                old.display(&manager.interner),
+                                value.display(&manager.interner)
+                            )
+                        }
+                    };
+                    watch.last = Some(value);
+                    watch.error = None;
+                    Output::Line(line)
+                }
+                Err(error) => {
+                    let error = error.to_string();
+                    if watch.error.as_ref() == Some(&error) {
+                        continue;
+                    }
+                    let line = format!("[watch] {}: error: {}", watch.label, error);
+                    watch.error = Some(error);
+                    Output::Error(line)
+                }
+            };
+            if let Some(out) = &self.output {
+                let _ = out.send(output);
+            }
+        }
+    }
 }
 
 pub struct Runtime {
-    pub(super) manager: Manager,
+    /// Where its tasks run, natively; a browser runs them on its executor
+    #[cfg(not(target_arch = "wasm32"))]
+    local_set: tokio::task::LocalSet,
+    state: State,
+}
+
+/// A task's panic, kept for the loop to raise
+type Panic = Rc<RefCell<Option<Box<dyn Any + Send>>>>;
+
+/// The loop's own state, apart from where its tasks run
+struct State {
+    /// A task panicked, perhaps inside `with`, leaving the `Manager`
+    /// half-mutated: the loop raises it at its next event, so the node stops
+    /// rather than serve that state
+    panicked: Panic,
+    handle: ManagerHandle,
+    inbox: Inbox,
+    /// For tasks' events
+    events: mpsc::UnboundedSender<Event>,
     sessions: HashMap<u64, Session>,
-    handle: RuntimeHandle,
     import_urls: HashMap<String, String>,
+    /// Tasks not yet finished: local commands and work for peers
+    tasks: usize,
+    /// Of those, local commands
+    commands: usize,
+    /// A stop has arrived: commands are refused from then on
+    stop: bool,
 }
 
 impl Runtime {
@@ -147,9 +315,9 @@ impl Runtime {
     /// the runtime. The actor remains available for sending, with no competing
     /// receiver. No nested Tokio runtime is created.
     ///
-    /// On native targets, call this inside a Tokio runtime with time enabled:
-    /// construction immediately spawns the network ingress task, and the
-    /// driver waits on maintenance deadlines.
+    /// On native targets, call this inside a current-thread Tokio runtime
+    /// with time enabled: construction immediately spawns the network
+    /// ingress task, and the driver waits on maintenance deadlines.
     pub fn new(mut manager: Manager) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let ingress = manager.network.as_mut().map(|network| {
@@ -167,30 +335,63 @@ impl Runtime {
                 let _ = sender.send(Event::NetworkClosed);
             })
         });
-        manager.inbox = Some(Inbox {
-            rx,
-            _ingress: ingress,
-        });
         Self {
-            manager,
-            sessions: HashMap::new(),
-            handle: RuntimeHandle(tx),
-            import_urls: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            local_set: tokio::task::LocalSet::new(),
+            state: State {
+                panicked: Panic::default(),
+                handle: ManagerHandle::new(manager),
+                inbox: Inbox {
+                    rx,
+                    _ingress: ingress,
+                },
+                events: tx,
+                sessions: HashMap::new(),
+                import_urls: HashMap::new(),
+                tasks: 0,
+                commands: 0,
+                stop: false,
+            },
         }
     }
 
     /// Configure URLs for future imports without activating unused services.
     pub fn with_import_urls(mut self, urls: HashMap<String, String>) -> Self {
-        self.import_urls = urls;
+        self.state.import_urls = urls;
         self
     }
 
     pub fn handle(&self) -> RuntimeHandle {
-        self.handle.clone()
+        RuntimeHandle(self.state.events.clone())
     }
 
-    pub fn manager(&self) -> &Manager {
-        &self.manager
+    /// Run `f` on the `Manager`, between the awaits of the runtime's tasks.
+    /// The loop then looks at what `f` may have changed, as for a task's
+    pub fn with<R>(&mut self, f: impl FnOnce(&mut Manager) -> R) -> R {
+        let result = self.state.handle.with(f);
+        self.state.handle.signal();
+        result
+    }
+
+    /// A handle to the `Manager` for a task of the embedder's own, run
+    /// through `serve_until` or `spawn`. Its operations are not safe to
+    /// cancel midway: drive one to completion, or `spawn` it and drop only
+    /// its result, as the runtime does with commands
+    pub fn fork(&self) -> ManagerHandle {
+        self.state.handle.fork()
+    }
+
+    /// Run `task` beside the runtime's own, as an embedder's: it runs while
+    /// the runtime is driven. Natively it is dropped with the runtime; a
+    /// browser's executor keeps it, and the runtime's own tasks, beyond the
+    /// runtime, so drop a browser runtime only once they are done. Like
+    /// theirs, a panic of it stops the runtime
+    pub fn spawn(&mut self, task: impl Future<Output = ()> + 'static) {
+        let task = self.state.supervised(task);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.local_set.spawn_local(task);
+        #[cfg(target_arch = "wasm32")]
+        spawn_local(task);
     }
 
     /// Open `session`'s output: what its `Input` and `Watch` commands show,
@@ -198,75 +399,46 @@ impl Runtime {
     /// Shutdown closes it.
     pub fn attach(&mut self, session: u64) -> mpsc::UnboundedReceiver<Output> {
         let (output, outputs) = mpsc::unbounded_channel();
-        self.sessions.entry(session).or_default().output = Some(output);
+        self.state.sessions.entry(session).or_default().output = Some(output);
         outputs
     }
 
-    /// Serve until a stop command, then shut down. Running commands always
-    /// finish first. The shutdown starts no command: each one still queued,
-    /// or arriving, is rejected, and session outputs close. Work owed to
-    /// peers drains for up to `REPLY_TIMEOUT`: participant transactions
-    /// awaiting their originators' decisions, requests parked behind them or
-    /// deferred by an RPC, and held code updates. A request that would start
-    /// new work meanwhile is refused. At the deadline, a held code update is
-    /// answered as at its own deadline, and a request still parked is
-    /// refused. A participant transaction still awaiting its originator's
-    /// decision then is dropped unresolved: this node forwards no abort, so
-    /// locks it took on other nodes stay held, and the originator's decision
-    /// goes unanswered. Choosing a resolution belongs with #191. Last, the
-    /// network finishes the sends already queued,
-    /// dialing or writing, and closes, ending the tasks it and the runtime
-    /// spawned. Streams still pending after another `REPLY_TIMEOUT` are
-    /// dropped with the swarm before this returns.
+    /// Serve until a stop command, then shut down. The shutdown starts no
+    /// command: each one still queued, or arriving, is rejected. Commands
+    /// already running finish first, with the requests they need served.
+    /// Then session outputs close, and work owed to peers drains for up to
+    /// `REPLY_TIMEOUT`: their requests running, participant transactions
+    /// awaiting their originators' decisions, requests parked behind them,
+    /// and held code updates. A request that would start new work meanwhile
+    /// is refused. At the deadline, every wait for a reply fails, so the
+    /// tasks waiting finish, a committing one after propagating locally and
+    /// releasing its locks; a held code update is answered as at its own
+    /// deadline, and a request still parked is refused. A participant
+    /// transaction still awaiting its originator's decision then is dropped
+    /// unresolved: this node forwards no abort, so locks it took on other
+    /// nodes stay held, and the originator's decision goes unanswered.
+    /// Choosing a resolution belongs with #191. Last, the network finishes
+    /// the sends already queued, dialing or writing, and closes, ending the
+    /// tasks it and the runtime spawned. Streams still pending after another
+    /// `REPLY_TIMEOUT` are dropped with the swarm before this returns.
     ///
-    /// Drive this future to completion. To time out or abandon a command result,
-    /// drop its `CommandReply`, not this driver: cancelling the driver interrupts
-    /// transaction execution and its cleanup.
+    /// Drive this future to completion. To time out or abandon a command
+    /// result, drop its `CommandReply`, not this driver: the runtime's tasks
+    /// run only while it is driven.
     pub async fn run(mut self) {
-        while self.step().await {}
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Self { local_set, state } = &mut self;
+            local_set.run_until(state.run()).await
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.state.run().await
     }
 
-    async fn step(&mut self) -> bool {
-        if self.manager.inbox.is_none() {
-            return false;
-        }
-        self.manager.wake_freed().await;
-        // Due maintenance goes first, as in `receive_event`: a long deferred
-        // backlog must not hold off keepalives for parked requests.
-        let event = if self.manager.maintenance_is_due() {
-            Event::Maintenance
-        } else {
-            match self.manager.deferred_events.pop_front() {
-                Some(event) => event,
-                None => self.manager.receive_event().await,
-            }
-        };
-        match event {
-            Event::Command(operation) => {
-                let result = self.execute(operation.session, operation.command).await;
-                let _ = operation.reply.send(result);
-            }
-            Event::Stop => {
-                self.shutdown().await;
-                return false;
-            }
-            Event::Network(event) => {
-                let message = matches!(event, NetworkEvent::MessageReceived { .. });
-                self.manager
-                    .dispatch_runtime_event(Event::Network(event), true)
-                    .await;
-                // Deliveries and remote commits can change what is watched
-                if message {
-                    self.check_watches();
-                }
-            }
-            other => self.manager.dispatch_runtime_event(other, true).await,
-        }
-        true
-    }
-
-    /// Execute a bootstrap command before `run`. Owning the runtime prevents
-    /// reuse of partially initialized state if this future is cancelled.
+    /// Execute a bootstrap command before `run`, serving meanwhile. Owning
+    /// the runtime prevents reuse of partially initialized state if this
+    /// future is cancelled. Tasks it leaves, such as work for peers, stay
+    /// with the runtime.
     ///
     /// ```compile_fail
     /// use meerkat_lib::runtime::{driver::{Runtime, Command}, Manager};
@@ -277,54 +449,479 @@ impl Runtime {
     /// }
     /// ```
     pub async fn bootstrap(mut self, session: u64, command: Command) -> Result<Self, EvalError> {
-        self.execute(session, command).await?;
+        let reply = self.handle().submit(session, command)?;
+        self.serve_until(reply)
+            .await
+            .unwrap_or_else(|_| Err(stopped()))?;
         Ok(self)
     }
 
-    /// The one command entry point, used by `run` and, before it, by
-    /// bootstrap. #213 launches this as a local task, with transaction state
-    /// reached through a handle instead of held across awaits.
-    async fn execute(&mut self, session: u64, command: Command) -> CommandResult {
-        let mut prompt = None;
+    /// Serve while awaiting `until`, returning its output. A stop arriving
+    /// meanwhile refuses later commands at once; its shutdown waits for
+    /// `run`. Dropping this future stops serving
+    /// between events; tasks keep their place, and continue when the
+    /// runtime is next driven
+    pub async fn serve_until<F: Future>(&mut self, until: F) -> F::Output {
+        let Self { state, .. } = self;
+        let serving = async {
+            let output = {
+                tokio::pin!(until);
+                let serve = state.serve();
+                tokio::pin!(serve);
+                tokio::select! {
+                    biased;
+                    output = &mut until => output,
+                    () = &mut serve => unreachable!("serving never ends"),
+                }
+            };
+            // A task that finished `until` may have panicked as it did
+            state.raise_panic();
+            output
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        return self.local_set.run_until(serving).await;
+        #[cfg(target_arch = "wasm32")]
+        serving.await
+    }
+}
+
+impl State {
+    /// `Runtime::run`
+    async fn run(&mut self) {
+        while !self.stop {
+            let event = self.next().await;
+            self.handle(event);
+        }
+        self.shutdown().await;
+    }
+
+    /// Serve events forever
+    async fn serve(&mut self) {
+        loop {
+            let event = self.next().await;
+            self.handle(event);
+        }
+    }
+
+    /// The next event, maintenance when its deadline comes first, or a
+    /// change a task made to the `Manager` without sending an event, such as
+    /// releasing a lock a request is parked on or adding a deadline. The
+    /// deadline is computed afresh on each call, so a handler that adds one
+    /// needs to schedule nothing. Each wait is safe to drop; events are
+    /// handled after the select, never in it
+    async fn next(&mut self) -> Event {
+        let due = self.handle.with(|m| m.maintenance_due());
+        tokio::select! {
+            biased;
+            () = async {
+                match due {
+                    Some(at) => sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => Event::Maintenance,
+            event = self.inbox.rx.recv() => event.unwrap_or(Event::Stop),
+            () = self.handle.changed() => Event::Changed,
+        }
+    }
+
+    /// Handle `event` without yielding
+    fn handle(&mut self, event: Event) {
+        self.raise_panic();
+        let mut after = Vec::new();
+        self.take(event, &mut after);
+        // Locks it released wake their parked requests; its commits,
+        // deliveries and updates can give held updates their first values,
+        // and change what is watched
+        let woken = self.handle.with(|m| {
+            m.complete_code_updates();
+            m.take_woken()
+        });
+        for work in woken {
+            self.spawn_work(work);
+        }
+        self.check_watches();
+        for after in after {
+            self.after(after);
+        }
+    }
+
+    /// The part of handling `event` before its effects settle, with what to
+    /// do once they have
+    fn take(&mut self, event: Event, after: &mut Vec<After>) {
+        match event {
+            Event::Network(event) => {
+                if let Some(work) = self.handle.with(|m| m.dispatch(event)) {
+                    self.spawn_work(work);
+                }
+            }
+            Event::NetworkClosed => self.handle.with(|m| m.close_network()),
+            Event::Maintenance => {
+                // A held update past its deadline still takes a first value
+                // already queued: one bounded pass over the events queued
+                // now, so later arrivals cannot postpone it. It ends at a
+                // stop, leaving what follows to the shutdown, as ever. One
+                // cutoff decides both the pass and which updates time out:
+                // one whose deadline passes meanwhile waits for the next
+                let cutoff = TimerInstant::now();
+                if self.handle.with(|m| m.holds_expired(cutoff)) {
+                    for _ in 0..self.inbox.rx.len() {
+                        let Ok(event) = self.inbox.rx.try_recv() else {
+                            break;
+                        };
+                        let stop = matches!(event, Event::Stop);
+                        self.take(event, after);
+                        if stop {
+                            break;
+                        }
+                    }
+                }
+                self.handle.with(|m| m.maintain(cutoff))
+            }
+            // What it changed is looked at once it settles, as after every
+            // event
+            Event::Changed => {}
+            Event::Command(operation) => self.submit(operation),
+            Event::Stop => self.stop(),
+            Event::Boundary(boundary) => after.push(self.boundary(boundary)),
+            Event::Finished(Finished::Work) => self.tasks -= 1,
+            Event::Finished(Finished::Command {
+                session,
+                reply,
+                result,
+                prompt,
+            }) => {
+                self.tasks -= 1;
+                self.commands -= 1;
+                after.push(After::Reply {
+                    session,
+                    reply,
+                    result,
+                    prompt,
+                });
+            }
+        }
+    }
+
+    fn after(&mut self, after: After) {
+        match after {
+            After::Ack(ack) => {
+                let _ = ack.send(());
+            }
+            After::Reply {
+                session,
+                reply,
+                result,
+                prompt,
+            } => {
+                if let (Some(session), Some(incomplete)) = (session, prompt) {
+                    self.show(session, Output::Prompt { incomplete });
+                }
+                let _ = reply.send(result);
+                if let Some(session) = session {
+                    if let Some(state) = self.sessions.get_mut(&session) {
+                        state.busy = false;
+                    }
+                    self.start_next(session);
+                }
+            }
+        }
+    }
+
+    /// Raise a task's panic: it may have left the `Manager` half-mutated, so
+    /// the node stops
+    fn raise_panic(&self) {
+        if let Some(panic) = self.panicked.borrow_mut().take() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// A command arrives: an `Action` starts at once; a sessionful command
+    /// waits for its session's earlier ones
+    fn submit(&mut self, operation: Operation) {
+        if self.stop {
+            return reject(operation);
+        }
+        let Operation {
+            session,
+            command,
+            reply,
+        } = operation;
+        match command {
+            Command::Action {
+                service,
+                statements,
+                env,
+            } => {
+                let mut handle = self.handle.fork();
+                self.spawn_command(None, reply, async move {
+                    let result = handle
+                        .execute_action_with_env(service, &statements, &env)
+                        .await;
+                    (result.map(|()| Vec::new()), None)
+                });
+            }
+            command => {
+                let state = self.sessions.entry(session).or_default();
+                state.queue.push_back(Operation {
+                    session,
+                    command,
+                    reply,
+                });
+                self.start_next(session);
+            }
+        }
+    }
+
+    /// Start `session`'s next command, unless one is running
+    fn start_next(&mut self, session: u64) {
+        loop {
+            let state = self.sessions.entry(session).or_default();
+            if state.busy {
+                return;
+            }
+            let Some(Operation { command, reply, .. }) = state.queue.pop_front() else {
+                return;
+            };
+            // Without a statement to run, a watch finishes here
+            if let Command::Watch(expr) = command {
+                let result = self.watch(session, expr).map(|line| {
+                    self.show(session, Output::Line(line));
+                    Vec::new()
+                });
+                let _ = reply.send(result);
+                continue;
+            }
+            if let Command::Imports { remotes, .. } = &command {
+                self.import_urls = remotes.clone();
+            }
+            let state = self.sessions.entry(session).or_default();
+            state.busy = true;
+            let mut task = SessionTask {
+                session,
+                env: state.env.clone(),
+                clock: state.clock.clone(),
+                events: self.events.clone(),
+                import_urls: self.import_urls.clone(),
+            };
+            let mut handle = self.handle.fork();
+            self.spawn_command(Some(session), reply, async move {
+                task.execute(&mut handle, command).await
+            });
+            return;
+        }
+    }
+
+    /// Record a statement's bindings and clock, and show what it shows.
+    /// Acknowledged after the watches are checked
+    fn boundary(&mut self, boundary: Boundary) -> After {
+        let Boundary {
+            session,
+            env,
+            clock,
+            shown,
+            ack,
+        } = boundary;
+        let state = self.sessions.entry(session).or_default();
+        state.env = env;
+        state.clock = clock;
+        match shown {
+            Shown::Nothing => {}
+            Shown::Output(output) => self.show(session, output),
+            Shown::Watch(expr) => {
+                let output = match self.watch(session, expr) {
+                    Ok(line) => Output::Line(line),
+                    Err(error) => Output::Error(format!("Error: {}", error)),
+                };
+                self.show(session, output);
+            }
+        }
+        After::Ack(ack)
+    }
+
+    fn spawn_work(&mut self, work: Work) {
+        let mut handle = self.handle.fork();
+        self.spawn(async move {
+            handle.serve(work).await;
+            Finished::Work
+        });
+    }
+
+    fn spawn_command(
+        &mut self,
+        session: Option<u64>,
+        reply: oneshot::Sender<CommandResult>,
+        command: impl Future<Output = (CommandResult, Option<bool>)> + 'static,
+    ) {
+        self.commands += 1;
+        self.spawn(async move {
+            let (result, prompt) = command.await;
+            Finished::Command {
+                session,
+                reply,
+                result,
+                prompt,
+            }
+        });
+    }
+
+    /// Run `task` on its own, counting it until it reports its end
+    fn spawn(&mut self, task: impl Future<Output = Finished> + 'static) {
+        self.tasks += 1;
+        let events = self.events.clone();
+        spawn_local(self.supervised(async move {
+            let finished = task.await;
+            let _ = events.send(Event::Finished(finished));
+        }));
+    }
+
+    /// `task`, keeping a panic of it for the loop to raise
+    fn supervised(&self, task: impl Future<Output = ()> + 'static) -> impl Future<Output = ()> {
+        let (panicked, events) = (self.panicked.clone(), self.events.clone());
+        async move {
+            if let Err(panic) = AssertUnwindSafe(task).catch_unwind().await {
+                panicked.borrow_mut().get_or_insert(panic);
+                let _ = events.send(Event::Changed);
+            }
+        }
+    }
+
+    fn watch(&mut self, session: u64, expr: Expr) -> Result<String, EvalError> {
+        let state = self.sessions.entry(session).or_default();
+        self.handle.with(|m| state.watch(expr, m))
+    }
+
+    fn check_watches(&mut self) {
+        let sessions = &mut self.sessions;
+        self.handle.with(|m| {
+            for state in sessions.values_mut() {
+                state.check_watches(m);
+            }
+        });
+    }
+
+    fn show(&self, session: u64, output: Output) {
+        if let Some(out) = self.sessions.get(&session).and_then(|s| s.output.as_ref()) {
+            let _ = out.send(output);
+        }
+    }
+
+    /// Refuse commands from now on: those arriving, and those waiting for
+    /// their session's earlier ones. Commands running finish
+    fn stop(&mut self) {
+        self.stop = true;
+        for state in self.sessions.values_mut() {
+            state.queue.drain(..).for_each(reject);
+        }
+    }
+
+    /// The shutdown `Runtime::run` describes
+    async fn shutdown(&mut self) {
+        self.stop();
+        while self.commands > 0 {
+            let event = self.next().await;
+            self.handle(event);
+        }
+        self.sessions.clear();
+        let deadline = TimerInstant::now() + REPLY_TIMEOUT;
+        self.handle.with(|m| m.shutdown_deadline = Some(deadline));
+        while self.tasks > 0 || self.handle.with(|m| m.owes_peers()) {
+            let event = tokio::select! {
+                biased;
+                () = sleep_until(deadline) => break,
+                event = self.next() => event,
+            };
+            self.handle(event);
+        }
+        self.handle.with(|m| {
+            m.stop_waiting();
+            m.finish_held_updates();
+            m.refuse_parked();
+        });
+        while self.tasks > 0 {
+            let event = self.next().await;
+            self.handle(event);
+        }
+        // An update those tasks applied is answered too
+        self.handle.with(|m| m.finish_held_updates());
+
+        // Dropping the actor lets the swarm finish its sends and close; its
+        // forwarder then reports the network closed
+        let (network, closed) = self.handle.with(|m| (m.network.take(), m.network_closed));
+        if network.is_some() && !closed {
+            drop(network);
+            loop {
+                let event = self.inbox.rx.recv().await;
+                self.raise_panic();
+                match event {
+                    Some(Event::Command(operation)) => reject(operation),
+                    Some(Event::NetworkClosed) | None => break,
+                    // Nothing can be answered any more
+                    Some(_) => {}
+                }
+            }
+        }
+        self.inbox.rx.close();
+        while let Ok(event) = self.inbox.rx.try_recv() {
+            if let Event::Command(operation) = event {
+                reject(operation);
+            }
+        }
+        // A task's panic the drain did not raise
+        self.raise_panic();
+    }
+}
+
+/// What the loop does once an event's effects have settled
+enum After {
+    Ack(oneshot::Sender<()>),
+    Reply {
+        session: Option<u64>,
+        reply: oneshot::Sender<CommandResult>,
+        result: CommandResult,
+        prompt: Option<bool>,
+    },
+}
+
+/// A sessionful command's task, with its session's bindings and clock
+struct SessionTask {
+    session: u64,
+    env: Vec<(Symbol, Value)>,
+    clock: VClock,
+    events: mpsc::UnboundedSender<Event>,
+    import_urls: HashMap<String, String>,
+}
+
+impl SessionTask {
+    /// Run `command`, returning its outcome and, for input, whether it was
+    /// incomplete
+    async fn execute(
+        &mut self,
+        handle: &mut ManagerHandle,
+        command: Command,
+    ) -> (CommandResult, Option<bool>) {
         let result = match command {
             Command::Statements {
                 service,
                 statements,
             } => {
                 let mut values = Vec::new();
-                let mut result = Ok(());
                 for stmt in statements {
-                    let state = self.sessions.entry(session).or_default();
-                    let outcome = self
-                        .manager
-                        .execute_statement(service, &stmt, &mut state.env, &mut state.clock)
+                    let outcome = handle
+                        .execute_statement(service, &stmt, &mut self.env, &mut self.clock)
                         .await;
                     // Each statement commits separately: show each change it made
-                    self.check_watches();
+                    self.boundary(Shown::Nothing).await;
                     match outcome {
                         Ok(Some(value)) => values.push(value),
                         Ok(None) => {}
-                        Err(error) => {
-                            result = Err(error);
-                            break;
-                        }
+                        Err(error) => return (Err(error), None),
                     }
                 }
-                result.map(|()| values)
+                Ok(values)
             }
-            Command::Action {
-                service,
-                statements,
-                env,
-            } => self
-                .manager
-                .execute_action_with_env(service, &statements, &env)
-                .await
-                .map(|()| Vec::new()),
             Command::Declaration(
                 stmt @ (Stmt::Service { .. } | Stmt::Update { .. } | Stmt::Atomic { .. }),
-            ) => self
-                .manager
+            ) => handle
                 .run_declaration(&stmt)
                 .await
                 .map(|()| Vec::new())
@@ -342,314 +939,179 @@ impl Runtime {
                 // or through its imports: the resolved AST names them all. The
                 // rest stay configured for a later REPL `import`, so an unused
                 // URL cannot claim a service name the session declares
-                let used: HashSet<&str> = ast
-                    .iter()
-                    .filter_map(|stmt| match stmt {
-                        Stmt::Service { name, .. }
-                        | Stmt::Import {
-                            service_name: name, ..
-                        } => Some(self.manager.interner.get(*name)),
-                        _ => None,
-                    })
-                    .collect();
-                let active: HashMap<String, String> = remotes
-                    .iter()
-                    .filter(|(name, _)| used.contains(name.as_str()))
-                    .map(|(name, url)| (name.clone(), url.clone()))
-                    .collect();
-                self.import_urls = remotes;
-                self.manager.install_unified_ast(ast);
-                self.manager
+                let active: HashMap<String, String> = handle.with(|m| {
+                    let used: HashSet<&str> = ast
+                        .iter()
+                        .filter_map(|stmt| match stmt {
+                            Stmt::Service { name, .. }
+                            | Stmt::Import {
+                                service_name: name, ..
+                            } => Some(m.interner.get(*name)),
+                            _ => None,
+                        })
+                        .collect();
+                    remotes
+                        .iter()
+                        .filter(|(name, _)| used.contains(name.as_str()))
+                        .map(|(name, url)| (name.clone(), url.clone()))
+                        .collect()
+                });
+                handle.with(|m| m.install_unified_ast(ast));
+                handle
                     .register_and_instantiate_imports(&imports, &program, &active)
                     .await
                     .map(|()| Vec::new())
             }
-            Command::Input(text) => {
-                prompt = Some(self.input(session, &text).await);
-                Ok(Vec::new())
-            }
-            Command::Watch(expr) => {
-                let line = self.watch(session, expr)?;
-                self.show(session, Output::Line(line));
-                Ok(Vec::new())
-            }
+            Command::Input(text) => return (Ok(Vec::new()), Some(self.input(handle, &text).await)),
+            Command::Action { .. } | Command::Watch(_) => unreachable!("started by the loop"),
         };
-        // Its commits can give held updates their first values, and change
-        // what is watched
-        self.manager.complete_code_updates();
-        self.check_watches();
-        if let Some(incomplete) = prompt {
-            self.show(session, Output::Prompt { incomplete });
+        (result, None)
+    }
+
+    /// Await the loop's acknowledgement of a statement boundary
+    async fn boundary(&mut self, shown: Shown) {
+        let (ack, acked) = oneshot::channel();
+        let boundary = Boundary {
+            session: self.session,
+            env: self.env.clone(),
+            clock: self.clock.clone(),
+            shown,
+            ack,
+        };
+        if self.events.send(Event::Boundary(boundary)).is_ok() {
+            let _ = acked.await;
         }
-        result
     }
 
     /// Parse and run one REPL input. Returns whether it is an incomplete
     /// statement, in which case nothing ran.
-    async fn input(&mut self, session: u64, text: &str) -> bool {
+    async fn input(&mut self, handle: &mut ManagerHandle, text: &str) -> bool {
         if text.trim().is_empty() {
             return false;
         }
-        match parse_repl(text, &mut self.manager.interner) {
+        match handle.with(|m| parse_repl(text, &mut m.interner)) {
             ReplParseResult::Incomplete => true,
             ReplParseResult::Error(message) => {
-                self.show(session, Output::Error(format!("Parse error: {}", message)));
+                let error = Output::Error(format!("Parse error: {}", message));
+                self.boundary(Shown::Output(error)).await;
                 false
             }
             ReplParseResult::Complete(stmts) => {
                 for stmt in stmts {
-                    match self.statement(session, stmt).await {
-                        Ok(Some(line)) => self.show(session, Output::Line(line)),
-                        Ok(None) => {}
-                        Err(error) => {
-                            self.show(session, Output::Error(format!("Error: {}", error)))
-                        }
-                    }
+                    let shown = match self.statement(handle, stmt).await {
+                        Ok(shown) => shown,
+                        Err(error) => Shown::Output(Output::Error(format!("Error: {}", error))),
+                    };
                     // Each statement commits separately: show each change it made
-                    self.check_watches();
+                    self.boundary(shown).await;
                 }
                 false
             }
         }
     }
 
-    // João Costa Seco's duplicate-declaration guard (#211, carried by #283).
-    // Keep it at the frontend boundary: Manager also supports transactional
-    // replacement, whose locking and rollback semantics are tested separately.
-    async fn declare_service(&mut self, name: Symbol, decls: Vec<Decl>) -> Result<(), EvalError> {
-        if self.manager.services.contains_key(&name)
-            || self.manager.remote_services.contains_key(&name)
-        {
-            return Err(EvalError::RuntimeError(format!(
-                "service '{}' already exists",
-                self.manager.interner.get(name)
-            )));
-        }
-        self.manager.create_service(name, decls).await
-    }
-
-    /// Run one statement of REPL input, returning the line it shows
-    async fn statement(&mut self, session: u64, stmt: Stmt) -> Result<Option<String>, String> {
+    /// Run one statement of REPL input, returning what it shows
+    async fn statement(&mut self, handle: &mut ManagerHandle, stmt: Stmt) -> Result<Shown, String> {
+        let line = |line: String| Ok(Shown::Output(Output::Line(line)));
         match stmt {
             Stmt::Service { name, decls } => {
-                let label = self.manager.interner.get(name).to_string();
-                self.declare_service(name, decls)
+                let label = handle.name(name);
+                declare_service(handle, name, decls)
                     .await
                     .map_err(|e| format!("Service '{}': {}", label, e))?;
-                Ok(Some(format!("Service '{}' loaded.", label)))
+                line(format!("Service '{}' loaded.", label))
             }
             Stmt::Test {
                 service_name,
                 stmts,
             } => {
-                let name = self.manager.interner.get(service_name).to_string();
-                self.manager
+                let name = handle.name(service_name);
+                handle
                     .execute_test_block(service_name, &stmts)
                     .await
                     .map_err(|e| format!("@test({}): {}", name, e))?;
-                Ok(Some(format!("@test({}) passed.", name)))
+                line(format!("@test({}) passed.", name))
             }
             Stmt::Import { path, service_name } => {
-                let name = self.manager.interner.get(service_name);
-                if self.manager.services.contains_key(&service_name) {
-                    return Err(format!("service '{}' already exists", name));
-                }
-                if let Some(url) = self.import_urls.get(name) {
-                    self.manager
-                        .remote_services
-                        .insert(service_name, crate::net::Address::new(url));
-                }
-                if let Some(url) = self.manager.remote_services.get(&service_name) {
-                    return Ok(Some(format!(
+                let name = handle.name(service_name);
+                let registered = handle.with(|m| {
+                    if m.services.contains_key(&service_name) {
+                        return Err(format!("service '{}' already exists", name));
+                    }
+                    if let Some(url) = self.import_urls.get(&name) {
+                        m.remote_services
+                            .insert(service_name, crate::net::Address::new(url));
+                    }
+                    Ok(m.remote_services.get(&service_name).cloned())
+                })?;
+                if let Some(url) = registered {
+                    return line(format!(
                         "Remote service '{}' registered at {}.",
-                        self.manager.interner.get(service_name),
-                        url.0
-                    )));
+                        name, url.0
+                    ));
                 }
-                let stmts = parse_file(&path, &mut self.manager.interner)
+                let stmts = handle
+                    .with(|m| parse_file(&path, &mut m.interner))
                     .map_err(|e| format!("Import '{}': {}", path, e))?;
                 let mut loaded = Vec::new();
                 for stmt in stmts {
                     if let Stmt::Service { name, decls } = stmt {
-                        let label = self.manager.interner.get(name).to_string();
-                        self.declare_service(name, decls)
+                        let label = handle.name(name);
+                        declare_service(handle, name, decls)
                             .await
                             .map_err(|e| format!("Imported service '{}': {}", label, e))?;
                         loaded.push(label);
                     }
                 }
-                Ok(Some(format!("Imported service(s): {}.", loaded.join(", "))))
+                line(format!("Imported service(s): {}.", loaded.join(", ")))
             }
             Stmt::ActionStmt(stmt) => {
-                let state = self.sessions.entry(session).or_default();
-                let value = self
-                    .manager
-                    .execute_statement(Symbol::empty(), &stmt, &mut state.env, &mut state.clock)
+                let value = handle
+                    .execute_statement(Symbol::empty(), &stmt, &mut self.env, &mut self.clock)
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok(value.map(|value| value.display(&self.manager.interner).to_string()))
+                match value {
+                    Some(value) => line(handle.with(|m| value.display(&m.interner).to_string())),
+                    None => Ok(Shown::Nothing),
+                }
             }
-            Stmt::Watch { expr } => self
-                .watch(session, expr)
-                .map(Some)
-                .map_err(|e| e.to_string()),
+            Stmt::Watch { expr } => Ok(Shown::Watch(expr)),
             Stmt::Atomic { .. } | Stmt::Update { .. } => {
-                Ok(Some("(not yet supported in REPL: Update)".to_string()))
+                line("(not yet supported in REPL: Update)".to_string())
             }
-            Stmt::Connect { .. } => Ok(Some("(not yet supported in REPL: Connect)".to_string())),
+            Stmt::Connect { .. } => line("(not yet supported in REPL: Connect)".to_string()),
         }
     }
+}
 
-    /// Start watching `expr` for `session`, returning the line that says so.
-    /// A watch that reads a remote service, directly or through a function
-    /// it calls, is refused: it would see no change until #317
-    fn watch(&mut self, session: u64, expr: Expr) -> Result<String, EvalError> {
-        let state = self.sessions.entry(session).or_default();
-        let last = match eval_now(
-            &expr,
-            &state.env,
-            &self.manager,
-            Symbol::empty(),
-            Snapshot::Local,
-        ) {
-            Ok(value) => Some(value),
-            Err(EvalError::RuntimeError(msg)) if msg == REMOTE_WATCH_UNSUPPORTED => {
-                return Err(EvalError::RuntimeError(msg));
-            }
-            Err(_) => None,
-        };
-        let label = format_expr(&expr, &self.manager.interner);
-        let line = match &last {
-            Some(value) => format!(
-                "Watching: {} (current value: {})",
-                label,
-                value.display(&self.manager.interner)
-            ),
-            None => format!("Watching: {} (not yet available)", label),
-        };
-        state.watches.push(Watch {
-            label,
-            expr,
-            last,
-            error: None,
-        });
-        Ok(line)
-    }
+// João Costa Seco's duplicate-declaration guard (#211, carried by #283).
+// Keep it at the frontend boundary: Manager also supports transactional
+// replacement, whose locking and rollback semantics are tested separately.
+async fn declare_service(
+    handle: &mut ManagerHandle,
+    name: Symbol,
+    decls: Vec<Decl>,
+) -> Result<(), EvalError> {
+    handle.with(|m| {
+        if m.services.contains_key(&name) || m.remote_services.contains_key(&name) {
+            return Err(EvalError::RuntimeError(format!(
+                "service '{}' already exists",
+                m.interner.get(name)
+            )));
+        }
+        Ok(())
+    })?;
+    handle.create_service(name, decls).await
+}
 
-    /// Show each watch's new value or error. Watches read only stored local
-    /// values without locks or RPCs
-    fn check_watches(&mut self) {
-        for state in self.sessions.values_mut() {
-            for watch in &mut state.watches {
-                let result = eval_now(
-                    &watch.expr,
-                    &state.env,
-                    &self.manager,
-                    Symbol::empty(),
-                    Snapshot::Local,
-                );
-                let output = match result {
-                    Ok(value) if watch.error.is_none() && watch.last.as_ref() == Some(&value) => {
-                        continue
-                    }
-                    Ok(value) => {
-                        let line = match &watch.last {
-                            None => format!(
-                                "[watch] {} = {}",
-                                watch.label,
-                                value.display(&self.manager.interner)
-                            ),
-                            Some(old) => {
-                                format!(
-                                    "[watch] {}: {} => {}",
-                                    watch.label,
-                                    old.display(&self.manager.interner),
-                                    value.display(&self.manager.interner)
-                                )
-                            }
-                        };
-                        watch.last = Some(value);
-                        watch.error = None;
-                        Output::Line(line)
-                    }
-                    Err(error) => {
-                        let error = error.to_string();
-                        if watch.error.as_ref() == Some(&error) {
-                            continue;
-                        }
-                        let line = format!("[watch] {}: error: {}", watch.label, error);
-                        watch.error = Some(error);
-                        Output::Error(line)
-                    }
-                };
-                if let Some(out) = &state.output {
-                    let _ = out.send(output);
-                }
-            }
-        }
-    }
-
-    fn show(&self, session: u64, output: Output) {
-        if let Some(out) = self.sessions.get(&session).and_then(|s| s.output.as_ref()) {
-            let _ = out.send(output);
-        }
-    }
-
-    /// The shutdown `run` describes
-    async fn shutdown(&mut self) {
-        self.sessions.clear();
-        let deadline = TimerInstant::now() + REPLY_TIMEOUT;
-        self.manager.shutdown_deadline = Some(deadline);
-        while TimerInstant::now() < deadline {
-            self.manager.wake_freed().await;
-            if TimerInstant::now() >= deadline || !self.manager.owes_peers() {
-                break;
-            }
-            let event = match self.manager.deferred_events.pop_front() {
-                Some(event) => event,
-                None => tokio::select! {
-                    biased;
-                    () = sleep_until(deadline) => break,
-                    event = self.manager.receive_event() => event,
-                },
-            };
-            match event {
-                Event::Command(operation) => reject(operation),
-                Event::Stop => {}
-                other => self.manager.dispatch_runtime_event(other, true).await,
-            }
-        }
-        self.manager.finish_held_updates();
-        self.manager.refuse_parked();
-
-        // Dropping the actor lets the swarm finish its sends and close; its
-        // forwarder then reports the network closed
-        let mut inbox = self.manager.inbox.take().expect("attached runtime");
-        let network = self.manager.network.take();
-        if network.is_some() && !self.manager.network_closed {
-            drop(network);
-            loop {
-                let event = inbox.rx.recv().await;
-                match event {
-                    Some(Event::Command(operation)) => reject(operation),
-                    Some(Event::NetworkClosed) | None => break,
-                    // Nothing can be answered any more
-                    Some(_) => {}
-                }
-            }
-        }
-        inbox.rx.close();
-        while let Some(event) = self
-            .manager
-            .deferred_events
-            .pop_front()
-            .or_else(|| inbox.rx.try_recv().ok())
-        {
-            if let Event::Command(operation) = event {
-                reject(operation);
-            }
-        }
-    }
+/// Run `task` beside the loop
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_local(task: impl Future<Output = ()> + 'static) {
+    tokio::task::spawn_local(task);
+}
+#[cfg(target_arch = "wasm32")]
+fn spawn_local(task: impl Future<Output = ()> + 'static) {
+    wasm_bindgen_futures::spawn_local(task);
 }
 
 /// Only ingress tasks are cancelled on drop, never transaction execution.
@@ -679,9 +1141,9 @@ impl Drop for Task {
 }
 
 /// The runtime's one ordered input channel. Maintenance deadlines are not
-/// queued here: `Manager::receive_event` waits on the next one beside it.
-pub(crate) struct Inbox {
-    pub rx: mpsc::UnboundedReceiver<Event>,
+/// queued here: `State::next` waits on the next one beside it.
+struct Inbox {
+    rx: mpsc::UnboundedReceiver<Event>,
     /// Forwards network events in; cancelled when the inbox is dropped
     _ingress: Option<Task>,
 }

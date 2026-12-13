@@ -32,14 +32,32 @@ async fn listening(ws: bool) -> (NetworkActor, Address) {
     (net, address)
 }
 
-async fn manager() -> Manager {
+/// A runtime whose node runs `service s { var x = 0; }`, on `network`
+async fn runtime_on(network: Option<NetworkActor>) -> Runtime {
     let mut node = Node::new();
     node.unified_ast = parse_string("service s { var x = 0; }", &mut node.interner).unwrap();
     node.static_checks().unwrap();
     let ast = node.unified_ast.clone();
-    node.on_manager_startup(true, None, HashMap::new(), &ast)
+    node.on_runtime_startup(true, network, HashMap::new(), &ast)
         .await
         .unwrap()
+}
+
+async fn runtime() -> Runtime {
+    runtime_on(None).await
+}
+
+fn symbol(runtime: &mut Runtime, name: &str) -> Symbol {
+    runtime.with(|m| m.interner.insert(name))
+}
+
+/// Submit `command` and serve until it is answered
+async fn execute(runtime: &mut Runtime, session: u64, command: Command) -> CommandResult {
+    let reply = runtime.handle().submit(session, command).unwrap();
+    runtime
+        .serve_until(reply)
+        .await
+        .expect("the runtime answers every command")
 }
 
 fn literal(n: i32) -> Expr {
@@ -53,11 +71,11 @@ fn expression(n: i32) -> Command {
         statements: vec![ActionStmt::Expr(literal(n))],
     }
 }
-fn event(msg: MeerkatMessage) -> Event {
-    Event::Network(NetworkEvent::MessageReceived {
+fn message(msg: MeerkatMessage) -> NetworkEvent {
+    NetworkEvent::MessageReceived {
         peer: "script".into(),
         msg,
-    })
+    }
 }
 async fn receive(net: &mut NetworkActor) -> MeerkatMessage {
     loop {
@@ -78,16 +96,15 @@ async fn send(net: &mut NetworkActor, to: &str, msg: MeerkatMessage) {
     assert!(matches!(reply, NetworkReply::MessageSent { .. }));
 }
 
-// Embedding uses the caller's current-thread executor and the very same step
-// function as the background driver. Session state survives separate commands.
+// Embedding uses the caller's current-thread executor. Session state survives
+// separate commands, and stop is ordered with them.
 #[tokio::test]
 async fn embedding_preserves_sessions_and_stops_between_commands() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let mut manager = manager().await;
-            let x = manager.interner.insert("x");
-            let service = manager.interner.insert("s");
-            let runtime = Runtime::new(manager);
+            let mut runtime = runtime().await;
+            let x = symbol(&mut runtime, "x");
+            let service = symbol(&mut runtime, "s");
             let handle = runtime.handle();
             let driver = tokio::task::spawn_local(runtime.run());
             let first = Command::Statements {
@@ -116,7 +133,9 @@ async fn embedding_preserves_sessions_and_stops_between_commands() {
                 vec![Value::Int { val: 42 }]
             );
             assert!(handle.submit(2, read()).unwrap().await.unwrap().is_err());
-            // Losing interest in a result must not cancel committed work.
+            // Losing interest in a result must not cancel committed work. An
+            // action runs beside the session's commands, so read until it
+            // has committed
             drop(
                 handle
                     .submit(
@@ -132,14 +151,24 @@ async fn embedding_preserves_sessions_and_stops_between_commands() {
                     )
                     .unwrap(),
             );
-            let read_var = Command::Statements {
+            let read_var = || Command::Statements {
                 service,
                 statements: vec![ActionStmt::Expr(Expr::ServiceAccess { service, member: x })],
             };
-            assert_eq!(
-                handle.submit(0, read_var).unwrap().await.unwrap().unwrap(),
-                vec![Value::Int { val: 7 }]
-            );
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while handle
+                    .submit(0, read_var())
+                    .unwrap()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    != vec![Value::Int { val: 7 }]
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dropping the action's reply cancelled it");
             handle.stop().unwrap();
             let queued = handle.submit(1, expression(99)).unwrap();
             driver.await.unwrap();
@@ -149,171 +178,167 @@ async fn embedding_preserves_sessions_and_stops_between_commands() {
         .await;
 }
 
-// The remote owner waits for the abort acknowledgement before replying to the
-// lookup. A mistakenly served ordinary Commit would be its first response;
-// a deferred running Abort would deadlock this handshake.
+// While a command waits on an RPC, the node keeps serving: another session's
+// command runs and a commit is answered at once. An abort of the suspended
+// transaction is acknowledged at once and wakes the waiting read with an
+// error, without waiting for the owner's reply; the reply arriving later is
+// dropped. Its participant, the owner, is sent the abort.
 #[tokio::test]
-async fn rpc_defers_commands_and_commits_but_acknowledges_running_abort() {
-    tokio::task::LocalSet::new()
-        .run_until(async {
-            let mut manager = manager().await;
-            let (net, _) = listening(false).await;
-            let (mut owner, owner_addr) = listening(false).await;
-            manager.network = Some(net);
-            let s = manager.interner.insert("s");
-            let r = manager.interner.insert("r");
-            let x = manager.interner.insert("x");
-            manager
-                .remote_services
-                .insert(r, Address::new(format!("{}/r", owner_addr.0)));
-            let mut runtime = Runtime::new(manager);
-            let handle = runtime.handle();
-            let request = handle
-                .submit(
-                    0,
-                    Command::Statements {
-                        service: s,
-                        statements: vec![ActionStmt::Expr(Expr::ServiceAccess {
-                            service: r,
-                            member: x,
-                        })],
-                    },
-                )
-                .unwrap();
-            let script = async {
-                let MeerkatMessage::LookupRequest {
-                    request_id,
-                    txn_id: Some(tid),
-                    reply_to,
-                    ..
-                } = receive(&mut owner).await
-                else {
-                    panic!("lookup")
-                };
-                let before = handle.submit(1, expression(1)).unwrap();
-                handle
-                    .0
-                    .send(event(MeerkatMessage::Commit {
-                        request_id: 900,
-                        txn_id: TxnId::new(999),
-                        clock: vec![],
-                        reply_to: owner_addr.0.clone(),
-                    }))
-                    .unwrap();
-                let after = handle.submit(1, expression(2)).unwrap();
-                handle
-                    .0
-                    .send(event(MeerkatMessage::Abort {
-                        request_id: 901,
-                        txn_id: tid.clone(),
-                        reply_to: owner_addr.0.clone(),
-                    }))
-                    .unwrap();
-                assert!(matches!(
-                    receive(&mut owner).await,
-                    MeerkatMessage::AbortResponse { request_id: 901 }
-                ));
-                handle
-                    .0
-                    .send(event(MeerkatMessage::LookupError {
-                        request_id,
-                        error: "scripted failure".into(),
-                    }))
-                    .unwrap();
-                let MeerkatMessage::Abort { request_id, .. } = receive(&mut owner).await else {
-                    panic!("cleanup abort")
-                };
-                send(
-                    &mut owner,
-                    &reply_to,
-                    MeerkatMessage::AbortResponse { request_id },
-                )
-                .await;
-                (before, after)
-            };
-            let (_, (mut before, mut after)) =
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    tokio::join!(runtime.step(), script)
-                })
+async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
+    let (net, _) = listening(false).await;
+    let (mut owner, owner_addr) = listening(false).await;
+    let mut runtime = runtime_on(Some(net)).await;
+    let s = symbol(&mut runtime, "s");
+    let r = symbol(&mut runtime, "r");
+    let x = symbol(&mut runtime, "x");
+    runtime.with(|m| {
+        m.remote_services
+            .insert(r, Address::new(format!("{}/r", owner_addr.0)))
+    });
+    let handle = runtime.handle();
+    let request = handle
+        .submit(
+            0,
+            Command::Statements {
+                service: s,
+                statements: vec![ActionStmt::Expr(Expr::ServiceAccess {
+                    service: r,
+                    member: x,
+                })],
+            },
+        )
+        .unwrap();
+    let script = async {
+        let MeerkatMessage::LookupRequest {
+            request_id,
+            txn_id: Some(tid),
+            reply_to,
+            ..
+        } = receive(&mut owner).await
+        else {
+            panic!("lookup")
+        };
+        assert_eq!(
+            handle
+                .submit(1, expression(1))
+                .unwrap()
                 .await
-                .unwrap();
-            assert!(request.await.unwrap().is_err());
-            assert!(matches!(
-                before.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                after.try_recv(),
-                Err(oneshot::error::TryRecvError::Empty)
-            ));
-            assert!(matches!(
-                runtime.manager.deferred_events[0],
-                Event::Command(_)
-            ));
-            assert!(matches!(
-                runtime.manager.deferred_events[1],
-                Event::Network(NetworkEvent::MessageReceived {
-                    msg: MeerkatMessage::Commit { .. },
-                    ..
-                })
-            ));
-            assert!(matches!(
-                runtime.manager.deferred_events[2],
-                Event::Command(_)
-            ));
-            // New traffic cannot leapfrog the deferred FIFO.
-            let mut newest = handle.submit(1, expression(3)).unwrap();
-            runtime.step().await;
-            assert_eq!(before.await.unwrap().unwrap(), vec![Value::Int { val: 1 }]);
-            runtime.step().await;
-            assert!(matches!(
-                receive(&mut owner).await,
-                MeerkatMessage::CommitResponse {
-                    request_id: 900,
-                    ..
+                .unwrap()
+                .unwrap(),
+            vec![Value::Int { val: 1 }],
+            "a command waited behind the RPC"
+        );
+        handle
+            .deliver(message(MeerkatMessage::Commit {
+                request_id: 900,
+                txn_id: TxnId::new(999),
+                clock: vec![],
+                reply_to: owner_addr.0.clone(),
+            }))
+            .unwrap();
+        assert!(matches!(
+            receive(&mut owner).await,
+            MeerkatMessage::CommitResponse {
+                request_id: 900,
+                success: true,
+                ..
+            }
+        ));
+        handle
+            .deliver(message(MeerkatMessage::Abort {
+                request_id: 901,
+                txn_id: tid.clone(),
+                reply_to: owner_addr.0.clone(),
+            }))
+            .unwrap();
+        // The acknowledgement and the abort forwarded to the owner travel on
+        // separate streams, so either may arrive first. The owner holds back
+        // its own acknowledgement: neither the node's, nor waking the read,
+        // waits for it
+        let mut acknowledged = false;
+        let mut forwarded = None;
+        while !(acknowledged && forwarded.is_some()) {
+            match receive(&mut owner).await {
+                MeerkatMessage::AbortResponse { request_id: 901 } => acknowledged = true,
+                MeerkatMessage::Abort {
+                    request_id, txn_id, ..
+                } if txn_id == tid => {
+                    assert!(forwarded.is_none(), "the abort was forwarded twice");
+                    forwarded = Some(request_id);
                 }
-            ));
-            runtime.step().await;
-            assert_eq!(after.await.unwrap().unwrap(), vec![Value::Int { val: 2 }]);
-            let value = loop {
-                if let Ok(value) = newest.try_recv() {
-                    break value;
-                }
-                runtime.step().await;
-            };
-            assert_eq!(value.unwrap(), vec![Value::Int { val: 3 }]);
-        })
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+        let result = request.await.unwrap();
+        assert!(result.is_err(), "{result:?}");
+        let request_id_forwarded = forwarded.unwrap();
+        send(
+            &mut owner,
+            &reply_to,
+            MeerkatMessage::AbortResponse {
+                request_id: request_id_forwarded,
+            },
+        )
         .await;
+        // The owner's late reply is dropped, and the session goes on
+        handle
+            .deliver(message(MeerkatMessage::LookupError {
+                request_id,
+                error: "too late".into(),
+            }))
+            .unwrap();
+        assert_eq!(
+            handle
+                .submit(0, expression(2))
+                .unwrap()
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Value::Int { val: 2 }]
+        );
+        tid
+    };
+    let tid = tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(script))
+        .await
+        .expect("the abort did not wake the waiting read");
+    // Settle the forwarding task's acknowledgement
+    let mut probe = runtime.fork();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.serve_until(async {
+            while probe.with(|m| m.txns.contains_key(&tid)) {
+                tokio::task::yield_now().await;
+            }
+        }),
+    )
+    .await
+    .expect("the aborted transaction was never cleaned up");
+    assert!(runtime.with(|m| m.pending_replies.is_empty()));
 }
 
-// Both transports and nested lock-group RPCs work on the intended native
-// executor. The inner pump routes the outer reply before its own response.
+// Both transports route replies to their waiters while a peer's lock request
+// cascades: the node's own RPC gets its reply, delivered with a keepalive
+// first, while the cascaded request's reply traverses the real transport and
+// runtime ingress, and the peer's lock request is granted.
 #[tokio::test]
-async fn localset_tcp_and_websocket_route_replies_during_cascading_callbacks() {
-    tokio::task::LocalSet::new()
-        .run_until(check_cascading_callbacks())
-        .await;
-}
-
-async fn check_cascading_callbacks() {
+async fn tcp_and_websocket_route_replies_while_a_lock_request_cascades() {
     for ws in [false, true] {
         let (net, _) = listening(ws).await;
-        let (_owner, owner_addr) = listening(ws).await;
+        let (mut owner, owner_addr) = listening(ws).await;
         let (mut child, child_addr) = listening(ws).await;
-        let mut manager = manager().await;
-        manager.network = Some(net);
-        let c = manager.interner.insert("c");
-        manager
-            .remote_services
-            .insert(c, Address::new(format!("{}/c", child_addr.0)));
-        let mut runtime = Runtime::new(manager);
+        let mut runtime = runtime_on(Some(net)).await;
+        let c = symbol(&mut runtime, "c");
+        runtime.with(|m| {
+            m.remote_services
+                .insert(c, Address::new(format!("{}/c", child_addr.0)))
+        });
         let handle = runtime.handle();
         let outer = Manager::next_request_id();
-        let tid = TxnId::new(runtime.manager.node_id);
+        let tid = runtime.with(|m| TxnId::new(m.node_id));
+        let lock = Manager::next_request_id();
         handle
-            .0
-            .send(event(MeerkatMessage::LockRequest {
-                request_id: Manager::next_request_id(),
+            .deliver(message(MeerkatMessage::LockRequest {
+                request_id: lock,
                 txn_id: tid.clone(),
                 services: HashMap::from([(
                     "c".into(),
@@ -326,6 +351,15 @@ async fn check_cascading_callbacks() {
                 reply_to: owner_addr.0.clone(),
             }))
             .unwrap();
+        let mut task = runtime.fork();
+        let request = MeerkatMessage::LookupRequest {
+            request_id: outer,
+            service: "r".into(),
+            member: "x".into(),
+            txn_id: None,
+            reply_to: String::new(),
+        };
+        let rpc = task.rpc(owner_addr.clone(), request, outer, "timeout".into(), None);
         let script = async {
             let MeerkatMessage::LockRequest {
                 request_id,
@@ -335,8 +369,8 @@ async fn check_cascading_callbacks() {
             else {
                 panic!("cascaded request")
             };
-            // Only the outer replies need controlled inbox order. The inner
-            // reply traverses the real transport and runtime ingress forwarder.
+            // Only the node's own replies need controlled inbox order. The
+            // cascade's reply traverses the real transport and ingress
             for msg in [
                 MeerkatMessage::WaitParked { request_id: outer },
                 MeerkatMessage::LookupError {
@@ -344,41 +378,43 @@ async fn check_cascading_callbacks() {
                     error: "outer reply".into(),
                 },
             ] {
-                handle.0.send(event(msg)).unwrap();
+                handle.deliver(message(msg)).unwrap();
             }
             send(
                 &mut child,
                 &reply_to,
                 MeerkatMessage::LockResponse {
                     request_id,
-                    txn_id: tid,
+                    txn_id: tid.clone(),
                     success: true,
                     error: None,
                 },
             )
             .await;
+            loop {
+                match receive(&mut owner).await {
+                    MeerkatMessage::LockResponse {
+                        request_id,
+                        success,
+                        ..
+                    } if request_id == lock => break success,
+                    // The node's own lookup
+                    MeerkatMessage::LookupRequest { .. } => {}
+                    other => panic!("unexpected message: {other:?}"),
+                }
+            }
         };
-        let request = MeerkatMessage::LookupRequest {
-            request_id: outer,
-            service: "r".into(),
-            member: "x".into(),
-            txn_id: None,
-            reply_to: String::new(),
-        };
-        let (reply, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                runtime
-                    .manager
-                    .send_and_await_reply(owner_addr, request, outer, "timeout".into()),
-                script
-            )
-        })
+        let (reply, granted) = tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.serve_until(async { tokio::join!(rpc, script) }),
+        )
         .await
         .unwrap();
         assert!(
             matches!(reply.unwrap(), MeerkatMessage::LookupError { request_id, .. } if request_id == outer)
         );
-        assert!(runtime.manager.pending_replies.is_empty());
+        assert!(granted, "the cascaded lock request failed");
+        assert!(runtime.with(|m| m.pending_replies.is_empty()));
     }
 }
 
@@ -386,10 +422,7 @@ async fn check_cascading_callbacks() {
 // the actor left behind cannot compete for the transferred receiver.
 #[tokio::test]
 async fn attachment_preserves_bootstrap_events() {
-    let (mut net, _) = listening(false).await;
-    let mut manager = manager().await;
-    let (reply, mut result) = mpsc::unbounded_channel();
-    manager.pending_replies.insert(12, reply);
+    let (mut net, address) = listening(false).await;
     net.requeue([NetworkEvent::MessageReceived {
         peer: "bootstrap".into(),
         msg: MeerkatMessage::LookupError {
@@ -397,29 +430,32 @@ async fn attachment_preserves_bootstrap_events() {
             error: "returned".into(),
         },
     }]);
+    let mut manager = Manager::default();
     manager.network = Some(net);
+    // A request awaiting its reply as bootstrap ends
+    let ping = MeerkatMessage::Ping {
+        content: "bootstrap".into(),
+    };
+    let mut wait = manager
+        .send_request(address, ping, 12, "timeout".into(), None)
+        .unwrap();
     let mut runtime = Runtime::new(manager);
-    assert!(runtime
-        .manager
-        .network
-        .as_mut()
-        .unwrap()
-        .recv_event()
+    let mut net = runtime.with(|m| m.network.take()).unwrap();
+    assert!(net.recv_event().await.is_none());
+    runtime.with(|m| m.network = Some(net));
+    let reply = tokio::time::timeout(Duration::from_secs(2), runtime.serve_until(wait.reply()))
         .await
-        .is_none());
-    runtime.step().await;
+        .expect("the returned event was lost");
     assert!(matches!(
-        result.recv().await,
-        Some(MeerkatMessage::LookupError { request_id: 12, .. })
+        reply,
+        Ok(MeerkatMessage::LookupError { request_id: 12, .. })
     ));
 }
 
 #[tokio::test]
 async fn stopping_runtime_releases_ingress_tasks() {
     let (net, _) = listening(false).await;
-    let mut manager = manager().await;
-    manager.network = Some(net);
-    let runtime = Runtime::new(manager);
+    let runtime = runtime_on(Some(net)).await;
     let handle = runtime.handle();
     let ingress = handle.0.downgrade();
     handle.stop().unwrap();
@@ -466,13 +502,10 @@ async fn standalone_sender_delivers_after_its_handle_is_dropped() {
 async fn stopping_runtime_preserves_queued_commit_reply() {
     let (net, _) = listening(false).await;
     let (mut originator, address) = listening(false).await;
-    let mut manager = manager().await;
-    manager.network = Some(net);
-    let runtime = Runtime::new(manager);
+    let runtime = runtime_on(Some(net)).await;
     let handle = runtime.handle();
     handle
-        .0
-        .send(event(MeerkatMessage::Commit {
+        .deliver(message(MeerkatMessage::Commit {
             request_id: 902,
             txn_id: TxnId::new(999),
             clock: vec![],
@@ -497,22 +530,21 @@ async fn stopping_runtime_preserves_queued_commit_reply() {
 // driver must finish it and serve a later command against the initialized value.
 #[tokio::test]
 async fn dropping_pending_declaration_reply_does_not_cancel_initialization() {
-    let mut manager = manager().await;
     let (net, _) = listening(false).await;
     let (mut owner, address) = listening(false).await;
-    manager.network = Some(net);
-    let r = manager.interner.insert("r");
-    manager
-        .remote_services
-        .insert(r, Address::new(format!("{}/r", address.0)));
-    let declaration = parse_string("service fresh { var x = r.x; }", &mut manager.interner)
-        .unwrap()
-        .remove(0);
-    let service = manager.interner.insert("fresh");
-    let member = manager.interner.insert("x");
-    let value =
-        crate::net::codec::encode_value(&Value::Int { val: 42 }, &manager.interner).unwrap();
-    let runtime = Runtime::new(manager);
+    let mut runtime = runtime_on(Some(net)).await;
+    let (declaration, service, member, value) = runtime.with(|m| {
+        let r = m.interner.insert("r");
+        m.remote_services
+            .insert(r, Address::new(format!("{}/r", address.0)));
+        let declaration = parse_string("service fresh { var x = r.x; }", &mut m.interner)
+            .unwrap()
+            .remove(0);
+        let service = m.interner.insert("fresh");
+        let member = m.interner.insert("x");
+        let value = crate::net::codec::encode_value(&Value::Int { val: 42 }, &m.interner).unwrap();
+        (declaration, service, member, value)
+    });
     let handle = runtime.handle();
     let result = handle.submit(0, Command::Declaration(declaration)).unwrap();
     let script = async {
@@ -576,30 +608,26 @@ async fn dropping_pending_declaration_reply_does_not_cancel_initialization() {
     .expect("abandoning the result interrupted initialization");
 }
 
-// A boundary drain (`serve_network_events`, which a first-value wait runs at
-// its deadline) has a read budget of the inbox events queued when it starts.
-// Here its one event is a lock request whose cascade to `c` waits on an RPC;
-// the script queues three commands behind the cascade's reply. The drain must
-// leave them for the driver instead of moving every newly submitted command
-// into the deferred queue.
+// A peer's lock request whose cascade to `c` waits on an RPC does not hold up
+// the node's commands: three submitted while the cascade waits all run, in
+// order, before its reply arrives. The cascade then completes.
 #[tokio::test]
-async fn boundary_drain_leaves_commands_submitted_while_it_runs() {
+async fn commands_run_while_a_peer_lock_request_awaits_its_cascade() {
     let (net, _) = listening(false).await;
-    let (_owner, owner_addr) = listening(false).await;
+    let (mut owner, owner_addr) = listening(false).await;
     let (mut child, child_addr) = listening(false).await;
-    let mut manager = manager().await;
-    manager.network = Some(net);
-    let c = manager.interner.insert("c");
-    manager
-        .remote_services
-        .insert(c, Address::new(format!("{}/c", child_addr.0)));
-    let mut runtime = Runtime::new(manager);
+    let mut runtime = runtime_on(Some(net)).await;
+    let c = symbol(&mut runtime, "c");
+    let k = symbol(&mut runtime, "k");
+    runtime.with(|m| {
+        m.remote_services
+            .insert(c, Address::new(format!("{}/c", child_addr.0)))
+    });
     let handle = runtime.handle();
-    let tid = TxnId::new(runtime.manager.node_id);
+    let tid = runtime.with(|m| TxnId::new(m.node_id));
     handle
-        .0
-        .send(event(MeerkatMessage::LockRequest {
-            request_id: Manager::next_request_id(),
+        .deliver(message(MeerkatMessage::LockRequest {
+            request_id: 903,
             txn_id: tid.clone(),
             services: HashMap::from([(
                 "c".into(),
@@ -616,68 +644,102 @@ async fn boundary_drain_leaves_commands_submitted_while_it_runs() {
         let MeerkatMessage::LockRequest { request_id, .. } = receive(&mut child).await else {
             panic!("cascaded request")
         };
+        // Each depends on the one before, so they must run in order
+        let statement = |stmt| Command::Statements {
+            service: Symbol::empty(),
+            statements: vec![stmt],
+        };
+        let k_plus_one = Expr::Binop {
+            op: crate::runtime::ast::BinOp::Add,
+            expr1: Box::new(Expr::Variable { name: k }),
+            expr2: Box::new(literal(1)),
+        };
+        let commands = [
+            statement(ActionStmt::Let {
+                name: k,
+                ty: None,
+                expr: literal(1),
+            }),
+            statement(ActionStmt::Let {
+                name: k,
+                ty: None,
+                expr: k_plus_one,
+            }),
+            statement(ActionStmt::Expr(Expr::Variable { name: k })),
+        ];
+        let replies: Vec<_> = commands
+            .into_iter()
+            .map(|command| handle.submit(1, command).unwrap())
+            .collect();
+        let mut results = Vec::new();
+        for reply in replies {
+            results.push(reply.await.unwrap().unwrap());
+        }
+        assert_eq!(results, [vec![], vec![], vec![Value::Int { val: 2 }]]);
         handle
-            .0
-            .send(event(MeerkatMessage::LockResponse {
+            .deliver(message(MeerkatMessage::LockResponse {
                 request_id,
                 txn_id: tid,
                 success: true,
                 error: None,
             }))
             .unwrap();
-        (1..=3)
-            .map(|n| handle.submit(1, expression(n)).unwrap())
-            .collect::<Vec<_>>()
+        receive(&mut owner).await
     };
-    let ((), _replies) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(runtime.manager.serve_network_events(), script)
-    })
-    .await
-    .unwrap();
-    assert!(runtime.manager.deferred_events.is_empty());
-    assert_eq!(runtime.manager.inbox.as_ref().unwrap().rx.len(), 3);
+    let granted = tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(script))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            granted,
+            MeerkatMessage::LockResponse {
+                request_id: 903,
+                success: true,
+                ..
+            }
+        ),
+        "{granted:?}"
+    );
 }
 
-// Due maintenance comes before a deferred backlog: the boundary sends
-// keepalives first instead of after every deferred command has run. An idle
-// node, with nothing parked, has no maintenance due at all.
+// Due maintenance comes before queued work: the loop sends keepalives before
+// it takes the next command. An idle node, with nothing parked, has no
+// maintenance due at all.
 #[tokio::test(start_paused = true)]
-async fn due_maintenance_precedes_deferred_backlog() {
-    let mut runtime = Runtime::new(manager().await);
-    let handle = runtime.handle();
-    let mut result = handle.submit(1, expression(1)).unwrap();
-    let Some(command) = runtime.manager.inbox.as_mut().unwrap().rx.recv().await else {
-        panic!("submitted command")
-    };
-    runtime.manager.deferred_events.push_back(command);
+async fn due_maintenance_precedes_queued_commands() {
+    let mut runtime = runtime().await;
+    let reply = runtime.handle().submit(1, expression(1)).unwrap();
     tokio::time::advance(KEEPALIVE_INTERVAL).await;
     assert!(
-        !runtime.manager.maintenance_is_due(),
+        runtime.with(|m| m.maintenance_due()).is_none(),
         "nothing to keep alive"
     );
-    let s = runtime.manager.interner.insert("s");
-    let key = WaitKey::Service(runtime.manager.service_net_id_for_name(s));
-    let txn_id = TxnId::new(runtime.manager.node_id);
-    runtime.manager.park_request_key(
-        key,
-        ParkedRequest::Lock {
-            request_id: 1,
-            reply_to: String::new(),
-            txn_id,
-            services: HashMap::new(),
-        },
+    runtime.with(|m| {
+        let s = m.interner.insert("s");
+        let key = WaitKey::Service(m.service_net_id_for_name(s));
+        let txn_id = TxnId::new(m.node_id);
+        m.park_request_key(
+            key,
+            ParkedRequest::Lock {
+                request_id: 1,
+                reply_to: String::new(),
+                txn_id,
+                services: HashMap::new(),
+            },
+        );
+    });
+    let due = runtime.with(|m| m.maintenance_due());
+    assert!(due.is_some_and(|at| at <= TimerInstant::now()));
+    let event = runtime.state.next().await;
+    assert!(
+        matches!(event, Event::Maintenance),
+        "the queued command came first"
     );
-    assert!(runtime.manager.maintenance_is_due());
-    assert!(runtime.step().await);
+    runtime.state.handle(event);
+    let due = runtime.with(|m| m.maintenance_due());
+    assert!(due.is_some_and(|at| at > TimerInstant::now()), "not done");
     assert_eq!(
-        runtime.manager.deferred_events.len(),
-        1,
-        "backlog ran first"
-    );
-    assert!(!runtime.manager.maintenance_is_due());
-    assert!(runtime.step().await);
-    assert_eq!(
-        result.try_recv().unwrap().unwrap(),
+        runtime.serve_until(reply).await.unwrap().unwrap(),
         vec![Value::Int { val: 1 }]
     );
 }
@@ -705,13 +767,13 @@ async fn awaiting_first_value() -> (Runtime, NetworkActor, Stmt) {
         .collect();
     let remote = format!("{}/remote", peer_addr.0);
     let remote = HashMap::from([("remote".to_string(), remote)]);
-    let mut manager = node
-        .on_manager_startup(true, Some(net), remote, &local)
+    let mut runtime = node
+        .on_runtime_startup(true, Some(net), remote, &local)
         .await
         .unwrap();
     let source = "update s { pub def d = remote.current; }";
-    let mut update = parse_string(source, &mut manager.interner).unwrap();
-    (Runtime::new(manager), peer, update.remove(0))
+    let mut update = runtime.with(|m| parse_string(source, &mut m.interner).unwrap());
+    (runtime, peer, update.remove(0))
 }
 
 /// The subscription an applied update sends for its new def: its listener
@@ -742,40 +804,63 @@ fn uninitialized(result: CommandResult) -> bool {
     error.contains("'s.d' has not received consistent inputs yet")
 }
 
-// An update releases its locks before awaiting first values. Serve requests
-// parked on those locks before sleeping, without waiting for a keepalive tick.
-#[tokio::test(start_paused = true)]
-async fn first_value_wait_wakes_released_lock_before_sleeping() {
-    let mut manager = manager().await;
-    let s = manager.interner.insert("s");
-    let x = manager.interner.insert("x");
-    let missing = manager.interner.insert("missing");
-    let sid = manager.service_net_id_for_name(s);
-    let waiter = TxnId::new(manager.node_id);
-    let holder = TxnId::new(manager.node_id);
-    let execution = manager.enter_txn(&holder);
-    manager.acquire_service_lock(s, &holder).unwrap();
-    manager.txn_mut(&holder).service_locked.insert(sid.clone());
-    manager.park_request_key(
+/// Hold service `s`'s lock under a transaction of its own, with a lookup
+/// under `waiter` parked behind it, replying to `reply_to`. Returns the
+/// holder, its execution and the waiter
+fn parked_behind_holder(
+    m: &mut Manager,
+    reply_to: String,
+    request_id: u64,
+) -> (TxnId, crate::runtime::txn::TxnExecution, TxnId) {
+    let s = m.interner.insert("s");
+    let x = m.interner.insert("x");
+    let sid = m.service_net_id_for_name(s);
+    let waiter = TxnId::new(m.node_id);
+    let holder = TxnId::new(m.node_id);
+    let execution = m.enter_txn(&holder);
+    m.acquire_service_lock(s, &holder).unwrap();
+    m.txn_mut(&holder).service_locked.insert(sid.clone());
+    m.park_request_key(
         WaitKey::Service(sid),
         ParkedRequest::Lookup {
-            request_id: 42,
-            reply_to: String::new(),
+            request_id,
+            reply_to,
             service: s,
             member: x,
             tid: waiter.clone(),
         },
     );
-    manager.release_all_locks(&holder);
-    manager.leave_and_remove_txn(&holder, execution);
-    let mut runtime = Runtime::new(manager);
-    let defs = [(s, missing)];
-    let mut wait = Box::pin(runtime.manager.await_first_values(&defs));
-    assert!(futures::poll!(wait.as_mut()).is_pending());
-    drop(wait);
+    (holder, execution, waiter)
+}
+
+// An update releases its locks before awaiting first values. A request parked
+// on those locks is served while the update waits, without waiting for a
+// keepalive tick or another event.
+#[tokio::test(start_paused = true)]
+async fn first_value_wait_wakes_released_lock_before_sleeping() {
+    let mut runtime = runtime().await;
+    let (s, missing) = runtime.with(|m| (m.interner.insert("s"), m.interner.insert("missing")));
+    let (holder, execution, waiter) = runtime.with(|m| parked_behind_holder(m, String::new(), 42));
+    let mut update = runtime.fork();
+    let mut probe = runtime.fork();
+    let served = runtime
+        .serve_until(async move {
+            // As a committed update does: release its locks, then wait
+            update.with(|m| {
+                m.release_all_locks(&holder);
+                m.leave_and_remove_txn(&holder, execution);
+            });
+            let wait = update.await_first_values(vec![(s, missing)]);
+            tokio::select! {
+                _ = wait => panic!("the first value of a missing def arrived"),
+                () = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            probe.with(|m| m.txns.contains_key(&waiter))
+        })
+        .await;
     assert!(
-        runtime.manager.txns.contains_key(&waiter),
-        "first-value wait slept without serving the request whose lock was released"
+        served,
+        "the first-value wait slept without serving the request whose lock was released"
     );
 }
 
@@ -786,34 +871,15 @@ async fn first_value_wait_wakes_released_lock_before_sleeping() {
 async fn waiter_woken_after_the_shutdown_deadline_is_refused() {
     let (net, _) = listening(false).await;
     let (mut originator, originator_addr) = listening(false).await;
-    let mut manager = manager().await;
-    manager.network = Some(net);
-    let s = manager.interner.insert("s");
-    let x = manager.interner.insert("x");
-    let sid = manager.service_net_id_for_name(s);
-    let waiter = TxnId::new(manager.node_id);
-    let holder = TxnId::new(manager.node_id);
-    let execution = manager.enter_txn(&holder);
-    manager.acquire_service_lock(s, &holder).unwrap();
-    manager.txn_mut(&holder).service_locked.insert(sid.clone());
-    manager.park_request_key(
-        WaitKey::Service(sid),
-        ParkedRequest::Lookup {
-            request_id: 43,
-            reply_to: originator_addr.0,
-            service: s,
-            member: x,
-            tid: waiter.clone(),
-        },
-    );
-    manager.release_all_locks(&holder);
-    manager.leave_and_remove_txn(&holder, execution);
-    manager.shutdown_deadline = Some(TimerInstant::now());
-    manager.wake_freed().await;
-    assert!(
-        !manager.txns.contains_key(&waiter),
-        "served after the deadline"
-    );
+    let mut runtime = runtime_on(Some(net)).await;
+    runtime.with(|m| {
+        let (holder, execution, waiter) = parked_behind_holder(m, originator_addr.0, 43);
+        m.release_all_locks(&holder);
+        m.leave_and_remove_txn(&holder, execution);
+        m.shutdown_deadline = Some(TimerInstant::now());
+        assert!(m.take_woken().is_empty(), "started after the deadline");
+        assert!(!m.txns.contains_key(&waiter), "served after the deadline");
+    });
     let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
         .await
         .expect("the woken request went unanswered");
@@ -823,19 +889,45 @@ async fn waiter_woken_after_the_shutdown_deadline_is_refused() {
     );
 }
 
+/// Connect the runtime's node to `peer`, which owns `remote`, and let the
+/// connection's events settle, so later sends to it bring no traffic back
+async fn connect(runtime: &mut Runtime, peer: &mut NetworkActor) {
+    runtime.with(|m| {
+        let remote = m.interner.insert("remote");
+        let addr = m.remote_addr(remote).unwrap();
+        let ping = MeerkatMessage::Ping {
+            content: "connect".into(),
+        };
+        m.send_oneway(addr, ping);
+    });
+    tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(receive(peer)))
+        .await
+        .expect("connect to the peer");
+    runtime
+        .serve_until(tokio::time::sleep(Duration::from_millis(300)))
+        .await;
+}
+
 // A missing first value times out with no traffic at all: the wait sleeps
 // until its deadline rather than needing an event or a poll to notice it.
-// The clock is paused only once the update's network sends are done.
+// The node is already connected to the peer, so the update's subscription
+// brings no connection events back, and the clock is paused only once the
+// update's network sends are done.
 #[tokio::test]
 async fn first_value_wait_times_out_without_traffic() {
-    let (runtime, mut peer, update) = awaiting_first_value().await;
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    connect(&mut runtime, &mut peer).await;
     let handle = runtime.handle();
     let script = async {
         let start = tokio::time::Instant::now();
         let reply = handle.submit(1, Command::Declaration(update)).unwrap();
         subscription(&mut peer).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         tokio::time::pause();
-        let result = reply.await.unwrap();
+        let result = tokio::time::timeout(2 * FIRST_VALUE_TIMEOUT, reply)
+            .await
+            .expect("the first-value deadline passed unnoticed")
+            .unwrap();
         handle.stop().unwrap();
         (start, result)
     };
@@ -883,21 +975,21 @@ fn delivery(listener_service: String, listener_def: String) -> MeerkatMessage {
     }
 }
 
-// A value queued by the deadline still counts. The delivery is in the inbox
-// when the wait next runs, already past its deadline; the wait serves the
-// queue once before deciding, instead of reporting a timeout.
+// A value delivered just before the deadline still counts: the wait
+// completes as it arrives, with the clock paused, rather than timing out.
 #[tokio::test]
-async fn first_value_queued_at_deadline_completes_the_wait() {
+async fn first_value_delivered_just_before_the_deadline_completes_the_wait() {
     let (runtime, mut peer, update) = awaiting_first_value().await;
     let handle = runtime.handle();
     let script = async {
-        let reply = handle.submit(1, Command::Declaration(update)).unwrap();
+        let mut reply = handle.submit(1, Command::Declaration(update)).unwrap();
         let (listener_service, listener_def, _) = subscription(&mut peer).await;
         tokio::time::pause();
-        // Queue the delivery and pass the deadline before the runtime runs again
+        // Real time passed since the deadline was set, before the pause
+        tokio::time::advance(FIRST_VALUE_TIMEOUT - Duration::from_secs(2)).await;
+        assert!(reply.try_recv().is_err(), "the wait ended early");
         let delivery = delivery(listener_service, listener_def);
-        handle.0.send(event(delivery)).unwrap();
-        tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+        handle.deliver(message(delivery)).unwrap();
         let result = reply.await.unwrap();
         handle.stop().unwrap();
         result
@@ -906,9 +998,44 @@ async fn first_value_queued_at_deadline_completes_the_wait() {
     assert_eq!(result.unwrap(), Vec::new());
 }
 
+// A value already queued when the deadline passes still counts: the held
+// update takes the events queued then, in one bounded pass, before it is
+// answered as timed out. The runtime is not driven while the delivery is
+// queued and the deadline passes, so both are there when it next runs.
+#[tokio::test]
+async fn first_value_queued_at_deadline_completes_the_wait() {
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let reply = handle.submit(1, Command::Declaration(update)).unwrap();
+    let (listener_service, listener_def, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.serve_until(subscription(&mut peer)),
+    )
+    .await
+    .unwrap();
+    let mut view = runtime.fork();
+    let held = async {
+        while view.with(|m| m.admitted_updates.is_empty()) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(held))
+        .await
+        .unwrap();
+    tokio::time::pause();
+    handle
+        .deliver(message(delivery(listener_service, listener_def)))
+        .unwrap();
+    tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+    let result = runtime.serve_until(reply).await.unwrap();
+    assert_eq!(result.unwrap(), Vec::new());
+}
+
 // A continuously refilled inbox cannot postpone a local first-value deadline:
-// a command arrives every simulated second, and the wait defers each one, in
-// order, for the driver to run after it.
+// a command arrives every simulated second, from another session, and runs
+// beside the wait. Each is answered, in order. Shutdown rejects a sessionful
+// command still queued behind its session's running one, so their replies
+// are awaited before stopping.
 #[tokio::test]
 async fn refilled_inbox_cannot_postpone_first_value_deadline() {
     let (runtime, mut peer, update) = awaiting_first_value().await;
@@ -930,14 +1057,18 @@ async fn refilled_inbox_cannot_postpone_first_value_deadline() {
             queued.push(handle.submit(2, expression(n)).unwrap());
             tokio::time::advance(Duration::from_secs(1)).await;
         };
+        let mut values = Vec::new();
+        for reply in queued {
+            values.push(reply.await.unwrap());
+        }
         handle.stop().unwrap();
-        (result, queued)
+        (result, values)
     };
-    let ((), (result, queued)) = tokio::join!(runtime.run(), script);
+    let ((), (result, values)) = tokio::join!(runtime.run(), script);
     assert!(uninitialized(result));
-    for (n, reply) in queued.into_iter().enumerate() {
+    for (n, value) in values.into_iter().enumerate() {
         let val = n as i32;
-        assert_eq!(reply.await.unwrap().unwrap(), vec![Value::Int { val }]);
+        assert_eq!(value.unwrap(), vec![Value::Int { val }]);
     }
 }
 
@@ -964,7 +1095,7 @@ async fn repl_input_commits_each_statement_in_order() {
     ";
     let mut runtime = Runtime::new(Manager::default());
     let mut outputs = runtime.attach(0);
-    let result = runtime.execute(0, Command::Input(input.into())).await;
+    let result = execute(&mut runtime, 0, Command::Input(input.into())).await;
     assert_eq!(result.unwrap(), Vec::new());
     let mut lines = Vec::new();
     let mut errors = Vec::new();
@@ -986,14 +1117,15 @@ async fn repl_input_commits_each_statement_in_order() {
 
     // The first bump inherited the let's read. The separate @test block
     // and watch did not add unrelated to its clock.
-    let manager = &mut runtime.manager;
-    let s = manager.interner.insert("s");
-    let n = manager.interner.insert("n");
-    let x = manager.interner.insert("x");
-    assert_eq!(
-        manager.services[&s].vars[&x].vector_clock,
-        VClock::from([((s, n), 1), ((s, x), 1)])
-    );
+    runtime.with(|manager| {
+        let s = manager.interner.insert("s");
+        let n = manager.interner.insert("n");
+        let x = manager.interner.insert("x");
+        assert_eq!(
+            manager.services[&s].vars[&x].vector_clock,
+            VClock::from([((s, n), 1), ((s, x), 1)])
+        );
+    });
 }
 
 // An incomplete statement runs nothing; its frontend resubmits it whole with
@@ -1003,18 +1135,19 @@ async fn incomplete_input_runs_once_completed() {
     let mut runtime = Runtime::new(Manager::default());
     let mut outputs = runtime.attach(0);
     let partial = "service t {\n";
-    runtime
-        .execute(0, Command::Input(partial.into()))
+    execute(&mut runtime, 0, Command::Input(partial.into()))
         .await
         .unwrap();
     assert_eq!(
         outputs.try_recv().unwrap(),
         Output::Prompt { incomplete: true }
     );
-    let t = runtime.manager.interner.insert("t");
-    assert!(!runtime.manager.services.contains_key(&t));
+    let t = symbol(&mut runtime, "t");
+    assert!(!runtime.with(|m| m.services.contains_key(&t)));
     let whole = format!("{partial}var x = 1; }}\n");
-    runtime.execute(0, Command::Input(whole)).await.unwrap();
+    execute(&mut runtime, 0, Command::Input(whole))
+        .await
+        .unwrap();
     assert_eq!(
         outputs.try_recv().unwrap(),
         Output::Line("Service 't' loaded.".into())
@@ -1031,10 +1164,9 @@ async fn incomplete_input_runs_once_completed() {
 async fn watches_update_without_input_until_shutdown() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let mut manager = manager().await;
-            let s = manager.interner.insert("s");
-            let x = manager.interner.insert("x");
-            let mut runtime = Runtime::new(manager);
+            let mut runtime = runtime().await;
+            let s = symbol(&mut runtime, "s");
+            let x = symbol(&mut runtime, "x");
             let mut outputs = runtime.attach(0);
             let handle = runtime.handle();
             let driver = tokio::task::spawn_local(runtime.run());
@@ -1075,19 +1207,17 @@ async fn watches_update_without_input_until_shutdown() {
 async fn shutdown_drains_participants_then_closes_the_network() {
     let (net, address) = listening(false).await;
     let (mut originator, originator_addr) = listening(false).await;
-    let mut manager = manager().await;
-    manager.network = Some(net);
+    let mut runtime = runtime_on(Some(net)).await;
     let tid = TxnId::new(999);
-    manager
-        .txns
-        .insert(tid.clone(), TxnEntry::new(Transaction::new(tid.clone())));
-    let runtime = Runtime::new(manager);
+    runtime.with(|m| {
+        m.txns
+            .insert(tid.clone(), TxnEntry::new(Transaction::new(tid.clone())))
+    });
     let handle = runtime.handle();
     handle.stop().unwrap();
     let rejected = handle.submit(1, expression(1)).unwrap();
     handle
-        .0
-        .send(event(MeerkatMessage::Commit {
+        .deliver(message(MeerkatMessage::Commit {
             request_id: 903,
             txn_id: tid,
             clock: vec![],
@@ -1105,6 +1235,7 @@ async fn shutdown_drains_participants_then_closes_the_network() {
         reply,
         MeerkatMessage::CommitResponse {
             request_id: 903,
+            success: true,
             ..
         }
     ));
@@ -1128,22 +1259,22 @@ async fn shutdown_drains_participants_then_closes_the_network() {
 async fn shutdown_refuses_requests_still_parked() {
     let (net, _) = listening(false).await;
     let (mut originator, originator_addr) = listening(false).await;
-    let mut manager = manager().await;
-    manager.network = Some(net);
-    let s = manager.interner.insert("s");
-    let x = manager.interner.insert("x");
-    manager.park_request(
-        s,
-        x,
-        ParkedRequest::Lookup {
-            request_id: 77,
-            reply_to: originator_addr.0,
-            service: s,
-            member: x,
-            tid: TxnId::new(999),
-        },
-    );
-    let runtime = Runtime::new(manager);
+    let mut runtime = runtime_on(Some(net)).await;
+    runtime.with(|m| {
+        let s = m.interner.insert("s");
+        let x = m.interner.insert("x");
+        m.park_request(
+            s,
+            x,
+            ParkedRequest::Lookup {
+                request_id: 77,
+                reply_to: originator_addr.0,
+                service: s,
+                member: x,
+                tid: TxnId::new(999),
+            },
+        );
+    });
     runtime.handle().stop().unwrap();
     tokio::time::pause();
     let mut run = Box::pin(runtime.run());
@@ -1174,35 +1305,34 @@ async fn shutdown_refuses_requests_still_parked() {
 async fn shutdown_refuses_new_work_while_draining() {
     let (net, _) = listening(false).await;
     let (mut originator, originator_addr) = listening(false).await;
-    let mut manager = manager().await;
-    manager.network = Some(net);
-    let s = manager.interner.insert("s");
-    let x = manager.interner.insert("x");
-    manager.park_request(
-        s,
-        x,
-        ParkedRequest::Lookup {
-            request_id: 77,
-            reply_to: String::new(),
-            service: s,
-            member: x,
-            tid: TxnId::new(999),
-        },
-    );
-    let write = crate::net::codec::encode_action_stmt(
-        &ActionStmt::Assign {
-            name: x,
-            expr: literal(5),
-        },
-        &manager.interner,
-    )
-    .unwrap();
-    let runtime = Runtime::new(manager);
+    let mut runtime = runtime_on(Some(net)).await;
+    let write = runtime.with(|m| {
+        let s = m.interner.insert("s");
+        let x = m.interner.insert("x");
+        m.park_request(
+            s,
+            x,
+            ParkedRequest::Lookup {
+                request_id: 77,
+                reply_to: String::new(),
+                service: s,
+                member: x,
+                tid: TxnId::new(999),
+            },
+        );
+        crate::net::codec::encode_action_stmt(
+            &ActionStmt::Assign {
+                name: x,
+                expr: literal(5),
+            },
+            &m.interner,
+        )
+        .unwrap()
+    });
     let handle = runtime.handle();
     handle.stop().unwrap();
     handle
-        .0
-        .send(event(MeerkatMessage::LookupRequest {
+        .deliver(message(MeerkatMessage::LookupRequest {
             request_id: 78,
             service: "s".into(),
             member: "x".into(),
@@ -1212,8 +1342,7 @@ async fn shutdown_refuses_new_work_while_draining() {
         .unwrap();
     // The case the review raised: a standalone action would commit a write
     handle
-        .0
-        .send(event(MeerkatMessage::ActionRequest {
+        .deliver(message(MeerkatMessage::ActionRequest {
             request_id: 79,
             service: "s".into(),
             stmts: vec![write],
@@ -1272,13 +1401,16 @@ async fn file_session_leaves_unused_urls_inactive() {
         )
         .await
         .unwrap();
-    let s = runtime.manager.interner.insert("s");
-    assert!(!runtime.manager.remote_services.contains_key(&s));
+    let s = symbol(&mut runtime, "s");
+    assert!(!runtime.with(|m| m.remote_services.contains_key(&s)));
     let mut outputs = runtime.attach(0);
-    runtime
-        .execute(0, Command::Input("service s { var x = 1; } s.x;".into()))
-        .await
-        .unwrap();
+    execute(
+        &mut runtime,
+        0,
+        Command::Input("service s { var x = 1; } s.x;".into()),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         outputs.try_recv().unwrap(),
         Output::Line("Service 's' loaded.".into())
@@ -1290,35 +1422,35 @@ async fn file_session_leaves_unused_urls_inactive() {
 // they do for REPL input.
 #[tokio::test]
 async fn watch_reports_each_embedded_statement() {
-    let mut runtime = Runtime::new(manager().await);
+    let mut runtime = runtime().await;
     let mut outputs = runtime.attach(0);
-    let s = runtime.manager.interner.insert("s");
-    let x = runtime.manager.interner.insert("x");
-    runtime
-        .execute(
-            0,
-            Command::Watch(Expr::ServiceAccess {
-                service: s,
-                member: x,
-            }),
-        )
-        .await
-        .unwrap();
+    let s = symbol(&mut runtime, "s");
+    let x = symbol(&mut runtime, "x");
+    execute(
+        &mut runtime,
+        0,
+        Command::Watch(Expr::ServiceAccess {
+            service: s,
+            member: x,
+        }),
+    )
+    .await
+    .unwrap();
     while outputs.try_recv().is_ok() {}
     let set = |n| ActionStmt::Assign {
         name: x,
         expr: literal(n),
     };
-    runtime
-        .execute(
-            0,
-            Command::Statements {
-                service: s,
-                statements: vec![set(1), set(0)],
-            },
-        )
-        .await
-        .unwrap();
+    execute(
+        &mut runtime,
+        0,
+        Command::Statements {
+            service: s,
+            statements: vec![set(1), set(0)],
+        },
+    )
+    .await
+    .unwrap();
     let mut shown = Vec::new();
     while let Ok(output) = outputs.try_recv() {
         shown.push(output);
@@ -1340,18 +1472,18 @@ async fn duplicate_service_preserves_original_and_unused_url_does_not_shadow_it(
         "/ip4/127.0.0.1/tcp/1/s".into(),
     )]));
     let mut outputs = runtime.attach(0);
-    runtime
-        .execute(
-            0,
-            Command::Input("service s { var x = 7; } service s { var x = 99; } s.x;".into()),
-        )
-        .await
-        .unwrap();
-    let s = runtime.manager.interner.insert("s");
-    let x = runtime.manager.interner.insert("x");
-    assert!(!runtime.manager.remote_services.contains_key(&s));
+    execute(
+        &mut runtime,
+        0,
+        Command::Input("service s { var x = 7; } service s { var x = 99; } s.x;".into()),
+    )
+    .await
+    .unwrap();
+    let s = symbol(&mut runtime, "s");
+    let x = symbol(&mut runtime, "x");
+    assert!(!runtime.with(|m| m.remote_services.contains_key(&s)));
     assert_eq!(
-        runtime.manager.services[&s].vars[&x].value,
+        runtime.with(|m| m.services[&s].vars[&x].value.clone()),
         Value::Int { val: 7 }
     );
     assert!(matches!(outputs.try_recv().unwrap(), Output::Line(_)));
@@ -1363,50 +1495,37 @@ async fn duplicate_service_preserves_original_and_unused_url_does_not_shadow_it(
 
 #[tokio::test]
 async fn watch_recovery_reports_the_same_value_and_later_errors() {
-    let mut runtime = Runtime::new(manager().await);
+    let mut runtime = runtime().await;
     let mut outputs = runtime.attach(0);
-    let s = runtime.manager.interner.insert("s");
-    let x = runtime.manager.interner.insert("x");
-    runtime
-        .execute(
-            0,
-            Command::Watch(Expr::ServiceAccess {
-                service: s,
-                member: x,
-            }),
-        )
-        .await
-        .unwrap();
+    let s = symbol(&mut runtime, "s");
+    let x = symbol(&mut runtime, "x");
+    execute(
+        &mut runtime,
+        0,
+        Command::Watch(Expr::ServiceAccess {
+            service: s,
+            member: x,
+        }),
+    )
+    .await
+    .unwrap();
     assert!(matches!(outputs.try_recv().unwrap(), Output::Line(_)));
     for _ in 0..2 {
-        let value = runtime
-            .manager
-            .services
-            .get_mut(&s)
-            .unwrap()
-            .vars
-            .remove(&x)
-            .unwrap();
-        runtime.check_watches();
+        let value = runtime.with(|m| m.services.get_mut(&s).unwrap().vars.remove(&x).unwrap());
+        runtime.state.check_watches();
         assert!(matches!(outputs.try_recv().unwrap(), Output::Error(_)));
-        runtime.check_watches();
+        runtime.state.check_watches();
         assert!(
             outputs.try_recv().is_err(),
             "unchanged errors are suppressed"
         );
-        runtime
-            .manager
-            .services
-            .get_mut(&s)
-            .unwrap()
-            .vars
-            .insert(x, value);
-        runtime.check_watches();
+        runtime.with(|m| m.services.get_mut(&s).unwrap().vars.insert(x, value));
+        runtime.state.check_watches();
         assert!(
             matches!(outputs.try_recv().unwrap(), Output::Line(_)),
             "same value recovered"
         );
-        runtime.check_watches();
+        runtime.state.check_watches();
         assert!(outputs.try_recv().is_err());
     }
 }
@@ -1418,21 +1537,24 @@ async fn direct_remote_watch_is_rejected_before_lookup() {
         "/ip4/127.0.0.1/tcp/1/remote".into(),
     )]));
     let mut outputs = runtime.attach(0);
-    runtime
-        .execute(0, Command::Input("import remote watch remote.x;".into()))
-        .await
-        .unwrap();
+    execute(
+        &mut runtime,
+        0,
+        Command::Input("import remote watch remote.x;".into()),
+    )
+    .await
+    .unwrap();
     assert!(matches!(outputs.try_recv().unwrap(), Output::Line(s) if s.contains("registered")));
     assert!(
         matches!(outputs.try_recv().unwrap(), Output::Error(s) if s.contains("not supported yet (#317)"))
     );
-    assert!(runtime.sessions[&0].watches.is_empty());
+    assert!(runtime.state.sessions[&0].watches.is_empty());
     // A function the watch calls reads the remote value: refused the same
     // way, before any lookup (the remote address is unreachable)
-    let f = runtime.manager.interner.insert("f");
-    let remote = runtime.manager.interner.insert("remote");
-    let x = runtime.manager.interner.insert("x");
-    runtime.sessions.get_mut(&0).unwrap().env.push((
+    let f = symbol(&mut runtime, "f");
+    let remote = symbol(&mut runtime, "remote");
+    let x = symbol(&mut runtime, "x");
+    runtime.state.sessions.get_mut(&0).unwrap().env.push((
         f,
         Value::Closure {
             params: vec![],
@@ -1449,17 +1571,18 @@ async fn direct_remote_watch_is_rejected_before_lookup() {
         func: Box::new(Expr::Variable { name: f }),
         args: vec![],
     };
-    let refused = runtime.watch(0, call);
+    let refused = runtime.state.watch(0, call);
     assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
-    assert!(runtime.sessions[&0].watches.is_empty());
+    assert!(runtime.state.sessions[&0].watches.is_empty());
     // A lexical record with the same name is not a remote service read.
-    runtime.sessions.get_mut(&0).unwrap().env.push((
+    runtime.state.sessions.get_mut(&0).unwrap().env.push((
         remote,
         Value::Record {
             fields: vec![(x, Value::Int { val: 7 })],
         },
     ));
     assert!(runtime
+        .state
         .watch(
             0,
             Expr::MemberAccess {
@@ -1477,21 +1600,24 @@ async fn direct_remote_watch_is_rejected_before_lookup() {
 async fn watch_reports_each_statement_of_one_input() {
     let mut runtime = Runtime::new(Manager::default());
     let mut outputs = runtime.attach(0);
-    runtime
-        .execute(
-            0,
-            Command::Input(
-                "service s { var x = 0; pub def up = action { x = 1; }; pub def down = action { x = 0; }; } watch s.x;"
-                    .into(),
-            ),
-        )
-        .await
-        .unwrap();
+    execute(
+        &mut runtime,
+        0,
+        Command::Input(
+            "service s { var x = 0; pub def up = action { x = 1; }; pub def down = action { x = 0; }; } watch s.x;"
+                .into(),
+        ),
+    )
+    .await
+    .unwrap();
     while outputs.try_recv().is_ok() {}
-    runtime
-        .execute(0, Command::Input("do s.up; do s.down;".into()))
-        .await
-        .unwrap();
+    execute(
+        &mut runtime,
+        0,
+        Command::Input("do s.up; do s.down;".into()),
+    )
+    .await
+    .unwrap();
     let mut shown = Vec::new();
     while let Ok(output) = outputs.try_recv() {
         shown.push(output);
@@ -1511,57 +1637,58 @@ async fn watch_reports_each_statement_of_one_input() {
 async fn watch_reports_local_def_recomputed_by_peer_action() {
     let mut runtime = Runtime::new(Manager::default());
     let mut outputs = runtime.attach(0);
-    runtime.execute(0, Command::Input(
+    execute(&mut runtime, 0, Command::Input(
         "service s { var x = 0; pub def twice = x * 2; pub def bump = action { x = x + 1; }; } watch s.twice;".into()
     )).await.unwrap();
     while outputs.try_recv().is_ok() {}
+    let stmt = runtime.with(|m| {
+        crate::net::codec::encode_action_stmt(
+            &ActionStmt::Assign {
+                name: m.interner.insert("x"),
+                expr: literal(1),
+            },
+            &m.interner,
+        )
+        .unwrap()
+    });
     runtime
-        .handle
-        .0
-        .send(event(MeerkatMessage::ActionRequest {
+        .handle()
+        .deliver(message(MeerkatMessage::ActionRequest {
             request_id: 1,
             service: "s".into(),
-            stmts: vec![crate::net::codec::encode_action_stmt(
-                &ActionStmt::Assign {
-                    name: runtime.manager.interner.insert("x"),
-                    expr: literal(1),
-                },
-                &runtime.manager.interner,
-            )
-            .unwrap()],
+            stmts: vec![stmt],
             env: vec![],
             reply_to: String::new(),
             txn_id: None,
         }))
         .unwrap();
-    runtime.step().await;
-    assert_eq!(
-        outputs.try_recv().unwrap(),
-        Output::Line("[watch] s.twice: 0 => 2".into())
-    );
+    let shown = tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(outputs.recv()))
+        .await
+        .expect("the peer's action changed no watch");
+    assert_eq!(shown, Some(Output::Line("[watch] s.twice: 0 => 2".into())));
 }
 
 #[tokio::test]
 async fn repl_and_watch_resolve_record_field_names() {
     let mut runtime = Runtime::new(Manager::default());
     let mut outputs = runtime.attach(0);
-    runtime
-        .execute(
-            0,
-            Command::Input(
-                concat!(
-                    "service b { table t { id: int, title: string, }; ",
-                    "pub def open = map (m in t where true) { id: m.id, title: m.title }; ",
-                    "pub def add = action { insert {1, \"fix lamp\"} into t }; }\n",
-                    "watch b.open;\n",
-                    "@test(b) { do add; }\n",
-                    "b.open;\n",
-                )
-                .into(),
-            ),
-        )
-        .await
-        .unwrap();
+    execute(
+        &mut runtime,
+        0,
+        Command::Input(
+            concat!(
+                "service b { table t { id: int, title: string, }; ",
+                "pub def open = map (m in t where true) { id: m.id, title: m.title }; ",
+                "pub def add = action { insert {1, \"fix lamp\"} into t }; }\n",
+                "watch b.open;\n",
+                "@test(b) { do add; }\n",
+                "b.open;\n",
+            )
+            .into(),
+        ),
+    )
+    .await
+    .unwrap();
 
     let mut lines = Vec::new();
     while let Ok(output) = outputs.try_recv() {
@@ -1591,36 +1718,37 @@ async fn watch_is_nonblocking_local_and_rejects_remote_in_helpers() {
         "/ip4/127.0.0.1/tcp/1/remote".into(),
     )]));
     let _outputs = runtime.attach(0);
-    runtime
-        .execute(
-            0,
-            Command::Input("import remote\nservice s { var x = 42; }\n".into()),
-        )
-        .await
-        .unwrap();
+    execute(
+        &mut runtime,
+        0,
+        Command::Input("import remote\nservice s { var x = 42; }\n".into()),
+    )
+    .await
+    .unwrap();
 
     // Hold a foreign write lock on s.x: watches observe stored local values
     // without acquiring locks.
-    let s = runtime.manager.interner.insert("s");
-    let x = runtime.manager.interner.insert("x");
-    let remote = runtime.manager.interner.insert("remote");
-    let k = runtime.manager.interner.insert("k");
+    let s = symbol(&mut runtime, "s");
+    let x = symbol(&mut runtime, "x");
+    let remote = symbol(&mut runtime, "remote");
+    let k = symbol(&mut runtime, "k");
     let blocker = crate::runtime::txn::TxnId {
         timestamp: 1,
         node_id: 1,
         iteration: 0,
     };
-    runtime
-        .manager
-        .services
-        .get_mut(&s)
-        .unwrap()
-        .vars
-        .get_mut(&x)
-        .unwrap()
-        .lock = crate::runtime::txn::VarLock::WriteLocked(blocker);
+    runtime.with(|m| {
+        m.services
+            .get_mut(&s)
+            .unwrap()
+            .vars
+            .get_mut(&x)
+            .unwrap()
+            .lock = crate::runtime::txn::VarLock::WriteLocked(blocker)
+    });
 
     let line = runtime
+        .state
         .watch(
             0,
             Expr::ServiceAccess {
@@ -1641,7 +1769,224 @@ async fn watch_is_nonblocking_local_and_rejects_remote_in_helpers() {
             }),
         }],
     };
-    let refused = runtime.watch(0, remote_in_tuple);
+    let refused = runtime.state.watch(0, remote_in_tuple);
     assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
-    assert_eq!(runtime.sessions[&0].watches.len(), 1);
+    assert_eq!(runtime.state.sessions[&0].watches.len(), 1);
+}
+
+/// A task that panics, perhaps inside `with`, may leave the `Manager`
+/// half-mutated: the runtime stops rather than serve it, whether the task is
+/// the runtime's own or an embedder's
+#[tokio::test]
+async fn a_panicking_task_stops_the_runtime() {
+    use futures::FutureExt;
+    for embedder in [false, true] {
+        let mut runtime = runtime().await;
+        let mut handle = runtime.fork();
+        let task = async move {
+            handle.with(|m| {
+                m.interner.insert("half-done");
+                panic!("a task's mutation failed");
+            })
+        };
+        if embedder {
+            runtime.spawn(task);
+        } else {
+            // As the loop spawns its work: inside the runtime's `LocalSet`
+            let Runtime { local_set, state } = &mut runtime;
+            local_set
+                .run_until(async {
+                    state.spawn(async move {
+                        task.await;
+                        Finished::Work
+                    })
+                })
+                .await;
+        }
+        let serving = runtime.serve_until(std::future::pending::<()>());
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(5),
+            std::panic::AssertUnwindSafe(serving).catch_unwind(),
+        )
+        .await
+        .expect("the runtime kept serving after the panic");
+        assert!(stopped.is_err());
+    }
+}
+
+/// Once a task has panicked inside `with`, no other task reaches the
+/// `Manager` it may have left half-mutated, even one that runs before the
+/// loop raises the panic
+#[tokio::test]
+async fn no_task_reaches_the_manager_after_a_panic_inside_with() {
+    use futures::FutureExt;
+    let mut runtime = runtime().await;
+    let (mut first, mut second) = (runtime.fork(), runtime.fork());
+    let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed = reached.clone();
+    let (panicked, after) = tokio::sync::oneshot::channel();
+    runtime.spawn(async move {
+        first.with(|m| {
+            m.interner.insert("half-done");
+            let _ = panicked.send(());
+            panic!("a task's mutation failed");
+        });
+    });
+    runtime.spawn(async move {
+        after.await.unwrap();
+        second.with(|m| {
+            m.interner.insert("after the panic");
+            observed.set(true);
+        });
+    });
+    let serving = runtime.serve_until(std::future::pending::<()>());
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::panic::AssertUnwindSafe(serving).catch_unwind(),
+    )
+    .await
+    .expect("the runtime kept serving after the panic");
+    assert!(stopped.is_err());
+    assert!(!reached.get(), "a task reached the Manager after the panic");
+    // Whichever ran first, any handle now refuses the Manager
+    let mut later = runtime.fork();
+    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        later.with(|_| reached.set(true))
+    }));
+    assert!(refused.is_err() && !reached.get());
+}
+
+/// A task that completes what `serve_until` awaits and then panics in the
+/// same poll stops the runtime there: the result does not escape first
+#[tokio::test]
+async fn serve_until_does_not_return_past_a_panic() {
+    use futures::FutureExt;
+    let mut runtime = runtime().await;
+    let (done, until) = tokio::sync::oneshot::channel::<()>();
+    runtime.spawn(async move {
+        let _ = done.send(());
+        panic!("after completing what the caller awaits");
+    });
+    let returned = std::panic::AssertUnwindSafe(runtime.serve_until(until))
+        .catch_unwind()
+        .await;
+    assert!(returned.is_err(), "{returned:?}");
+}
+
+/// The bounded pass at a first-value deadline keeps the stop boundary: a
+/// command queued behind the stop is rejected, as it would be without the
+/// pass
+#[tokio::test]
+async fn deadline_pass_keeps_the_stop_boundary() {
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let _held = handle.submit(1, Command::Declaration(update)).unwrap();
+    let (listener_service, listener_def, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.serve_until(subscription(&mut peer)),
+    )
+    .await
+    .unwrap();
+    let mut view = runtime.fork();
+    let held = async {
+        while view.with(|m| m.admitted_updates.is_empty()) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(held))
+        .await
+        .unwrap();
+    handle.stop().unwrap();
+    let late = handle.submit(2, expression(99)).unwrap();
+    handle
+        .deliver(message(delivery(listener_service, listener_def)))
+        .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+    tokio::time::resume();
+    tokio::time::timeout(Duration::from_secs(5), runtime.run())
+        .await
+        .unwrap();
+    let result = late.await.unwrap();
+    assert!(
+        result.is_err(),
+        "a command queued behind the stop ran: {result:?}"
+    );
+}
+
+/// A held update, its first value queued as its deadline passes, ready for
+/// the loop to run: the runtime, not driven meanwhile, returned with the
+/// update's reply still to come
+async fn first_value_queued_past_deadline() -> (Runtime, CommandReply) {
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let reply = handle.submit(1, Command::Declaration(update)).unwrap();
+    let (listener_service, listener_def, _) = tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.serve_until(subscription(&mut peer)),
+    )
+    .await
+    .unwrap();
+    let mut view = runtime.fork();
+    let held = async {
+        while view.with(|m| m.admitted_updates.is_empty()) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(held))
+        .await
+        .unwrap();
+    tokio::time::pause();
+    handle
+        .deliver(message(delivery(listener_service, listener_def)))
+        .unwrap();
+    tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+    (runtime, reply)
+}
+
+/// Only the deadline's maintenance times a held update out, after its
+/// bounded pass: handling another event first, as when the deadline passes
+/// while the loop handles one, does not
+#[tokio::test]
+async fn another_event_at_the_deadline_does_not_time_out_a_held_update() {
+    let (mut runtime, reply) = first_value_queued_past_deadline().await;
+    runtime.state.handle(Event::Changed);
+    let result = runtime.serve_until(reply).await.unwrap();
+    assert_eq!(result.unwrap(), Vec::new());
+}
+
+/// Holding another update at the deadline does not time out the one before
+#[tokio::test]
+async fn holding_another_update_does_not_time_out_a_held_one() {
+    let (mut runtime, reply) = first_value_queued_past_deadline().await;
+    drop(runtime.with(|m| m.hold_for_first_values(Vec::new())));
+    let result = runtime.serve_until(reply).await.unwrap();
+    assert_eq!(result.unwrap(), Vec::new());
+}
+
+/// A stop refuses commands as soon as the loop takes it, even before `run`
+/// shuts down: one still queued behind its session's running command, and
+/// one arriving after the stop. The running command is left to finish
+#[tokio::test]
+async fn stop_refuses_queued_and_later_commands_at_once() {
+    let (mut runtime, mut peer, update) = awaiting_first_value().await;
+    let handle = runtime.handle();
+    let _running = handle.submit(1, Command::Declaration(update)).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        runtime.serve_until(subscription(&mut peer)),
+    )
+    .await
+    .unwrap();
+    let queued = handle.submit(1, expression(1)).unwrap();
+    handle.stop().unwrap();
+    let later = handle.submit(2, expression(2)).unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(5), async {
+        let queued = runtime.serve_until(queued).await.unwrap();
+        let later = runtime.serve_until(later).await.unwrap();
+        (queued, later)
+    })
+    .await
+    .expect("the stop left them waiting");
+    assert!(refused.0.is_err() && refused.1.is_err(), "{refused:?}");
 }

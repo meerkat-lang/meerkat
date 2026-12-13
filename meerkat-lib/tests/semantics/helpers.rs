@@ -12,6 +12,6 @@ pub async fn check_update(initial: &str, update: &str) -> Result<(), String> {
     let update_ast = node
         .with(|m| parse_string(update, &mut m.interner))
         .map_err(|e| format!("Parse error: {}", e))?;
-    let mut txn = update::Transaction::new(update_ast);
-    node.poll_update(&mut txn).await.map_err(|e| e.to_string())
+    let txn = update::Transaction::new(update_ast);
+    node.poll_update(txn).await.map_err(|e| e.to_string())
 }

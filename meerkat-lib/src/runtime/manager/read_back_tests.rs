@@ -2411,8 +2411,14 @@ fn update_b(request_id: u64, source: &str, reply_to: &Address) -> MeerkatMessage
 }
 
 /// As the owner of `r`, answer the read of `r.v` that `reply_to` asked for
-/// under `request_id` with 2, then commit what reads it, until dropped
-async fn answer_v_and_commit(owner: &mut NetworkActor, request_id: u64, reply_to: &str) {
+/// under `request_id` with 2, then commit what reads it, until dropped. The
+/// first `Commit` is answered only after `on_commit` runs
+async fn answer_v_and_commit(
+    owner: &mut NetworkActor,
+    request_id: u64,
+    reply_to: &str,
+    on_commit: impl AsyncFnOnce(&mut NetworkActor),
+) {
     let (value, clock) = wire_int(&mut Interner::new(), "v", 2, 1);
     let reply = MeerkatMessage::LookupResponse {
         request_id,
@@ -2421,6 +2427,7 @@ async fn answer_v_and_commit(owner: &mut NetworkActor, request_id: u64, reply_to
         sources: Some(vec![("r".into(), "v".into())]),
     };
     send(owner, reply_to, reply).await;
+    let mut on_commit = Some(on_commit);
     loop {
         match receive(owner).await {
             MeerkatMessage::Commit {
@@ -2428,6 +2435,9 @@ async fn answer_v_and_commit(owner: &mut NetworkActor, request_id: u64, reply_to
                 reply_to,
                 ..
             } => {
+                if let Some(on_commit) = on_commit.take() {
+                    on_commit(owner).await;
+                }
                 let reply = MeerkatMessage::CommitResponse {
                     request_id,
                     success: true,
@@ -2480,7 +2490,7 @@ async fn update_applied_during_another_keeps_its_declarations() {
             ),
             "{reply:?}"
         );
-        answer_v_and_commit(&mut owner, request_id, &reply_to).await;
+        answer_v_and_commit(&mut owner, request_id, &reply_to, async |_| {}).await;
     };
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
@@ -2500,6 +2510,59 @@ async fn update_applied_during_another_keeps_its_declarations() {
     });
 }
 
+/// Create service `c`, declared by `source`, on `node`, which imports `r`
+/// from the scripted `owner`. While an initializer reads `r.v`, or while
+/// the creation commits (`at_commit`), the owner asks for each code update
+/// to `b` in `updates`. The creation's result and the owner's replies to the
+/// updates
+async fn create_c_during_updates(
+    node: &mut TestNode,
+    address: &Address,
+    (owner, owner_address): (&mut NetworkActor, &Address),
+    source: &str,
+    (updates, at_commit): (&[&str], bool),
+) -> (Result<(), EvalError>, Vec<MeerkatMessage>) {
+    let c = node.sym("c");
+    let program = node
+        .with(|m| parse_string(source, &mut m.interner))
+        .unwrap();
+    let Some(Stmt::Service { decls, .. }) = program.into_iter().next() else {
+        unreachable!()
+    };
+    let mut replies = Vec::new();
+    let script = async {
+        let MeerkatMessage::LookupRequest {
+            request_id,
+            reply_to,
+            ..
+        } = receive(owner).await
+        else {
+            panic!("expected the initializer's read of `r.v`");
+        };
+        let mut ask = async |owner: &mut NetworkActor| {
+            for (id, update) in (9921..).zip(updates) {
+                send(owner, &address.0, update_b(id, update, owner_address)).await;
+                replies.push(receive(owner).await);
+            }
+        };
+        if at_commit {
+            answer_v_and_commit(owner, request_id, &reply_to, ask).await;
+        } else {
+            ask(owner).await;
+            answer_v_and_commit(owner, request_id, &reply_to, async |_| {}).await;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = node.create_service(c, decls) => result,
+            _ = script => unreachable!(),
+        }
+    })
+    .await
+    .unwrap();
+    (result, replies)
+}
+
 /// A code update the RPC pump applies while a service initializes sees only
 /// the services installed, so one reading the new service is refused. The
 /// new service's declaration is installed once it commits, alongside the
@@ -2513,65 +2576,126 @@ async fn update_applied_during_service_creation_sees_only_installed_services() {
         &owner_address,
     )
     .await;
-    let [b, c, w, x] = node.syms(["b", "c", "w", "x"]);
-    let program = node
-        .with(|m| parse_string("service c { var x = r.v; }", &mut m.interner))
-        .unwrap();
-    let Some(Stmt::Service { decls, .. }) = program.into_iter().next() else {
-        unreachable!()
-    };
-    let script = async {
-        let MeerkatMessage::LookupRequest {
-            request_id,
-            reply_to,
-            ..
-        } = receive(&mut owner).await
-        else {
-            panic!("expected the initializer's read of `r.v`");
-        };
-        let request = update_b(9921, "service b { pub def w = c.x; }", &owner_address);
-        send(&mut owner, &address.0, request).await;
-        let reply = receive(&mut owner).await;
-        assert!(
-            matches!(
-                &reply,
+    let (result, replies) = create_c_during_updates(
+        &mut node,
+        &address,
+        (&mut owner, &owner_address),
+        "service c { var x = r.v; }",
+        (
+            &[
+                "service b { pub def w = c.x; }",
+                "service b { pub def w = y + 1; }",
+            ],
+            false,
+        ),
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(
+            &replies[..],
+            [
                 MeerkatMessage::UpdateServiceResponse {
                     request_id: 9921,
                     error: Some(error)
-                } if error.contains("Unknown identifier 'c'")
-            ),
-            "{reply:?}"
-        );
-        let request = update_b(9922, "service b { pub def w = y + 1; }", &owner_address);
-        send(&mut owner, &address.0, request).await;
-        let reply = receive(&mut owner).await;
-        assert!(
-            matches!(
-                reply,
+                },
                 MeerkatMessage::UpdateServiceResponse {
                     request_id: 9922,
                     error: None
-                }
-            ),
-            "{reply:?}"
-        );
-        answer_v_and_commit(&mut owner, request_id, &reply_to).await;
-    };
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            result = node.create_service(c, decls) => result,
-            _ = script => unreachable!(),
-        }
-    })
-    .await
-    .unwrap();
-    assert!(result.is_ok(), "{result:?}");
+                },
+            ] if error.contains("Unknown identifier 'c'")
+        ),
+        "{replies:?}"
+    );
+    let [b, c, w, x] = node.syms(["b", "c", "w", "x"]);
     node.with(|m| {
         assert!(declares(m, c, x));
         assert!(declares(m, b, w));
         assert_eq!(m.services[&c].vars[&x].value, Value::Int { val: 2 });
         assert_eq!(m.services[&b].vars[&w].value, Value::Int { val: 1 });
     });
+}
+
+/// A code update applied while a service initializes or commits, which
+/// cannot see the service, may change the type of a member the service's
+/// declarations use without initialization reading it. Checked against the
+/// declarations installed once it has committed, the service is refused and
+/// discarded; the update stays
+#[tokio::test]
+async fn service_creation_is_refused_when_an_update_meanwhile_breaks_its_types() {
+    for at_commit in [false, true] {
+        let (mut owner, owner_address) = listening().await;
+        let (mut node, address) = node_importing(
+            "service r { var v = 1; } service b { var y = 0; }",
+            "r",
+            &owner_address,
+        )
+        .await;
+        let (result, replies) = create_c_during_updates(
+            &mut node,
+            &address,
+            (&mut owner, &owner_address),
+            "service c { pub def f = fn () => b.y + 1; var z = r.v; }",
+            (&["service b { var y = true; }"], at_commit),
+        )
+        .await;
+        assert!(
+            matches!(
+                &replies[..],
+                [MeerkatMessage::UpdateServiceResponse { error: None, .. }]
+            ),
+            "{replies:?}"
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("Static check failed on service 'c'"),
+            "{error}"
+        );
+        let [b, c, y] = node.syms(["b", "c", "y"]);
+        node.with(|m| {
+            assert!(!m.services.contains_key(&c));
+            assert!(!local_service_names(m.unified_ast()).contains(&c));
+            assert_eq!(m.services[&b].vars[&y].value, Value::Bool { val: true });
+            assert!(m.txns.is_empty());
+        });
+    }
+}
+
+/// A code update applied while a service initializes may change what a
+/// function the service applies reads. The service's graphs follow the
+/// declarations installed once it has committed, so its def tracks what the
+/// function reads now. (While it commits, the read lock initialization took
+/// on the function refuses such an update.)
+#[tokio::test]
+async fn service_created_during_an_update_follows_what_its_functions_read_now() {
+    let (mut owner, owner_address) = listening().await;
+    let (mut node, address) = node_importing(
+        "service r { var v = 1; } \
+         service b { var y = 1; var other = 2; pub def f = fn () => y; }",
+        "r",
+        &owner_address,
+    )
+    .await;
+    let (result, replies) = create_c_during_updates(
+        &mut node,
+        &address,
+        (&mut owner, &owner_address),
+        "service c { var z = r.v; pub def result = b.f(); }",
+        (&["service b { pub def f = fn () => other; }"], false),
+    )
+    .await;
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        matches!(
+            &replies[..],
+            [MeerkatMessage::UpdateServiceResponse { error: None, .. }]
+        ),
+        "{replies:?}"
+    );
+    let [b, c, other, def] = node.syms(["b", "c", "other", "result"]);
+    assert_eq!(node.stored_value(c, def), Value::Int { val: 2 });
+    node.execute_action(b, &[assign(other, 3)]).await.unwrap();
+    assert_eq!(node.stored_value(c, def), Value::Int { val: 3 });
 }
 
 /// Request IDs are counters local to each peer, so two peers can send code

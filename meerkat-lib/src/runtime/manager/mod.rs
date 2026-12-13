@@ -1273,21 +1273,15 @@ impl Manager {
         }
         let execution = self.enter_txn(&tid);
         self.txn_mut(&tid).service_locked.insert(id.clone());
-        // The service's declaration joins the installed ones only once it
-        // commits, so a code update applied while it initializes neither
-        // reads nor erases it. Until then its graphs are those of the
-        // declarations with it added
-        let declaration = Stmt::Service {
-            name,
-            decls: decls.clone(),
-        };
-        let pending_ast = (!local_service_names(&self.unified_ast).contains(&name))
-            .then(|| [&self.unified_ast[..], std::slice::from_ref(&declaration)].concat());
-        let mut graphs = self.graphs_of(
-            pending_ast.as_deref().unwrap_or(&self.unified_ast),
-            [name],
-            &HashMap::new(),
-        );
+        // A declaration the installed ones lack joins them only once the
+        // service commits, so a code update applied while it initializes
+        // neither reads nor erases it
+        let declaration =
+            (!local_service_names(&self.unified_ast).contains(&name)).then(|| Stmt::Service {
+                name,
+                decls: decls.clone(),
+            });
+        let installed_before = declaration.as_ref().map(|_| self.unified_ast.clone());
 
         // Earlier services may already depend on this not-yet-created owner.
         // Reuse initialization's deferred publication to complete those inputs.
@@ -1313,10 +1307,9 @@ impl Manager {
         let mut installed = false;
 
         let result = async {
-            // The graphs must be complete and acyclic, as those recomputed
-            // below; the other services' follow from the same declarations
+            // The other services' graphs follow from the same declarations
             // and do not change
-            self.check_graphs(&graphs)?;
+            let graphs = self.creation_graphs(name, declaration.as_ref(), &tid)?;
             // Register the service (with its real `ServiceNetId`) before
             // evaluating any declarations, so action closures built during
             // initialization are stamped with the correct `ServiceNetId`
@@ -1328,7 +1321,7 @@ impl Manager {
                     name,
                     vars: HashMap::new(),
                     defs: HashMap::new(),
-                    graphs: graphs.remove(&name).unwrap_or_default(),
+                    graphs,
                     listeners,
                     dep_cache: HashMap::new(),
                     initializing: Some(tid.clone()),
@@ -1379,14 +1372,11 @@ impl Manager {
                     // The functions initialization read from remote owners are
                     // part of the types of the members read: the graphs follow
                     // them before the def's inputs are settled
-                    let read = self.remote_functions_read(self.txn(&tid));
-                    if read.len() > published {
-                        published = read.len();
-                        let ast = pending_ast.as_deref().unwrap_or(&self.unified_ast);
-                        let mut graphs = self.graphs_of(ast, [svc_name], &read);
-                        self.check_graphs(&graphs)?;
-                        self.services.get_mut(&svc_name).unwrap().graphs =
-                            graphs.remove(&svc_name).unwrap_or_default();
+                    let read = self.remote_functions_read(self.txn(&tid)).len();
+                    if read > published {
+                        published = read;
+                        let graphs = self.creation_graphs(svc_name, declaration.as_ref(), &tid)?;
+                        self.services.get_mut(&svc_name).unwrap().graphs = graphs;
                     }
                     // Paired, as a def computed on read, with what it read,
                     // which must form a batch, as any the def later selects
@@ -1449,37 +1439,84 @@ impl Manager {
             self.commit_txn(&tid, None).await
         }
         .await;
-        let result = self.finish_txn(&tid, result);
-        if result.is_ok() {
-            // Requests received during initialization remain registered, but
-            // receive their initial snapshot only after this instance commits.
-            let deferred_members: Vec<_> =
-                self.services[&svc_name].listeners.keys().copied().collect();
-            let graphs = std::mem::take(&mut self.services.get_mut(&svc_name).unwrap().graphs);
-            self.update_service_graphs(svc_name, graphs);
-            self.services.get_mut(&svc_name).unwrap().initializing = None;
-            if pending_ast.is_some() {
-                self.unified_ast.push(declaration);
+        // Validated against the declarations installed now, and published
+        // with graphs matching them, without yielding: a code update applied
+        // while the service initialized or committed could not see it. One
+        // that changed no declaration needs no new static check
+        let result = self.finish_txn(&tid, result).and_then(|()| {
+            if let Some(declaration) = declaration
+                .as_ref()
+                .filter(|_| installed_before.as_ref() != Some(&self.unified_ast))
+            {
+                let mut ast = [&self.unified_ast[..], std::slice::from_ref(declaration)].concat();
+                crate::runtime::node::check_program(&mut ast).map_err(|e| {
+                    EvalError::RuntimeError(format!(
+                        "Static check failed on service '{}': {}",
+                        self.interner.get(svc_name),
+                        e.message(&self.interner)
+                    ))
+                })?;
             }
-            self.release_all_locks(&tid);
-            self.leave_and_remove_txn(&tid, execution);
-            for member in deferred_members {
-                self.propagate(svc_name, member);
-            }
-        } else {
-            // Initialization only reads participants. Abort releases their locks.
-            let pre_commit = self.is_txn_pre_commit(&tid);
-            self.abort_participants(&tid).await;
-            if installed {
-                self.services.remove(&svc_name);
-                if let Some(previous) = previous_service.filter(|_| pre_commit) {
-                    self.services.insert(svc_name, previous);
+            self.creation_graphs(svc_name, declaration.as_ref(), &tid)
+        });
+        match result {
+            Ok(graphs) => {
+                // Requests received during initialization remain registered, but
+                // receive their initial snapshot only after this instance commits.
+                let deferred_members: Vec<_> =
+                    self.services[&svc_name].listeners.keys().copied().collect();
+                // Initialization stored its graphs without following their inputs
+                self.services.get_mut(&svc_name).unwrap().graphs = ServiceGraphs::default();
+                self.update_service_graphs(svc_name, graphs);
+                self.services.get_mut(&svc_name).unwrap().initializing = None;
+                self.unified_ast.extend(declaration);
+                self.release_all_locks(&tid);
+                self.leave_and_remove_txn(&tid, execution);
+                for member in deferred_members {
+                    self.propagate(svc_name, member);
                 }
+                Ok(())
             }
-            self.release_all_locks(&tid);
-            self.leave_and_remove_txn(&tid, execution);
+            Err(e) => {
+                // Initialization only reads participants: an abort releases
+                // their locks, and once they have committed, discarding the
+                // instance is as good as an abort
+                if self.is_txn_pre_commit(&tid) {
+                    self.abort_participants(&tid).await;
+                }
+                if installed {
+                    self.services.remove(&svc_name);
+                    if let Some(previous) = previous_service {
+                        self.services.insert(svc_name, previous);
+                    }
+                }
+                self.release_all_locks(&tid);
+                self.leave_and_remove_txn(&tid, execution);
+                Err(e)
+            }
         }
-        result
+    }
+
+    /// The graphs of service `name`, being created under `tid`: from the
+    /// declarations installed now, with `declaration`, its own, if they lack
+    /// it, and the functions `tid` read from remote owners, which are part of
+    /// the types of the members read. They must be complete and acyclic
+    fn creation_graphs(
+        &self,
+        name: Symbol,
+        declaration: Option<&Stmt>,
+        tid: &TxnId,
+    ) -> Result<ServiceGraphs, EvalError> {
+        let ast = match declaration {
+            Some(declaration) => {
+                Cow::Owned([&self.unified_ast[..], std::slice::from_ref(declaration)].concat())
+            }
+            None => Cow::Borrowed(&self.unified_ast[..]),
+        };
+        let read = self.remote_functions_read(self.txn(tid));
+        let mut graphs = self.graphs_of(&ast, [name], &read);
+        self.check_graphs(&graphs)?;
+        Ok(graphs.remove(&name).unwrap_or_default())
     }
 
     /// Update pre-computed dependency graphs for a service, drop the cached

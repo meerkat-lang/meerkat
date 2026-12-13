@@ -369,15 +369,26 @@ As built:
 - `create_service` computes its graphs from the installed declarations plus
   its own, and adds its own to `unified_ast` only on commit. A code update
   applied while it initializes cannot read the uncommitted service, and the
-  failure path's removal and its debug assertion go.
+  failure path's removal and its debug assertion go. Once its participants
+  have committed, it recomputes its graphs from the declarations installed
+  then and, if an update changed them meanwhile, statically checks its own
+  against them, publishing with no await in between. A failure discards the
+  instance and restores any service it replaced: initialization only reads
+  participants, so discarding it after their commit is as good as an abort.
+  What initialization read stays locked until then, but not what its
+  closures would read when applied, nor the types it relies on.
 - `admitted_updates: BTreeMap<(peer, request_id), Admission>` holds each
   admission as `Applying` or `Completing`. A peer repeating a request ID still
   pending is refused without touching the admission under it.
 - Reproduced through the RPC pump:
   `update_applied_during_another_keeps_its_declarations` and
   `update_applied_during_service_creation_sees_only_installed_services` fail
-  with their fixes reverted. Also `updates_from_two_peers_under_one_request_id_are_admitted_apart`
-  and `committed_update_reports_its_freed_locks_for_waking`.
+  with their fixes reverted, as do
+  `service_creation_is_refused_when_an_update_meanwhile_breaks_its_types`
+  (an update during initialization or during the commit) and
+  `service_created_during_an_update_follows_what_its_functions_read_now`.
+  Also `updates_from_two_peers_under_one_request_id_are_admitted_apart` and
+  `committed_update_reports_its_freed_locks_for_waking`.
 
 ### PR 4c: the handle and suspended execution
 

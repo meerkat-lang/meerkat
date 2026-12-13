@@ -1128,3 +1128,25 @@ async fn lock_request_run_after_its_owner_committed_takes_nothing() {
         assert!(m.txns.is_empty(), "a committed transaction's entry stayed");
     });
 }
+
+/// Maintenance times out only the held updates due by its cutoff, the
+/// instant it decided whether to take the queued events first: one whose
+/// deadline passes after that cutoff waits for the next maintenance, which
+/// takes the events queued by then first
+#[tokio::test(start_paused = true)]
+async fn maintenance_times_out_only_updates_due_by_its_cutoff() {
+    use crate::runtime::limits::FIRST_VALUE_TIMEOUT;
+    use crate::runtime::manager::TimerInstant;
+    let (mut h, s, _) = bare_node().await;
+    let missing = h.with(|m| m.interner.insert("missing"));
+    let cutoff = TimerInstant::now();
+    let mut outcome = h.with(|m| m.hold_for_first_values(vec![(s, missing)]));
+    tokio::time::advance(FIRST_VALUE_TIMEOUT).await;
+    h.with(|m| m.maintain(cutoff));
+    assert!(matches!(
+        outcome.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    h.with(|m| m.maintain(TimerInstant::now()));
+    assert!(matches!(outcome.try_recv(), Ok(Err(_))));
+}

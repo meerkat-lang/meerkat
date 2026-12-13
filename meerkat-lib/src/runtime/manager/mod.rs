@@ -2301,19 +2301,18 @@ impl Manager {
     /// its deadline has passed. This does not wait for a first value or
     /// start an RPC.
     pub fn complete_code_updates(&mut self) {
-        self.settle_code_updates(false)
+        self.settle_code_updates(None)
     }
 
     /// `complete_code_updates`, also answering each update whose deadline
-    /// has passed as committed without its first values. The runtime loop
-    /// calls it only once it has taken the events queued at the deadline,
-    /// so a value already queued then still counts
-    pub(crate) fn expire_code_updates(&mut self) {
-        self.settle_code_updates(true)
+    /// is at or before `cutoff` as committed without its first values. The
+    /// runtime loop calls it only once it has taken the events queued at
+    /// that cutoff, so a value already queued then still counts
+    pub(crate) fn expire_code_updates(&mut self, cutoff: TimerInstant) {
+        self.settle_code_updates(Some(cutoff))
     }
 
-    fn settle_code_updates(&mut self, expire: bool) {
-        let now = TimerInstant::now();
+    fn settle_code_updates(&mut self, cutoff: Option<TimerInstant>) {
         let mut admitted = std::mem::take(&mut self.admitted_updates);
         let mut finished = Vec::new();
         for (key, admission) in &admitted {
@@ -2322,7 +2321,7 @@ impl Manager {
             };
             let result = match self.first_values(defs) {
                 Ok(None) => Ok(()),
-                Ok(Some(_)) if !expire || now < *deadline => continue,
+                Ok(Some(_)) if cutoff.is_none_or(|cutoff| cutoff < *deadline) => continue,
                 Ok(Some(waiting)) => Err(self.uninitialized(waiting)),
                 Err(e) => Err(e),
             };
@@ -2377,7 +2376,7 @@ impl Manager {
                 *deadline = (*deadline).min(now);
             }
         }
-        self.expire_code_updates();
+        self.expire_code_updates(now);
     }
 
     /// Refuse every parked request: a node shutting down cannot wait for the
@@ -2887,22 +2886,21 @@ impl Manager {
             .min()
     }
 
-    /// Whether a held update's first-value deadline has passed
-    pub(crate) fn holds_expired(&self) -> bool {
-        let now = TimerInstant::now();
+    /// Whether a held update's first-value deadline is at or before `cutoff`
+    pub(crate) fn holds_expired(&self, cutoff: TimerInstant) -> bool {
         self.admitted_updates.values().any(|admission| {
-            matches!(admission.stage, AdmissionStage::Completing { deadline, .. } if deadline <= now)
+            matches!(admission.stage, AdmissionStage::Completing { deadline, .. } if deadline <= cutoff)
         })
     }
 
     /// Do the maintenance due: keepalives, and answering held updates
-    /// whose deadline has passed
-    pub(crate) fn maintain(&mut self) {
+    /// whose deadline is at or before `cutoff`
+    pub(crate) fn maintain(&mut self, cutoff: TimerInstant) {
         if TimerInstant::now() >= self.keepalive_due {
             self.keepalive_waiters();
             self.keepalive_due = TimerInstant::now() + KEEPALIVE_INTERVAL;
         }
-        self.expire_code_updates();
+        self.expire_code_updates(cutoff);
     }
 
     /// Handle a network event without yielding, returning the work it

@@ -559,8 +559,11 @@ impl State {
                 // A held update past its deadline still takes a first value
                 // already queued: one bounded pass over the events queued
                 // now, so later arrivals cannot postpone it. It ends at a
-                // stop, leaving what follows to the shutdown, as ever
-                if self.handle.with(|m| m.holds_expired()) {
+                // stop, leaving what follows to the shutdown, as ever. One
+                // cutoff decides both the pass and which updates time out:
+                // one whose deadline passes meanwhile waits for the next
+                let cutoff = TimerInstant::now();
+                if self.handle.with(|m| m.holds_expired(cutoff)) {
                     for _ in 0..self.inbox.rx.len() {
                         let Ok(event) = self.inbox.rx.try_recv() else {
                             break;
@@ -572,7 +575,7 @@ impl State {
                         }
                     }
                 }
-                self.handle.with(|m| m.maintain())
+                self.handle.with(|m| m.maintain(cutoff))
             }
             // What it changed is looked at once it settles, as after every
             // event

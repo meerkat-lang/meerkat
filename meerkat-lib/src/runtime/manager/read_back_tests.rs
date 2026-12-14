@@ -493,6 +493,29 @@ async fn read_back_memo_is_forgotten_when_the_action_returns() {
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
 }
 
+/// Each read-back into a suspended execution forgets the defs an earlier
+/// one memoised: between them, here, the caller wrote what `a.d` reads
+#[tokio::test]
+async fn repeated_read_back_sees_an_intervening_write() {
+    let (mut b, b_address) = TestNode::listening("service b { var y = 0; }").await;
+    let (mut a, a_address) = node_importing(
+        "service b { var y = 0; } service a { pub def d = b.y; }",
+        "b",
+        &b_address,
+    )
+    .await;
+    let first = remote_do(&a_address, "a", parse_action(&mut a, "assert(d == 0);"));
+    let mut body = vec![first];
+    body.extend(parse_action(&mut a, "y = 1;"));
+    body.push(remote_do(
+        &a_address,
+        "a",
+        parse_action(&mut a, "assert(d == 1);"),
+    ));
+    let stmts = vec![remote_do(&b_address, "b", body)];
+    run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
+}
+
 /// A remote def read under a transaction is computed by its owner from the
 /// transaction's view, so it reflects a write a composed action made earlier
 /// in the transaction, and the history of what it was computed from reaches

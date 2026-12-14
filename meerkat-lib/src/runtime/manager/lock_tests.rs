@@ -54,6 +54,39 @@ fn died(grant: &mut Grant) -> bool {
     matches!(outcome(grant), Some(Err(EvalError::WaitDieAbort(_))))
 }
 
+/// A waiter granted its lock and then aborted before it runs again fails
+/// with the abort, rather than taking the lock again or, here where a
+/// younger transaction has taken it meanwhile, registering a wait nothing
+/// would end
+#[tokio::test]
+async fn an_aborted_waiter_does_not_wait_again() {
+    let (mut node, s, x, _) = node().await;
+    node.run(move |mut h| async move {
+        let [holder, waiter, next] = [aged(10), aged(1), aged(11)];
+        let mut other = h.fork();
+        let _executions = other.with(|m| {
+            let guards = enter(m, &[&holder, &waiter, &next]);
+            m.lock(&holder, Want::Write(s, x, false)).unwrap();
+            guards
+        });
+        let mut writing = Box::pin(h.locking(|m| m.begin_write(s, x, &waiter)));
+        assert!(futures::poll!(writing.as_mut()).is_pending());
+        other.with(|m| {
+            m.release_all_locks(&holder);
+            assert!(m.abort_txn(&waiter).is_none());
+            m.lock(&next, Want::Write(s, x, false)).unwrap();
+        });
+        assert!(
+            matches!(
+                futures::poll!(writing.as_mut()),
+                std::task::Poll::Ready(Err(EvalError::RunningTransaction(_)))
+            ),
+            "an aborted execution must fail instead of registering another wait"
+        );
+    })
+    .await;
+}
+
 /// The statements of `source`, an action body
 fn stmts(node: &mut TestNode, source: &str) -> Vec<ActionStmt> {
     node.with(|m| {

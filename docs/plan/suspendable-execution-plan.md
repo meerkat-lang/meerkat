@@ -775,9 +775,14 @@ As built:
 - Read-backs are served: the dispatcher's rejection arms,
   `read_back_error`, `refused_request_error`, `is_txn_executing` and
   `TxnEntry::is_executing` go, leaving `start_request`'s refusal of
-  committing or aborted transactions. `finish_remote_action` clears the
-  memoised defs again when the action returns, since a read-back during it
-  may have memoised a def from a value the action then wrote.
+  committing or aborted transactions. Memoised defs are forgotten whenever
+  a request joins the transaction (`enter_txn`), not only from idle, and
+  again when a composed action returns (`finish_remote_action`): a
+  read-back may follow, or be followed by, a write its caller made to what
+  an earlier read-back computed a def from.
+- `Manager::lock` refuses an aborted transaction before acquiring or
+  waiting, so a waiter granted its lock and aborted before it runs again
+  fails rather than registering a wait its abort can no longer end.
 - A participant request that fails (`ManagerHandle::finish_participant`,
   shared by reads, actions and lock requests) fails its transaction
   (`fail_txn`) only when it was the transaction's only execution here. One
@@ -804,7 +809,10 @@ As built:
   `def_over_the_reader_is_served_as_a_read_back` (a read-back sees the
   reader's buffered write), `read_back_write_survives_a_later_lock_wait`
   (the callback's increment commits once), and
-  `failed_read_back_keeps_its_cause_and_cleans_up`.
+  `failed_read_back_keeps_its_cause_and_cleans_up`,
+  `read_back_memo_is_forgotten_when_the_action_returns` and
+  `repeated_read_back_sees_an_intervening_write`;
+  `an_aborted_waiter_does_not_wait_again` covers the abort after a grant.
   `suspended_action_test.rs` replaces `parked_replay_test.rs`: composed
   actions before a lock wait run once, successive actions keep earlier
   writes, and an abort ends a waiting action and reaches its participants.

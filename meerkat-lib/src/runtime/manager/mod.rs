@@ -3708,9 +3708,12 @@ impl Manager {
 
     /// Take the lock `tid` wants, recorded in its entry, or register to wait
     /// for it, in the same step so that no release falls between them. A
-    /// grant can make a younger waiter of the service die (`wake`). Past the
-    /// shutdown deadline, nothing would grant a wait, so it is refused
+    /// grant can make a younger waiter of the service die (`wake`). An
+    /// aborted transaction takes and waits for nothing: its abort has failed
+    /// its waits already, and nothing would end a new one. Past the shutdown
+    /// deadline, nothing would grant a wait either, so it is refused
     pub(crate) fn lock(&mut self, tid: &TxnId, want: Want) -> Result<(), Blocked> {
+        self.check_txn(tid)?;
         let key = match self.try_acquire(tid, want)? {
             Acquire::Held => {
                 self.wake(&self.service_net_id_for_name(want.service()));
@@ -3919,18 +3922,17 @@ impl Manager {
     /// Enter an execution scope for `tid`, creating an `Active` entry in `txns`
     /// if absent and incrementing `active_execs`.
     ///
-    /// Participant state forgets its computed defs (§3c of task 12) when
-    /// entering from idle (`active_execs == 0`): while it waited here, the
-    /// transaction may have written their inputs on other nodes, and only this
-    /// event reaches the participant.
+    /// The entry forgets its computed defs (§3c of task 12): since they were
+    /// computed, the transaction may have written their inputs on other
+    /// nodes, and only this event reaches here. That holds for an idle
+    /// participant, and as much for a read-back into an execution suspended
+    /// here, which may follow a write its caller made after an earlier one.
     pub(crate) fn enter_txn(&mut self, tid: &TxnId) -> TxnExecution {
         let entry = self
             .txns
             .entry(tid.clone())
             .or_insert_with(|| TxnEntry::new(Transaction::new(tid.clone())));
-        if entry.active_execs() == 0 {
-            entry.txn.computed.clear();
-        }
+        entry.txn.computed.clear();
         entry.enter()
     }
 

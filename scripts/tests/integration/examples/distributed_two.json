@@ -4,7 +4,7 @@
       "alias": "remote",
       "type": "server",
       "file": "meerkat/tests/distributed_two/s2.mkt",
-      "port": 9510
+      "port": 9540
     },
     {
       "alias": "client",

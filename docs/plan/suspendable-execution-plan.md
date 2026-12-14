@@ -786,6 +786,11 @@ As built:
   computed, here or through a read-back from another node, is a cycle,
   which a transaction's own write of a function value can make across
   nodes; checking only the execution's frames let it recurse between them.
+- Shutdown bounds the commands it lets finish by `REPLY_TIMEOUT`, as it
+  bounds the peer drain: a command can now wait indefinitely for a lock,
+  such as one a participant holds whose originator never decides, so past
+  that deadline its waits end with an error and later ones are refused.
+  The originator's old bounded retry used to end such a wait.
 - `execute_transaction` passes every failure, including one from its
   commit's lock step, through `finish_txn`, so a doomed attempt is never
   retried.
@@ -836,8 +841,9 @@ As built:
   `closing_lock_admission_ends_a_waiting_lock_request`,
   `an_originators_abort_ends_nested_waits` and
   `a_service_lock_dies_behind_any_older_member_holder` the review's other
-  findings, and `cross_node_def_cycle_is_reported` a cycle through a
-  read-back.
+  findings, `cross_node_def_cycle_is_reported` a cycle through a
+  read-back, and `shutdown_ends_a_command_waiting_for_a_lock` the bounded
+  command phase.
   `suspended_action_test.rs` replaces `parked_replay_test.rs`: composed
   actions before a lock wait run once, successive actions keep earlier
   writes, and an abort ends a waiting action and reaches its participants.

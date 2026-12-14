@@ -7,6 +7,9 @@
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Value};
 use meerkat_lib::runtime::testing::TestNode;
 use meerkat_lib::runtime::txn::TxnId;
+use meerkat_lib::runtime::Manager;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 const PROGRAM: &str = "
@@ -53,20 +56,41 @@ async fn test_older_originator_waits_for_a_younger_holder() {
         },
     };
 
-    let started = Instant::now();
-    let result = m
-        .run(move |mut h| async move {
-            let mut holder = h.fork();
-            let release = async move {
+    let run = m.run(move |mut h| async move {
+        let mut holder = h.fork();
+        let released = Rc::new(Cell::new(None));
+        let release = {
+            let released = released.clone();
+            async move {
+                // Held from when the originator waits for it
+                let waiting =
+                    |m: &Manager| m.txns.keys().any(|t| *t != younger && m.waits_for_lock(t));
+                while !holder.with(|m| waiting(m)) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
                 tokio::time::sleep(HELD).await;
+                released.set(Some(Instant::now()));
                 holder.abort_participant(&younger).await;
-            };
-            let stmts = [read];
-            tokio::join!(h.execute_action(q, &stmts), release).0
-        })
-        .await;
+            }
+        };
+        let stmts = [read];
+        let action = async {
+            let result = h.execute_action(q, &stmts).await;
+            let finished = Instant::now();
+            (result, finished)
+        };
+        let ((result, finished), ()) = tokio::join!(action, release);
+        (result, finished, released.get())
+    });
+    let (result, finished, released) = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .expect("the originator never waited for the lock");
     result.expect("the older originator waits for the lock instead of giving up");
-    assert!(started.elapsed() >= HELD);
+    let released = released.expect("the holder released its lock");
+    assert!(
+        finished >= released,
+        "the originator finished before the holder released its lock"
+    );
     assert_eq!(m.stored_value(q, w), Value::Int { val: 1 });
 }
 

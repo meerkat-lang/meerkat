@@ -321,8 +321,16 @@ async fn test_participant_reports_a_failed_commit_forward_and_still_propagates()
         biased;
         c = m.run(move |mut h| async move {
             let mut waiting = h.fork();
+            let watched = reader.clone();
             let read = async move { waiting.remote_read_participant(mid, mv, reader).await };
-            tokio::join!(h.commit_participant(&tid, &clock), read)
+            // The read waits for the lock before the commit releases it
+            let commit = async {
+                while !h.with(|m| m.waits_for_lock(&watched)) {
+                    tokio::task::yield_now().await;
+                }
+                h.commit_participant(&tid, &clock).await
+            };
+            tokio::join!(commit, read)
         }) => c,
         _ = refuse_commits(&mut rc_net, REASON, &got_commit, &[]) => {
             unreachable!("the stand-in for rc runs forever")

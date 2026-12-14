@@ -1205,6 +1205,38 @@ async fn shutdown_drains_participants_then_closes_the_network() {
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
+// A running command waiting for a lock that is never released, as a
+// participant's whose originator never decides, does not keep shutdown from
+// finishing: past the commands' deadline its wait ends with an error.
+#[tokio::test]
+async fn shutdown_ends_a_command_waiting_for_a_lock() {
+    let mut runtime = runtime().await;
+    let [s, x] = runtime.with(|m| ["s", "x"].map(|n| m.interner.insert(n)));
+    let holder = TxnId {
+        timestamp: u128::MAX,
+        node_id: 1,
+        iteration: 0,
+    };
+    runtime.with(|m| {
+        let _execution = m.enter_txn(&holder);
+        m.lock(&holder, Want::Write(s, x, false)).unwrap();
+    });
+    let handle = runtime.handle();
+    let read = Command::Statements {
+        service: s,
+        statements: vec![ActionStmt::Expr(Expr::Variable { name: x })],
+    };
+    let reply = handle.submit(1, read).unwrap();
+    handle.stop().unwrap();
+    tokio::time::pause();
+    let mut run = Box::pin(runtime.run());
+    while futures::poll!(run.as_mut()).is_pending() {
+        tokio::time::advance(REPLY_TIMEOUT).await;
+    }
+    tokio::time::resume();
+    assert!(reply.await.unwrap().is_err());
+}
+
 // A request still waiting for its lock when shutdown gives up waiting is
 // refused rather than left to time out at its originator.
 #[tokio::test]

@@ -405,8 +405,9 @@ impl Runtime {
 
     /// Serve until a stop command, then shut down. The shutdown starts no
     /// command: each one still queued, or arriving, is rejected. Commands
-    /// already running finish first, with the requests they need served.
-    /// Then session outputs close, and work owed to peers drains for up to
+    /// already running finish first, with the requests they need served, for
+    /// up to `REPLY_TIMEOUT`: past it, their waits for replies and locks end
+    /// with an error, as later ones do at once. Then session outputs close, and work owed to peers drains for up to
     /// `REPLY_TIMEOUT`: their requests running, participant transactions
     /// awaiting their originators' decisions, requests waiting for their
     /// locks, and held code updates. A request that would start new work
@@ -810,8 +811,24 @@ impl State {
     /// The shutdown `Runtime::run` describes
     async fn shutdown(&mut self) {
         self.stop();
+        // A command still waiting at the deadline, perhaps for a lock a
+        // participant holds whose originator never decides, has its waits
+        // ended and any later ones refused, so it finishes with an error
+        let deadline = TimerInstant::now() + REPLY_TIMEOUT;
+        let mut waiting = true;
         while self.commands > 0 {
-            let event = self.next().await;
+            let event = tokio::select! {
+                biased;
+                () = sleep_until(deadline), if waiting => {
+                    waiting = false;
+                    self.handle.with(|m| {
+                        m.shutdown_deadline = Some(deadline);
+                        m.stop_waiting();
+                    });
+                    continue;
+                }
+                event = self.next() => event,
+            };
             self.handle(event);
         }
         self.sessions.clear();

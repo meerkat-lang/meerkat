@@ -1406,6 +1406,9 @@ async fn idle_participant_wait_preserves_prior_work() {
     manager.with(|m| {
         assert!(m.services[&s].vars[&x].lock.is_held_by(&tid));
         assert_eq!(m.services[&held].service_lock.as_ref(), Some(&tid));
+        // What the waiting request took before it waited stays held
+        assert_eq!(m.services[&fresh].service_lock.as_ref(), Some(&tid));
+        assert!(m.services[&s].vars[&z].lock.is_held_by(&tid));
         assert!(m.services[&s].vars[&y].lock.is_held_by(&foreign));
         let pending = m.txn(&tid);
         assert!(pending.locked.is_superset(&prior_locked));

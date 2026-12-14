@@ -16,12 +16,9 @@ use meerkat_lib::net::{
     Address, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, ServiceNetId,
 };
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Stmt, Value};
-use meerkat_lib::runtime::manager::ParkedRequest;
 use meerkat_lib::runtime::parser::parse_string;
 use meerkat_lib::runtime::testing::{listening, TestNode};
-use meerkat_lib::runtime::txn::{
-    BufferedWrite, Transaction, TxnEntry, TxnId, VClock, VarLock, WaitKey,
-};
+use meerkat_lib::runtime::txn::{BufferedWrite, Transaction, TxnEntry, TxnId, VClock, VarLock};
 use meerkat_lib::runtime::{Manager, Symbol};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -303,33 +300,38 @@ async fn failed_read_only_commit_keeps_the_previous_binding_and_history() {
 /// still propagates and still frees its locks.
 ///
 /// The two outcomes are independent: the caller must report the error *and*
-/// wake whatever was parked on the freed locks, which it finds in the deferred
-/// queue rather than in the error path's return value.
+/// grant what waits for the freed locks, here a read older than the
+/// committing transaction, which then reads the committed value.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_participant_reports_a_failed_commit_forward_and_still_propagates() {
     let (mut rc_net, rc_addr) = listening().await;
     let mut m = middle_node(&mut rc_net, &rc_addr).await;
 
     let mid = m.sym("mid");
-    let (tid, key, mv) = m.with(|m| {
-        let (tid, (sid, mv)) = hold_participant_txn(m, &[&rc_addr]);
-        let key = WaitKey::Member(sid, mv);
-        let waiter = ParkedRequest::Lookup {
-            request_id: 1,
-            reply_to: String::new(),
-            service: mid,
-            member: mv,
-            tid: TxnId::new(m.node_id),
-        };
-        m.park_request_key(key.clone(), waiter);
-        (tid, key, mv)
-    });
+    let (tid, (_, mv)) = m.with(|m| hold_participant_txn(m, &[&rc_addr]));
+    let older = TxnId {
+        timestamp: 0,
+        ..tid.clone()
+    };
 
     let clock = HashMap::from([((mid, mv), 1)]);
     let got_commit = Cell::new(false);
-    let committed = tokio::select! {
+    let reader = older.clone();
+    let (committed, read) = tokio::select! {
         biased;
-        c = m.commit_participant(&tid, &clock) => c,
+        c = m.run(move |mut h| async move {
+            let mut waiting = h.fork();
+            let watched = reader.clone();
+            let read = async move { waiting.remote_read_participant(mid, mv, reader).await };
+            // The read waits for the lock before the commit releases it
+            let commit = async {
+                while !h.with(|m| m.waits_for_lock(&watched)) {
+                    tokio::task::yield_now().await;
+                }
+                h.commit_participant(&tid, &clock).await
+            };
+            tokio::join!(commit, read)
+        }) => c,
         _ = refuse_commits(&mut rc_net, REASON, &got_commit, &[]) => {
             unreachable!("the stand-in for rc runs forever")
         }
@@ -340,12 +342,9 @@ async fn test_participant_reports_a_failed_commit_forward_and_still_propagates()
         err.to_string().contains(REASON),
         "the reason must survive the hop, got: {err}"
     );
-    // Before `await_gc_update`: serving wakes what is parked on the freed
-    // keys, and takes them
-    assert!(
-        m.with(|m| m.take_freed_awaiting_wake()).contains(&key),
-        "the freed lock must be reported so what is parked on it gets woken"
-    );
+    let (value, _, _) = read.expect("the freed lock must be granted to what waits for it");
+    assert_eq!(value, Value::Int { val: 1 });
+    m.abort_participant(&older).await;
     await_gc_update(&mut m, &mut rc_net).await;
     m.with(assert_committed_locally);
 }

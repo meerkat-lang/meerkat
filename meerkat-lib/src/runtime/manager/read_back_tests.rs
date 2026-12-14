@@ -1,5 +1,6 @@
 //! Real managers and real TCP dispatch, including recursive abort forwarding.
 use super::*;
+use crate::net::ast::NetValue;
 use crate::net::network_layer::NetworkLayer;
 use crate::net::{ClockEntry, NetworkCommand, NetworkReply};
 use crate::runtime::driver::Runtime;
@@ -140,6 +141,13 @@ async fn test_node(name: &str) -> (TestNode, Address) {
     TestNode::listening(&format!("service {name} {{ var x = 0; var y = 0; }}")).await
 }
 
+/// Whether an execution of `tid` is running on `m`
+fn executing(m: &Manager, tid: &TxnId) -> bool {
+    m.txns
+        .get(tid)
+        .is_some_and(|entry| entry.active_execs() > 0)
+}
+
 /// `x = n`, for `x` the symbol `x`
 fn assign(x: Symbol, n: i32) -> ActionStmt {
     ActionStmt::Assign {
@@ -204,6 +212,31 @@ impl Cluster {
         }
     }
 
+    /// Every node settles with no transaction or lock left, and with `x`
+    /// committed as `10` on the peers at `written`, and nothing else written
+    async fn assert_committed(&mut self, written: &[usize]) {
+        settle_txns(
+            std::iter::once(&mut self.origin)
+                .chain(&mut self.peers)
+                .collect(),
+        )
+        .await;
+        let nodes = std::iter::once((None, &mut self.origin))
+            .chain(self.peers.iter_mut().enumerate().map(|(i, p)| (Some(i), p)));
+        for (index, node) in nodes {
+            node.with(|m| {
+                let s = *m.services.keys().next().unwrap();
+                let x = m.interner.insert("x");
+                for (member, value) in &m.services[&s].vars {
+                    assert!(matches!(value.lock, VarLock::Unlocked), "lock leaked");
+                    let wrote = *member == x && index.is_some_and(|i| written.contains(&i));
+                    let expected = if wrote { 10 } else { 0 };
+                    assert_eq!(value.value, Value::Int { val: expected }, "{index:?}");
+                }
+            });
+        }
+    }
+
     async fn assert_clean(&mut self) {
         settle_txns(
             std::iter::once(&mut self.origin)
@@ -234,6 +267,10 @@ impl Cluster {
     }
 }
 
+/// Read-backs along cycles of participants are served and commit: `a` calls
+/// `b`, which calls back into `a` while `a` waits for it, directly, through
+/// `c`, after an earlier read of `a`, or with `d` joining on two paths. The
+/// commit's cycles are broken by Option A (#302)
 #[tokio::test]
 async fn real_network_readback_cycles() {
     // All statements are encoded at the origin and decoded by each actual node.
@@ -264,19 +301,93 @@ async fn real_network_readback_cycles() {
             stmts.push(c.call(1, vec![read]));
         }
         stmts.push(call);
-        let start = std::time::Instant::now();
-        let error = c.run(&stmts).await.unwrap_err();
-        assert!(
-            matches!(error, EvalError::RunningTransaction(_)),
-            "{shape}: {error}"
-        );
-        assert!(
-            error.to_string().contains("read-back"),
-            "original diagnostic lost: {error}"
-        );
-        eprintln!("{shape}: {:?}: {error}", start.elapsed());
-        c.assert_clean().await;
+        c.run(&stmts)
+            .await
+            .unwrap_or_else(|e| panic!("{shape}: {e}"));
+        let written: &[usize] = if shape == "forwarded" {
+            &[0, 1, 3]
+        } else {
+            &[0, 1]
+        };
+        c.assert_committed(written).await;
     }
+}
+
+/// A callback that fails inside a read-back leaves the outer execution's
+/// transaction to it: the failure's own cause reaches the originator, rather
+/// than an abort the failure caused, and every node cleans up
+#[tokio::test]
+async fn failed_read_back_keeps_its_cause_and_cleans_up() {
+    let mut c = Cluster::new().await;
+    let write = c.write(10);
+    let fail = ActionStmt::Assert(
+        Expr::Literal {
+            val: Value::Bool { val: false },
+        },
+        "intentional failure".into(),
+    );
+    let back = c.call(0, vec![write.clone(), fail]);
+    let stmts = vec![c.call(0, vec![write, c.call(1, vec![back])])];
+    let error = c.run(&stmts).await.unwrap_err();
+    assert!(
+        error.to_string().contains("intentional failure"),
+        "the callback's cause was lost: {error}"
+    );
+    c.assert_clean().await;
+}
+
+/// `a` calls `b`, which writes back into `a` with `x = x + 1`; `a` then
+/// waits for a lock a younger transaction holds. When that holder aborts,
+/// `a` resumes after the callback rather than running it again: the
+/// callback's write survives, and its effect commits exactly once
+#[tokio::test]
+async fn read_back_write_survives_a_later_lock_wait() {
+    let (mut a, a_address) = test_node("a").await;
+    let (mut b, b_address) = test_node("b").await;
+    let [a_svc, x, y] = a.syms(["a", "x", "y"]);
+    let younger = TxnId {
+        timestamp: u128::MAX,
+        node_id: 1,
+        iteration: 0,
+    };
+    a.execute_action_participant(a_svc, &[assign(y, 5)], &[], younger.clone())
+        .await
+        .unwrap();
+    let increment = ActionStmt::Assign {
+        name: x,
+        expr: Expr::Binop {
+            op: crate::ast::BinOp::Add,
+            expr1: Box::new(Expr::Variable { name: x }),
+            expr2: Box::new(Expr::Literal {
+                val: Value::Int { val: 1 },
+            }),
+        },
+    };
+    let back = remote_do(&a_address, "a", vec![increment]);
+    let stmts = vec![remote_do(&b_address, "b", vec![back]), assign(y, 1)];
+    let run = a.run(move |mut h| async move {
+        let mut other = h.fork();
+        let release = async move {
+            let waiting = |m: &Manager| m.txns.keys().any(|t| *t != younger && m.waits_for_lock(t));
+            while !other.with(|m| waiting(m)) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            other.abort_participant(&younger).await;
+        };
+        tokio::join!(h.execute_action(a_svc, &stmts), release).0
+    });
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            result = run => result,
+            () = b.serve() => unreachable!(),
+        }
+    })
+    .await
+    .expect("the transaction did not finish");
+    result.unwrap();
+    settle_txns(vec![&mut a, &mut b]).await;
+    assert_eq!(a.stored_value(a_svc, x), Value::Int { val: 1 });
+    assert_eq!(a.stored_value(a_svc, y), Value::Int { val: 1 });
 }
 
 /// Run `stmts` on `origin` in one transaction while `peers` serve
@@ -334,10 +445,11 @@ fn parse_action(node: &mut TestNode, body: &str) -> Vec<ActionStmt> {
 }
 
 /// With compute-on-read, reading a peer's def over a member of the reader is
-/// a read-back into the reader's running transaction: it fails promptly with
-/// the named error, and both nodes clean up
+/// a read-back into the reader's suspended transaction: it is served, and
+/// sees the reader's buffered write. The transaction then commits across the
+/// cycle it made, and both nodes clean up
 #[tokio::test]
-async fn def_over_the_reader_is_rejected_as_a_read_back() {
+async fn def_over_the_reader_is_served_as_a_read_back() {
     let (mut a, a_address) = TestNode::listening("service a { var x = 0; }").await;
     let (mut b, b_address) = node_importing(
         "service a { var x = 0; } service e { pub def d = a.x + 1; }",
@@ -346,16 +458,12 @@ async fn def_over_the_reader_is_rejected_as_a_read_back() {
     )
     .await;
     a.import("e", &b_address);
-    let stmts = parse_action(&mut a, "assert(e.d == 1);");
-    let error = run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap_err();
-    assert!(
-        matches!(&error, EvalError::RunningTransaction(m) if m.contains("read-back")),
-        "{error}"
-    );
+    let stmts = parse_action(&mut a, "x = 5; assert(e.d == 6);");
+    run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
     settle_txns(vec![&mut a, &mut b]).await;
     let [a_svc, x] = a.syms(["a", "x"]);
     a.with(|a| {
-        assert!(a.txns.is_empty());
+        assert_eq!(a.services[&a_svc].vars[&x].value, Value::Int { val: 5 });
         assert!(matches!(
             a.services[&a_svc].vars[&x].lock,
             VarLock::Unlocked
@@ -363,6 +471,70 @@ async fn def_over_the_reader_is_rejected_as_a_read_back() {
     });
     let write = parse_action(&mut a, "x = 1;");
     run_with(&mut a, "a", &write, [&mut b]).await.unwrap();
+}
+
+/// A def a read-back memoises while a composed action runs is forgotten when
+/// the action returns: the action may write what the def was computed from
+/// after the read-back, as `b` writes `y` here after `a` computed `d = b.y`
+#[tokio::test]
+async fn read_back_memo_is_forgotten_when_the_action_returns() {
+    let (mut b, b_address) = TestNode::listening("service b { var y = 0; }").await;
+    let (mut a, a_address) = node_importing(
+        "service b { var y = 0; } service a { pub def d = b.y; }",
+        "b",
+        &b_address,
+    )
+    .await;
+    let back = remote_do(&a_address, "a", parse_action(&mut a, "assert(d == 0);"));
+    let mut body = vec![back];
+    body.extend(parse_action(&mut a, "y = 1;"));
+    let mut stmts = vec![remote_do(&b_address, "b", body)];
+    stmts.extend(parse_action(&mut a, "assert(d == 1);"));
+    run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
+}
+
+/// Each read-back into a suspended execution forgets the defs an earlier
+/// one memoised: between them, here, the caller wrote what `a.d` reads
+#[tokio::test]
+async fn repeated_read_back_sees_an_intervening_write() {
+    let (mut b, b_address) = TestNode::listening("service b { var y = 0; }").await;
+    let (mut a, a_address) = node_importing(
+        "service b { var y = 0; } service a { pub def d = b.y; }",
+        "b",
+        &b_address,
+    )
+    .await;
+    let first = remote_do(&a_address, "a", parse_action(&mut a, "assert(d == 0);"));
+    let mut body = vec![first];
+    body.extend(parse_action(&mut a, "y = 1;"));
+    body.push(remote_do(
+        &a_address,
+        "a",
+        parse_action(&mut a, "assert(d == 1);"),
+    ));
+    let stmts = vec![remote_do(&b_address, "b", body)];
+    run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
+}
+
+/// A def cycle across nodes, which only a transaction's own write can make,
+/// is reported as one rather than recursing: `a.x` calls `a.f`, which the
+/// transaction set to read `b.y`, which `b` computes from `a.x`. The
+/// read-back of `a.x` finds it being computed under the transaction
+#[tokio::test]
+async fn cross_node_def_cycle_is_reported() {
+    let (mut a, a_address) =
+        TestNode::listening("service a { var f = fn (n: int) => n; pub def x = f(0); }").await;
+    let (mut b, b_address) = node_importing(
+        "service a { var f = fn (n: int) => n; pub def x = f(0); } service b { pub def y = a.x; }",
+        "a",
+        &a_address,
+    )
+    .await;
+    a.import("b", &b_address);
+    let stmts = parse_action(&mut a, "f = fn (n: int) => b.y; assert(x == 0);");
+    let error = run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap_err();
+    assert!(error.to_string().contains("Cyclic definition"), "{error}");
+    settle_txns(vec![&mut a, &mut b]).await;
 }
 
 /// A remote def read under a transaction is computed by its owner from the
@@ -813,7 +985,7 @@ async fn outer_request_resumes_while_a_nested_request_still_waits() {
             m.pending_replies.contains_key(&inner_id),
             "the nested request no longer waits"
         );
-        assert!(m.is_txn_executing(&txn_id));
+        assert!(executing(m, &txn_id));
     });
     let inner_reply = MeerkatMessage::LockResponse {
         request_id: inner_id,
@@ -823,7 +995,7 @@ async fn outer_request_resumes_while_a_nested_request_still_waits() {
     };
     queue.send(reply_event(inner_reply)).unwrap();
     settle(&mut node, |m| {
-        m.pending_replies.is_empty() && !m.is_txn_executing(&txn_id)
+        m.pending_replies.is_empty() && !executing(m, &txn_id)
     })
     .await;
     assert!(
@@ -931,7 +1103,7 @@ fn registration_lifecycle() {
     let tid = TxnId::new(1);
     let execution = manager.enter_txn(&tid);
     assert_eq!(manager.txns[&tid].active_execs(), 1);
-    assert!(manager.is_txn_executing(&tid));
+    assert!(executing(&manager, &tid));
     {
         let execution = manager.enter_txn(&tid);
         assert_eq!(manager.txns[&tid].active_execs(), 2);
@@ -942,19 +1114,23 @@ fn registration_lifecycle() {
         drop(execution);
     }
     assert_eq!(manager.txns[&tid].active_execs(), 1);
-    assert!(manager.is_txn_executing(&tid));
+    assert!(executing(&manager, &tid));
     assert!(manager.finish_txn(&tid, Ok(())).is_err());
     manager.leave_and_remove_txn(&tid, execution);
     assert!(!manager.txns.contains_key(&tid));
-    assert!(!manager.is_txn_executing(&tid));
+    assert!(!executing(&manager, &tid));
     let execution = manager.enter_txn(&tid);
     assert!(manager.finish_txn(&tid, Ok(())).is_ok());
     manager.leave_and_remove_txn(&tid, execution);
 }
 
+/// A nested lock request that dies leaves its transaction to the outer
+/// execution, whose outcome the failure reaches through its reply: the
+/// entry stays active, with every reservation it held, and what the request
+/// took is released with the rest when the transaction ends
 #[tokio::test]
 async fn failed_nested_lock_request_preserves_outer_reservations() {
-    for wait in [true, false] {
+    {
         for (outer_reads, nested_writes) in
             [(true, true), (true, false), (false, true), (false, false)]
         {
@@ -981,22 +1157,18 @@ async fn failed_nested_lock_request_preserves_outer_reservations() {
                 node.syms(["s", "x", "y", "z", "prior", "held", "freshlock"]);
             let tid = node.with(|m| TxnId::new(m.node_id));
             let foreign = TxnId {
-                timestamp: if wait { u128::MAX } else { 0 },
+                timestamp: 0,
                 node_id: 1,
                 iteration: 0,
             };
             let execution = node.with(|m| {
                 let execution = m.enter_txn(&tid);
                 if outer_reads {
-                    m.acquire_read_lock(s, x, &tid).unwrap();
+                    m.lock(&tid, Want::Read(s, x)).unwrap();
                 } else {
-                    m.acquire_write_lock(s, x, &tid, false).unwrap();
+                    m.lock(&tid, Want::Write(s, x, false)).unwrap();
                 }
-                let s_id = m.service_net_id_for_name(s);
-                m.txn_mut(&tid).locked.insert((s_id, x));
-                m.acquire_service_lock(held, &tid).unwrap();
-                let held_id = m.service_net_id_for_name(held);
-                m.txn_mut(&tid).service_locked.insert(held_id);
+                m.lock(&tid, Want::Service(held)).unwrap();
                 m.acquire_write_lock(s, y, &foreign, false).unwrap();
                 execution
             });
@@ -1032,14 +1204,10 @@ async fn failed_nested_lock_request_preserves_outer_reservations() {
                     ]),
                 )
                 .await;
-            if wait {
-                assert!(matches!(result, Err(EvalError::WaitOn(_))), "{result:?}");
-            } else {
-                assert!(
-                    matches!(result, Err(EvalError::WaitDieAbort(_))),
-                    "{result:?}"
-                );
-            }
+            assert!(
+                matches!(result, Err(EvalError::WaitDieAbort(_))),
+                "{result:?}"
+            );
             node.with(|m| {
                 if outer_reads && !nested_writes {
                     assert!(matches!(&m.services[&s].vars[&x].lock,
@@ -1054,29 +1222,32 @@ async fn failed_nested_lock_request_preserves_outer_reservations() {
                 assert!(matches!(&m.services[&s].vars[&prior].lock,
                     VarLock::WriteLocked(owner) if owner == &tid));
                 assert_eq!(m.services[&held].service_lock.as_ref(), Some(&tid));
-                assert!(m.services[&fresh].service_lock.is_none());
-                assert!(matches!(m.services[&s].vars[&z].lock, VarLock::Unlocked));
                 assert!(matches!(&m.services[&s].vars[&y].lock,
                     VarLock::WriteLocked(owner) if owner == &foreign));
+                assert_eq!(m.txns[&tid].state, TxnState::Active);
                 assert_eq!(m.txns[&tid].active_execs(), 1);
-                assert!(m.is_txn_executing(&tid));
+                assert!(executing(m, &tid));
                 m.finish_txn(&tid, Ok(())).unwrap();
                 m.release_all_locks(&tid);
                 m.leave_and_remove_txn(&tid, execution);
                 assert!(!m.txns.contains_key(&tid));
-                assert!(!m.is_txn_executing(&tid));
-                for member in [x, prior] {
+                assert!(!executing(m, &tid));
+                for member in [x, prior, z] {
                     assert!(matches!(
                         m.services[&s].vars[&member].lock,
                         VarLock::Unlocked
                     ));
                 }
                 assert!(m.services[&held].service_lock.is_none());
+                assert!(m.services[&fresh].service_lock.is_none());
             });
         }
     }
 }
 
+/// While one of a transaction's lock requests waits, another for the same
+/// transaction, arriving from the network, is served; the first completes
+/// once the lock it waits for is released
 #[tokio::test]
 async fn nested_wait_allows_later_network_lock_request() {
     let (mut node, address) = test_node("s").await;
@@ -1090,7 +1261,8 @@ async fn nested_wait_allows_later_network_lock_request() {
     };
     let execution = node.with(|m| {
         let execution = m.enter_txn(&tid);
-        m.acquire_write_lock(s, x, &foreign, false).unwrap();
+        let _foreign = m.enter_txn(&foreign);
+        m.lock(&foreign, Want::Write(s, x, false)).unwrap();
         execution
     });
     let group = |member: &str| {
@@ -1103,14 +1275,19 @@ async fn nested_wait_allows_later_network_lock_request() {
             },
         )])
     };
-    assert!(matches!(
-        node.handle_lock_request(tid.clone(), group("x")).await,
-        Err(EvalError::WaitOn(_))
-    ));
+    let waiting = {
+        let tid = tid.clone();
+        let group = group("x");
+        spawn(&mut node, move |mut h| async move {
+            h.handle_lock_request(tid, group).await
+        })
+        .await
+    };
+    settle(&mut node, |m| m.waits_for_lock(&tid)).await;
     assert!(!node.with(|m| m.refuses_work(&tid)));
 
     // Exercise the dispatcher, whose abort guard is bypassed by direct calls
-    // to handle_lock_request (including parked-request retries).
+    // to handle_lock_request
     send(
         &mut peer,
         &address.0,
@@ -1141,20 +1318,30 @@ async fn nested_wait_allows_later_network_lock_request() {
     );
     node.with(|m| {
         assert!(m.services[&s].vars[&y].lock.is_held_by(&tid));
-        assert_eq!(m.txns[&tid].active_execs(), 1);
+        assert_eq!(m.txns[&tid].active_execs(), 2);
         assert!(m
             .txn(&tid)
             .locked
             .contains(&(m.service_net_id_for_name(s), y)));
+        m.release_all_locks(&foreign);
+        m.txns.remove(&foreign);
+    });
+    serving(&mut node, waiting).await.unwrap().unwrap();
+    node.with(|m| {
+        assert!(m.services[&s].vars[&x].lock.is_held_by(&tid));
+        assert_eq!(m.txns[&tid].active_execs(), 1);
         m.finish_txn(&tid, Ok(())).unwrap();
         m.release_all_locks(&tid);
         m.leave_and_remove_txn(&tid, execution);
         assert!(!m.txns.contains_key(&tid));
-        assert!(!m.is_txn_executing(&tid));
+        assert!(!executing(m, &tid));
         assert!(matches!(m.services[&s].vars[&y].lock, VarLock::Unlocked));
     });
 }
 
+/// A lock request that waits at an idle participant keeps the work the
+/// transaction did there before, and what it took itself, until an abort
+/// ends the wait and releases all of it
 #[tokio::test]
 async fn idle_participant_wait_preserves_prior_work() {
     let mut manager = TestNode::new(
@@ -1175,10 +1362,8 @@ async fn idle_participant_wait_preserves_prior_work() {
         .unwrap();
     let (prior_locked, prior_service_locked, prior_participants, prior_written, prior_read_cache) =
         manager.with(|m| {
-            m.acquire_service_lock(held, &tid).unwrap();
-            let held_id = m.service_net_id_for_name(held);
+            m.lock(&tid, Want::Service(held)).unwrap();
             let pending = m.txn_mut(&tid);
-            pending.service_locked.insert(held_id);
             // A previous composed operation owns these participants; waiting
             // locally must not abort them or discard their buffered work.
             pending.participants.insert(Address::new("remote:1234"));
@@ -1192,101 +1377,61 @@ async fn idle_participant_wait_preserves_prior_work() {
             m.acquire_write_lock(s, y, &foreign, false).unwrap();
             prior
         });
-    let result = manager
-        .handle_lock_request(
-            tid.clone(),
-            HashMap::from([
-                (
-                    "freshlock".into(),
-                    LockGroup {
-                        service_level_lock: true,
-                        reads: HashSet::new(),
-                        writes: HashSet::new(),
-                    },
-                ),
-                (
-                    "s".into(),
-                    LockGroup {
-                        service_level_lock: false,
-                        reads: HashSet::from(["z".into()]),
-                        writes: HashSet::new(),
-                    },
-                ),
-            ]),
-        )
-        .await;
-    assert!(matches!(result, Err(EvalError::WaitOn(_))), "{result:?}");
+    let services = HashMap::from([
+        (
+            "freshlock".into(),
+            LockGroup {
+                service_level_lock: true,
+                reads: HashSet::new(),
+                writes: HashSet::new(),
+            },
+        ),
+        (
+            "s".into(),
+            LockGroup {
+                service_level_lock: false,
+                reads: HashSet::from(["z".into()]),
+                writes: HashSet::new(),
+            },
+        ),
+    ]);
+    let request = {
+        let tid = tid.clone();
+        spawn(&mut manager, move |mut h| async move {
+            h.handle_lock_request(tid, services).await
+        })
+        .await
+    };
+    settle(&mut manager, |m| m.waits_for_lock(&tid)).await;
     manager.with(|m| {
         assert!(m.services[&s].vars[&x].lock.is_held_by(&tid));
         assert_eq!(m.services[&held].service_lock.as_ref(), Some(&tid));
-        assert!(m.services[&fresh].service_lock.is_none());
-        assert!(matches!(m.services[&s].vars[&z].lock, VarLock::Unlocked));
+        // What the waiting request took before it waited stays held
+        assert_eq!(m.services[&fresh].service_lock.as_ref(), Some(&tid));
+        assert!(m.services[&s].vars[&z].lock.is_held_by(&tid));
         assert!(m.services[&s].vars[&y].lock.is_held_by(&foreign));
         let pending = m.txn(&tid);
-        assert_eq!(pending.locked, prior_locked);
-        assert_eq!(pending.service_locked, prior_service_locked);
+        assert!(pending.locked.is_superset(&prior_locked));
+        assert!(pending.service_locked.is_superset(&prior_service_locked));
         assert_eq!(pending.participants, prior_participants);
         assert_eq!(pending.written, prior_written);
         assert_eq!(pending.read_cache, prior_read_cache);
-        assert!(!m.is_txn_executing(&tid));
+        assert!(executing(m, &tid));
     });
+    // The abort ends the wait; the request then fails its transaction
     manager.abort_participant(&tid).await;
+    let aborted = serving(&mut manager, request).await.unwrap();
+    assert!(
+        matches!(aborted, Err(EvalError::RunningTransaction(_))),
+        "{aborted:?}"
+    );
+    settle(&mut manager, |m| m.txns.is_empty()).await;
     manager.with(|m| {
-        assert!(m.txns.is_empty());
         assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+        assert!(matches!(m.services[&s].vars[&z].lock, VarLock::Unlocked));
         assert!(m.services[&held].service_lock.is_none());
+        assert!(m.services[&fresh].service_lock.is_none());
     });
-}
-
-#[tokio::test]
-async fn update_reports_contention_without_exposing_wait_keys() {
-    for whole_service in [false, true] {
-        let (mut manager, _) = test_node("s").await;
-        let [s, x] = manager.syms(["s", "x"]);
-        let holder = TxnId {
-            timestamp: u128::MAX,
-            node_id: 1,
-            iteration: 0,
-        };
-        let (tid, updates) = manager.with(|m| {
-            if whole_service {
-                m.acquire_service_lock(s, &holder).unwrap();
-            } else {
-                m.acquire_write_lock(s, x, &holder, false).unwrap();
-            }
-            let updates = parse_string("update s { var x = 7; }", &mut m.interner).unwrap();
-            (TxnId::new(m.node_id), updates)
-        });
-        let error = manager
-            .apply_update(crate::runtime::update::Transaction::new_with_id(
-                tid.clone(),
-                updates,
-            ))
-            .await
-            .unwrap_err();
-        let EvalError::RuntimeError(message) = error else {
-            panic!("update exposed a control-flow error: {error:?}")
-        };
-        assert_eq!(
-            message,
-            if whole_service {
-                "Code update blocked waiting for service 's'"
-            } else {
-                "Code update blocked waiting for 's.x'"
-            }
-        );
-        manager.with(|m| {
-            assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 0 });
-            assert!(m.txns.is_empty());
-            assert!(!m.is_txn_executing(&tid));
-            if whole_service {
-                assert_eq!(m.services[&s].service_lock.as_ref(), Some(&holder));
-            } else {
-                assert!(matches!(&m.services[&s].vars[&x].lock,
-                    VarLock::WriteLocked(owner) if owner == &holder));
-            }
-        });
-    }
 }
 
 async fn receive(net: &mut NetworkActor) -> MeerkatMessage {
@@ -1522,26 +1667,20 @@ async fn abort_wakes_a_waiting_originator_but_cannot_undo_its_commit() {
     }
 }
 
-/// An execution its transaction's abort reaches never parks or retries: a
-/// wait or wait-die outcome reports the abort. The entry stays `Aborted`
-/// while the execution runs, until it leaves, and the ID can then start
-/// afresh
+/// An execution its transaction's abort reaches never retries: a wait-die
+/// outcome reports the abort. The entry stays `Aborted` while the execution
+/// runs, until it leaves, and the ID can then start afresh
 #[test]
-fn aborted_execution_neither_parks_nor_retries() {
+fn aborted_execution_never_retries() {
     let mut manager = Manager::default();
     let tid = TxnId::new(1);
     let execution = manager.enter_txn(&tid);
     assert!(manager.abort_txn(&tid).is_none());
-    let wait = EvalError::WaitOn(WaitKey::Service(ServiceNetId("s".into())));
-    assert!(matches!(
-        manager.finish_txn::<()>(&tid, Err(wait)),
-        Err(EvalError::RunningTransaction(_))
-    ));
     assert!(matches!(
         manager.finish_txn::<()>(&tid, Err(EvalError::WaitDieAbort("conflict".into()))),
         Err(EvalError::RunningTransaction(_))
     ));
-    assert!(manager.is_txn_executing(&tid));
+    assert!(executing(&manager, &tid));
     assert_eq!(manager.txns[&tid].state, TxnState::Aborted);
     manager.leave_and_remove_txn(&tid, execution);
     assert!(!manager.txns.contains_key(&tid));
@@ -1573,91 +1712,69 @@ async fn cycle_between_idle_participants_during_abort() {
     c.assert_clean().await;
 }
 
+/// Each kind of request a participant serves, a read, a lock request and an
+/// action, waits for a lock a younger transaction holds as an execution of
+/// its transaction. Its transaction's abort ends the wait with an error, and
+/// the entry goes once the request has left
 #[tokio::test]
-async fn participant_parking_clears_registration() {
+async fn abort_ends_each_kind_of_waiting_request() {
     let (mut node, _) = test_node("s").await;
     let [s, x] = node.syms(["s", "x"]);
-    let tid = node.with(|m| TxnId::new(m.node_id));
-    let lock_x = |node: &mut TestNode, lock: VarLock| {
-        node.with(|m| {
-            m.services
-                .get_mut(&s)
-                .unwrap()
-                .vars
-                .get_mut(&x)
-                .unwrap()
-                .lock = lock
-        })
+    let holder = TxnId {
+        timestamp: u128::MAX,
+        node_id: 1,
+        iteration: 0,
     };
-    lock_x(
-        &mut node,
-        VarLock::WriteLocked(TxnId {
-            timestamp: u128::MAX,
-            node_id: 1,
-            iteration: 0,
-        }),
-    );
-    let stmt = ActionStmt::Assign {
-        name: x,
-        expr: Expr::Literal {
-            val: Value::Int { val: 1 },
-        },
-    };
-    let parked = |node: &mut TestNode| {
-        node.with(|m| {
-            assert!(!m.is_txn_executing(&tid));
-            assert!(m.txns.contains_key(&tid));
-        })
-    };
-    assert!(matches!(
-        node.remote_read_participant(s, x, tid.clone()).await,
-        Err(EvalError::WaitOn(_))
-    ));
-    parked(&mut node);
-    assert!(matches!(
-        node.handle_lock_request(
-            tid.clone(),
-            HashMap::from([(
-                "s".into(),
-                LockGroup {
-                    service_level_lock: false,
-                    reads: HashSet::from(["x".into()]),
-                    writes: HashSet::new(),
-                }
-            )])
-        )
-        .await,
-        Err(EvalError::WaitOn(_))
-    ));
-    parked(&mut node);
-    assert!(matches!(
-        node.execute_action_participant(s, &[stmt], &[], tid.clone())
-            .await,
-        Err(EvalError::WaitOn(_))
-    ));
-    parked(&mut node);
-    lock_x(&mut node, VarLock::Unlocked);
-    node.remote_read_participant(s, x, tid.clone())
-        .await
-        .unwrap();
-    assert!(!node.with(|m| m.is_txn_executing(&tid)));
-    node.abort_participant(&tid).await;
     node.with(|m| {
-        assert!(!m.is_txn_executing(&tid));
-        assert!(m.txns.is_empty());
+        let _holder = m.enter_txn(&holder);
+        m.lock(&holder, Want::Write(s, x, false)).unwrap();
     });
+    for kind in 0..3 {
+        let tid = node.with(|m| TxnId::new(m.node_id));
+        let request = {
+            let tid = tid.clone();
+            spawn(&mut node, move |mut h| async move {
+                match kind {
+                    0 => h.remote_read_participant(s, x, tid).await.map(|_| ()),
+                    1 => {
+                        let reads = LockGroup {
+                            service_level_lock: false,
+                            reads: HashSet::from(["x".into()]),
+                            writes: HashSet::new(),
+                        };
+                        let services = HashMap::from([("s".into(), reads)]);
+                        h.handle_lock_request(tid, services).await
+                    }
+                    _ => {
+                        h.execute_action_participant(s, &[assign(x, 1)], &[], tid)
+                            .await
+                    }
+                }
+            })
+            .await
+        };
+        settle(&mut node, |m| m.waits_for_lock(&tid)).await;
+        node.with(|m| assert!(executing(m, &tid)));
+        node.abort_participant(&tid).await;
+        let result = serving(&mut node, request).await.unwrap();
+        assert!(
+            matches!(result, Err(EvalError::RunningTransaction(_))),
+            "{kind}: {result:?}"
+        );
+        settle(&mut node, |m| !m.txns.contains_key(&tid)).await;
+    }
+    node.with(|m| assert!(m.services[&s].vars[&x].lock.is_held_by(&holder)));
 }
 
 /// Abort, from its originator, a participant whose execution waits on a real
-/// child parked behind a lock. The abort is acknowledged before its
+/// child waiting for a lock. The abort is acknowledged before its
 /// cleanup: while the child's node is not yet served, the participant has
 /// acknowledged, released its own locks and woken its execution, but its
 /// entry stays `Aborted` until the child acknowledges the abort it forwards,
-/// so a racing lock request or `Commit` is refused and a read-back still
-/// sees it executing. The child's abort then drops its parked request, and
-/// no lock release is needed for any of it to finish
+/// so a racing lock request, read or `Commit` is refused. The child's abort
+/// then ends its wait, and no lock release is needed for any of it to finish
 #[tokio::test]
-async fn abort_ack_precedes_cleanup_while_child_is_parked() {
+async fn abort_ack_precedes_cleanup_while_child_waits() {
     let (mut origin, origin_address) = test_node("s").await;
     let (mut a, a_address) = test_node("a").await;
     let (mut b, b_address) = test_node("b").await;
@@ -1673,7 +1790,8 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
     };
     let holder_execution = b.with(|m| {
         let execution = m.enter_txn(&holder);
-        m.assign(b_svc, x, Value::Int { val: 1 }, &holder).unwrap();
+        let key = m.begin_write(b_svc, x, &holder).unwrap();
+        m.assign(key, Value::Int { val: 1 }, &holder);
         execution
     });
     let s = origin.sym("s");
@@ -1683,14 +1801,14 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
     .await;
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            () = b.wait_until(|m| !m.wait_queue.is_empty()) => {}
+            () = b.wait_until(|m| !m.waiters.is_empty()) => {}
             () = origin.serve() => unreachable!(),
             () = a.serve() => unreachable!(),
         }
     })
     .await
-    .expect("the child did not park");
-    let tid = b.with(|m| m.wait_queue.values().next().unwrap()[0].tid().clone());
+    .expect("the child did not wait");
+    let tid = b.with(|m| m.waiters.values().next().unwrap()[0].tid.clone());
     // From here until the probes are answered, `b` is not served
     let reply_to = probe_address.0.clone();
     let abort = MeerkatMessage::Abort {
@@ -1754,8 +1872,8 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
         ),
         "{reply:?}"
     );
-    // A read-back is still rejected as one: the execution forwarding the
-    // abort keeps the entry while `b` stays parked
+    // So is a read: the execution forwarding the abort keeps the entry
+    // `Aborted` while `b` still waits
     let read = MeerkatMessage::LookupRequest {
         request_id: 9004,
         service: "a".into(),
@@ -1770,7 +1888,7 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
             MeerkatMessage::LookupError {
                 request_id: 9004,
                 error
-            } if error.contains("read-back")
+            } if error.contains("aborting")
         ),
         "acknowledgement did not leave the forwarding execution active: {reply:?}"
     );
@@ -1793,7 +1911,7 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
         ),
         "{reply:?}"
     );
-    b.with(|m| assert!(!m.wait_queue.is_empty(), "the child was unparked"));
+    b.with(|m| assert!(!m.waiters.is_empty(), "the child's wait ended"));
     let result = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             result = outcome => result.unwrap(),
@@ -1808,14 +1926,14 @@ async fn abort_ack_precedes_cleanup_while_child_is_parked() {
         matches!(result, Err(EvalError::RunningTransaction(_))),
         "{result:?}"
     );
-    // `b` drops its parked request on the abort `a` forwards, and `a` then
-    // finishes forwarding
+    // The abort `a` forwards ends `b`'s wait, and `a` then finishes
+    // forwarding
     for node in [&mut b, &mut a] {
         settle(node, |m| !m.txns.contains_key(&tid)).await;
     }
-    // Nothing remains to wake once the holder releases
+    // Nothing remains to grant once the holder releases
     b.with(|m| {
-        assert!(m.wait_queue.values().all(Vec::is_empty));
+        assert!(m.waiters.is_empty());
         m.release_all_locks(&holder);
         m.leave_and_remove_txn(&holder, holder_execution);
     });
@@ -1924,7 +2042,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                             .await;
                         if result.is_ok() {
                             h.with(|m| {
-                                assert!(!m.is_txn_executing(&tid));
+                                assert!(!executing(m, &tid));
                                 assert!(m.txns.contains_key(&tid));
                             });
                         }
@@ -2018,19 +2136,24 @@ async fn initialization_update_and_lock_request_lifetimes() {
                     },
                 )
                 .await;
+                // A read-back into the suspended execution is served: it
+                // reads what the transaction sees, where a replacement being
+                // built has no `x` yet
                 let callback_reply = receive(&mut peer).await;
-                let MeerkatMessage::LookupError {
-                    request_id: 9001,
-                    error,
-                } = callback_reply
-                else {
-                    panic!("{entry:?}/{outcome:?}: callback was not rejected: {callback_reply:?}")
+                let served = match &callback_reply {
+                    MeerkatMessage::LookupResponse {
+                        request_id: 9001, ..
+                    } => true,
+                    MeerkatMessage::LookupError {
+                        request_id: 9001,
+                        error,
+                    } => matches!(entry, Entry::Replacement) && error.contains("not found"),
+                    _ => false,
                 };
-                assert!(matches!(
-                    Manager::remote_error(error.clone()),
-                    EvalError::RunningTransaction(_)
-                ));
-                assert!(error.contains("read-back"));
+                assert!(
+                    served,
+                    "{entry:?}/{outcome:?}: callback was not served: {callback_reply:?}"
+                );
                 if matches!(
                     outcome,
                     Outcome::AbortThenSuccess | Outcome::AbortThenWaitDie
@@ -2080,7 +2203,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                     ));
                 }
                 let error = match outcome {
-                    Outcome::Rejection => Some(error),
+                    Outcome::Rejection => Some("scripted rejection".to_string()),
                     Outcome::AbortThenWaitDie => {
                         Some(EvalError::WaitDieAbort("test contention".into()).to_string())
                     }
@@ -2202,13 +2325,18 @@ async fn initialization_update_and_lock_request_lifetimes() {
             })
             .await
             .unwrap_or_else(|_| panic!("{entry:?}/{outcome:?}: cleanup timed out"));
-            if matches!(outcome, Outcome::Success) {
-                result.unwrap();
-            } else {
-                assert!(
+            match outcome {
+                Outcome::Success => result.unwrap(),
+                Outcome::Rejection => assert!(
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("scripted rejection")),
+                    "{entry:?}/{outcome:?}: {result:?}"
+                ),
+                Outcome::AbortThenSuccess | Outcome::AbortThenWaitDie => assert!(
                     matches!(result, Err(EvalError::RunningTransaction(_))),
                     "{entry:?}/{outcome:?}: {result:?}"
-                );
+                ),
             }
             let expected = if matches!(
                 (entry, outcome),
@@ -2229,7 +2357,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
             };
             let y = manager.sym("y");
             manager.with(|m| {
-                assert!(!m.is_txn_executing(&observed_tid));
+                assert!(!executing(m, &observed_tid));
                 assert!(m.txns.is_empty());
                 if matches!(entry, Entry::Initialization) {
                     assert_eq!(
@@ -2316,7 +2444,7 @@ async fn failed_update_cleans_up_existing_and_initializer_participants() {
             "Division by zero"
         };
         assert!(error.contains(expected), "{source}: {error}");
-        assert!(!c.origin.with(|m| m.is_txn_executing(&tid)));
+        assert!(!c.origin.with(|m| executing(m, &tid)));
         c.assert_clean().await;
     }
 }
@@ -2328,7 +2456,8 @@ async fn dropping_execution_unregisters_but_does_not_release_locks() {
     let tid = node.with(|m| TxnId::new(m.node_id));
     let execution = node.with(|m| {
         let execution = m.enter_txn(&tid);
-        m.assign(s, x, Value::Int { val: 10 }, &tid).unwrap();
+        let key = m.begin_write(s, x, &tid).unwrap();
+        m.assign(key, Value::Int { val: 10 }, &tid);
         execution
     });
     let future = async move {
@@ -2339,7 +2468,7 @@ async fn dropping_execution_unregisters_but_does_not_release_locks() {
         .await
         .is_err());
     node.with(|m| {
-        assert!(!m.is_txn_executing(&tid));
+        assert!(!executing(m, &tid));
         let value = &m.services[&s].vars[&x];
         assert!(matches!(&value.lock, VarLock::WriteLocked(holder) if holder == &tid));
         assert_eq!(value.value, Value::Int { val: 0 });
@@ -2504,8 +2633,8 @@ async fn update_aborts_before_retry_but_not_after_installation() {
     manager.with(|m| {
         assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 7 });
         assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
-        assert!(!m.is_txn_executing(&tid));
-        assert!(!m.is_txn_executing(&retried));
+        assert!(!executing(m, &tid));
+        assert!(!executing(m, &retried));
         assert!(m.txns.is_empty());
     });
 }
@@ -3437,6 +3566,10 @@ async fn shutdown_answers_held_updates_before_closing() {
     );
 }
 
+/// A nested lock request that fails, here when a remote owner refuses it,
+/// leaves its transaction to the outer execution: a callback's locks stay,
+/// and so do the locks and participants the failed request added. The
+/// transaction's abort releases them all, reaching every participant
 #[tokio::test]
 async fn failed_nested_request_preserves_callback_acquisitions() {
     let (mut node, address) = TestNode::listening(
@@ -3451,7 +3584,8 @@ async fn failed_nested_request_preserves_callback_acquisitions() {
     let tid = node.with(|m| TxnId::new(m.node_id));
     let execution = node.with(|m| {
         let execution = m.enter_txn(&tid);
-        m.assign(s, x, Value::Int { val: 1 }, &tid).unwrap();
+        let key = m.begin_write(s, x, &tid).unwrap();
+        m.assign(key, Value::Int { val: 1 }, &tid);
         execution
     });
     let group = |service: &str, member: &str| {
@@ -3513,15 +3647,6 @@ async fn failed_nested_request_preserves_callback_acquisitions() {
             },
         )
         .await;
-        let MeerkatMessage::Abort { request_id, .. } = receive(&mut peer).await else {
-            panic!("expected cleanup");
-        };
-        send(
-            &mut peer,
-            &address.0,
-            MeerkatMessage::AbortResponse { request_id },
-        )
-        .await;
         std::future::pending::<()>().await;
     };
     let result = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3540,19 +3665,34 @@ async fn failed_nested_request_preserves_callback_acquisitions() {
             m.services[&s].vars[&y].lock.is_held_by(&tid),
             "successful callback's lock was released by another request's failure"
         );
-        assert!(matches!(m.services[&s].vars[&z].lock, VarLock::Unlocked));
+        assert!(m.services[&s].vars[&z].lock.is_held_by(&tid));
         assert_eq!(m.services[&held].service_lock.as_ref(), Some(&tid));
+        assert_eq!(m.txns[&tid].state, TxnState::Active);
         assert_eq!(
             m.txn(&tid).participants,
-            HashSet::from([dependency_addr.clone()])
+            HashSet::from([dependency_addr.clone(), Address::new(&peer_addr.0)])
         );
     });
     assert!(dependency.with(|m| m.txns.contains_key(&tid)));
     drop(execution);
+    let answer_aborts = async {
+        loop {
+            if let MeerkatMessage::Abort {
+                request_id,
+                reply_to,
+                ..
+            } = receive(&mut peer).await
+            {
+                let response = MeerkatMessage::AbortResponse { request_id };
+                send(&mut peer, &reply_to, response).await;
+            }
+        }
+    };
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             () = node.abort_participant(&tid) => {},
             _ = dependency.serve() => unreachable!(),
+            _ = answer_aborts => unreachable!(),
         }
     })
     .await
@@ -3560,7 +3700,12 @@ async fn failed_nested_request_preserves_callback_acquisitions() {
     assert!(dependency.with(|m| m.txns.is_empty()));
     node.with(|m| {
         assert!(m.txns.is_empty());
-        assert!(matches!(m.services[&s].vars[&y].lock, VarLock::Unlocked));
+        for member in [x, y, z] {
+            assert!(matches!(
+                m.services[&s].vars[&member].lock,
+                VarLock::Unlocked
+            ));
+        }
         assert!(m.services[&held].service_lock.is_none());
     });
 }
@@ -3624,15 +3769,6 @@ async fn failed_request_keeps_a_lock_a_callback_reused() {
             },
         )
         .await;
-        let MeerkatMessage::Abort { request_id, .. } = receive(&mut peer).await else {
-            panic!("expected cleanup");
-        };
-        send(
-            &mut peer,
-            &address.0,
-            MeerkatMessage::AbortResponse { request_id },
-        )
-        .await;
         std::future::pending::<()>().await;
     };
     let result = tokio::time::timeout(Duration::from_secs(5), async {
@@ -3677,7 +3813,7 @@ async fn dropped_lock_request_leaves_no_active_execution() {
             let mut request = Box::pin(h.handle_lock_request(tid.clone(), services));
             assert!(futures::poll!(request.as_mut()).is_pending());
             drop(request);
-            h.with(|m| m.is_txn_executing(&tid))
+            h.with(|m| executing(m, &tid))
         })
         .await;
     assert!(
@@ -3704,7 +3840,8 @@ async fn nested_update_is_refused_and_preserves_outer_state() {
         let tid = node.with(|m| TxnId::new(m.node_id));
         let (execution, sid, update) = node.with(|m| {
             let execution = m.enter_txn(&tid);
-            m.assign(s, x, Value::Int { val: 1 }, &tid).unwrap();
+            let key = m.begin_write(s, x, &tid).unwrap();
+            m.assign(key, Value::Int { val: 1 }, &tid);
             m.acquire_service_lock(s, &tid).unwrap();
             let sid = m.service_net_id_for_name(s);
             m.txn_mut(&tid).service_locked.insert(sid.clone());
@@ -3749,7 +3886,8 @@ async fn committing_transaction_refuses_callbacks() {
     let tid = manager.with(|m| {
         let tid = TxnId::new(m.node_id);
         let execution = m.enter_txn(&tid);
-        m.assign(s, x, Value::Int { val: 1 }, &tid).unwrap();
+        let key = m.begin_write(s, x, &tid).unwrap();
+        m.assign(key, Value::Int { val: 1 }, &tid);
         m.txn_mut(&tid).participants.insert(peer_addr.clone());
         drop(execution);
         tid

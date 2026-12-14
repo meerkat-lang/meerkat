@@ -140,16 +140,8 @@ impl Transaction {
         handle.with(|m| {
             m.release_all_locks(&tid);
             m.leave_and_remove_txn(&tid, execution);
-            // Updates do not park. Render contention at this public boundary,
-            // after the doomed check, without exposing node-local wait keys.
-            result.map_err(|error| match error {
-                EvalError::WaitOn(key) => EvalError::RuntimeError(format!(
-                    "Code update blocked waiting for {}",
-                    m.describe_wait_key(&key)
-                )),
-                other => other,
-            })
-        })
+        });
+        result
     }
 
     /// `apply` up to the release of its locks
@@ -161,9 +153,7 @@ impl Transaction {
     ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
         let lock_groups = handle.with(|m| self.lock_groups(m))?;
         loop {
-            let lock_res = handle
-                .acquire_lock_group(tid, &lock_groups, &mut Default::default())
-                .await;
+            let lock_res = handle.acquire_lock_group(tid, &lock_groups).await;
             if let Err(e) = handle.with(|m| m.finish_txn(tid, lock_res)) {
                 if matches!(e, EvalError::WaitDieAbort(_))
                     && tid.iteration < crate::runtime::manager::MAX_WAIT_DIE_RETRIES
@@ -214,7 +204,7 @@ impl Transaction {
         let (introduced, forwarded) = handle.with(|m| self.install(m, tid))?;
 
         // Locks are released through `release_locks` in `apply`, after the
-        // forwarding, so the parked requests waiting on them are woken
+        // forwarding, so the transactions waiting for them are granted them
         let mut remote_failure = None;
         for (svc_str, addr, msg) in forwarded {
             let MeerkatMessage::UpdateServiceRequest { request_id, .. } = msg else {
@@ -930,33 +920,42 @@ mod tests {
         });
     }
 
-    /// A committed update releases its locks through `release_locks`, so a
-    /// request parked on one of them is reported to be woken
+    /// A code update waits for a lock a younger transaction holds, rather
+    /// than failing, and applies once that transaction releases it
     #[tokio::test]
-    async fn committed_update_reports_its_freed_locks_for_waking() {
-        use crate::runtime::manager::ParkedRequest;
-        use crate::runtime::txn::WaitKey;
+    async fn update_waits_for_a_lock_a_younger_transaction_holds() {
+        use crate::runtime::txn::Want;
         let mut node = TestNode::new("service s { var x = 0; }").await;
         let [s, x] = node.syms(["s", "x"]);
-        let (key, update) = node.with(|m| {
-            let key = WaitKey::Member(m.service_net_id_for_name(s), x);
-            let waiter = ParkedRequest::Lookup {
-                request_id: 1,
-                reply_to: String::new(),
-                service: s,
-                member: x,
-                tid: TxnId::new(m.node_id),
-            };
-            m.park_request_key(key.clone(), waiter);
-            let update =
-                crate::runtime::parser::parse_string("update s { var x = 5; }", &mut m.interner);
-            (key, update.unwrap())
+        let update = node.with(|m| {
+            crate::runtime::parser::parse_string("update s { var x = 5; }", &mut m.interner)
+                .unwrap()
         });
-        node.apply_update(Transaction::new(update)).await.unwrap();
-        node.with(|m| {
-            assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 5 });
-            assert!(m.take_freed_awaiting_wake().contains(&key));
+        let younger = TxnId {
+            timestamp: u128::MAX,
+            node_id: 1,
+            iteration: 0,
+        };
+        let _execution = node.with(|m| {
+            let execution = m.enter_txn(&younger);
+            m.lock(&younger, Want::Read(s, x)).unwrap();
+            execution
         });
+        let result = node
+            .run(move |mut h| async move {
+                let mut other = h.fork();
+                let release = async move {
+                    while !other.with(|m| m.txns.keys().any(|tid| m.waits_for_lock(tid))) {
+                        tokio::task::yield_now().await;
+                    }
+                    other.with(|m| m.release_all_locks(&younger));
+                };
+                let mut update = Transaction::new(update);
+                tokio::join!(update.apply(&mut h), release).0
+            })
+            .await;
+        result.unwrap();
+        node.with(|m| assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 5 }));
     }
 
     /// Formatting a `map` or `fold` must produce source that parses back
@@ -1073,12 +1072,8 @@ mod tests {
                 reads: HashSet::new(),
                 writes: HashSet::from(["x".into()]),
             };
-            m.lock_locally(
-                &tid,
-                &HashMap::from([("s".into(), group)]),
-                &mut Default::default(),
-            )
-            .unwrap();
+            m.lock_locally(&tid, &HashMap::from([("s".into(), group)]))
+                .unwrap();
             let nested = m.enter_txn(&tid);
             let refused = update.install(m, &tid);
             assert!(

@@ -2,7 +2,7 @@ use crate::ast::{BinOp, Expr, UnOp, Value};
 use crate::runtime::exec::ManagerHandle;
 use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::Symbol;
-use crate::runtime::txn::{Computing, TxnId, WaitKey};
+use crate::runtime::txn::{Computing, TxnId};
 use crate::runtime::Manager;
 use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
@@ -17,13 +17,12 @@ pub enum EvalError {
     NotImplemented,
     WaitDieAbort(String),
     RunningTransaction(String),
-    WaitOn(WaitKey),
     AssertionError(String),
     RuntimeError(String),
     InputNotReady(String),
 }
 
-/// Prefix preserved when forwarding read-back rejection and abort errors.
+/// Prefix preserved when forwarding refusals and abort errors of transactions.
 pub const RUNNING_TRANSACTION_PREFIX: &str = "Running transaction: ";
 
 /// The text `EvalError::WaitDieAbort` displays itself with.
@@ -55,9 +54,6 @@ impl std::fmt::Display for EvalError {
             EvalError::NotImplemented => write!(f, "Not implemented"),
             EvalError::RunningTransaction(s) => write!(f, "{}{}", RUNNING_TRANSACTION_PREFIX, s),
             EvalError::WaitDieAbort(s) => write!(f, "{}{}", WAIT_DIE_DISPLAY_PREFIX, s),
-            EvalError::WaitOn(key) => {
-                write!(f, "Wait-die wait on {:?}", key)
-            }
             EvalError::AssertionError(s) => write!(f, "Assertion failed: {}", s),
             EvalError::RuntimeError(s) => write!(f, "Runtime error: {}", s),
             EvalError::InputNotReady(s) => write!(f, "Reactive input '{}' is not ready", s),

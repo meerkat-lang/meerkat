@@ -10,6 +10,11 @@ use tokio::sync::Notify;
 /// no execution can hold the `Manager` across an `.await`. Each task gets its
 /// own handle from `fork`; it is not `Clone`, and `with` takes `&mut self`, so
 /// a closure cannot reach the `Manager` through its own handle again.
+///
+/// Its operations are not safe to cancel midway (`Runtime::fork`): a
+/// transaction dropped while it waits keeps its locks, with nothing left to
+/// release them. Drive each to completion, or spawn it and drop only its
+/// result; explicit cancellation is #344.
 pub struct ManagerHandle {
     shared: Rc<Shared>,
     /// Whether `with` tells the runtime loop the `Manager` changed: true for

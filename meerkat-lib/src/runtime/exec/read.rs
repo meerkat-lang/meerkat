@@ -48,7 +48,7 @@ impl ManagerHandle {
         tid: Option<&TxnId>,
         frames: &mut Vec<Computing>,
     ) -> Result<ReadEntry, EvalError> {
-        let entry = match self.with(|m| m.begin_read(member, service, tid))? {
+        let entry = match self.locking(|m| m.begin_read(member, service, tid)).await? {
             Read::Done(entry) => entry,
             Read::Compute(code) => {
                 let tid = tid.expect("only a transaction computes a def on read");
@@ -71,7 +71,9 @@ impl ManagerHandle {
     /// member read returned. Evaluation has an empty environment and no batch
     /// of inputs, so every member it reads goes through `read` under `tid`,
     /// and is locked until the transaction ends. The def's frame, owned by
-    /// this execution, detects a cycle, and is popped on every exit.
+    /// this execution, is popped on every exit. The transaction's entry marks
+    /// the def as being computed meanwhile, so a read reaching it again,
+    /// here or through a read-back from another node, is a cycle.
     pub(crate) async fn evaluate_def(
         &mut self,
         def: (Symbol, Symbol),
@@ -79,20 +81,18 @@ impl ManagerHandle {
         tid: &TxnId,
         frames: &mut Vec<Computing>,
     ) -> Result<(Value, HashMap<(Symbol, Symbol), ReadEntry>), EvalError> {
-        if frames.iter().any(|frame| frame.def == def) {
-            return Err(self.with(|m| {
+        let computing = self.with(|m| {
+            m.txns[tid].compute(def).ok_or_else(|| {
                 EvalError::RuntimeError(format!(
                     "Cyclic definition: '{}.{}' depends on itself",
                     m.interner.get(def.0),
                     m.interner.get(def.1)
                 ))
-            }));
-        }
-        frames.push(Computing {
-            def,
-            reads: HashMap::new(),
-        });
+            })
+        })?;
+        frames.push(Computing::default());
         let value = eval_in(code, &[], self, def.0, Some(tid), frames).await;
+        drop(computing);
         let frame = frames.pop().expect("pushed above");
         Ok((value?, frame.reads))
     }
@@ -114,7 +114,9 @@ impl ManagerHandle {
         self.read_participant(service, member, tid, execution).await
     }
 
-    /// `remote_read_participant`, its transaction already entered
+    /// `remote_read_participant`, its transaction already entered. A
+    /// failure, such as dying for its lock, fails the transaction as an
+    /// action's does (`action_participant`)
     pub(crate) async fn read_participant(
         &mut self,
         service: Symbol,
@@ -123,17 +125,6 @@ impl ManagerHandle {
         execution: TxnExecution,
     ) -> Result<ReadEntry, EvalError> {
         let result = self.lookup_with_clock(member, service, Some(&tid)).await;
-        match self.with(|m| m.finish_txn(&tid, result)) {
-            Ok(entry) => Ok(entry),
-            // Wait-die wait: preserve the transaction so the parked read can
-            // resume on release
-            Err(e @ EvalError::WaitOn(_)) => Err(e),
-            Err(e) => {
-                // Could not acquire the read lock (e.g. conflict): release any
-                // locks taken and do not keep this transaction prepared.
-                self.with(|m| m.fail_txn(&tid, execution));
-                Err(e)
-            }
-        }
+        self.finish_participant(&tid, result, execution)
     }
 }

@@ -1,0 +1,16 @@
+{
+  "nodes": [
+    {
+      "alias": "remote",
+      "type": "server",
+      "file": "meerkat/tests/distributed_two/s2.mkt",
+      "port": 9510
+    },
+    {
+      "alias": "client",
+      "type": "client",
+      "file": "meerkat/tests/distributed_two/s1.mkt",
+      "imports": ["remote.s2"]
+    }
+  ]
+}

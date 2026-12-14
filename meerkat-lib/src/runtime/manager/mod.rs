@@ -18,7 +18,7 @@ use crate::runtime::limits::{
 };
 use crate::runtime::txn::{
     BufferedWrite, ReadEntry, Sources, Transaction, TxnEntry, TxnExecution, TxnId, TxnState,
-    VClock, VarState, WaitKey, Want,
+    VClock, VarState, Want,
 };
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -304,7 +304,6 @@ impl InputState {
 fn service_boundary(
     service: &Service,
     txn_id: &TxnId,
-    sid: &ServiceNetId,
     service_name: Symbol,
     interner: &Interner,
 ) -> Result<Acquire, EvalError> {
@@ -316,7 +315,7 @@ fn service_boundary(
                     interner.get(service_name)
                 )));
             }
-            return Ok(Acquire::Wait(WaitKey::Service(sid.clone())));
+            return Ok(Acquire::Wait);
         }
     }
     Ok(Acquire::Held)
@@ -497,12 +496,12 @@ impl From<EvalError> for Blocked {
 }
 
 /// The outcome of a lock acquisition that did not fail: a requester older
-/// than every conflicting holder waits for the key, and one younger than any
-/// dies, with `EvalError::WaitDieAbort` (wait-die)
+/// than every conflicting holder waits, and one younger than any dies, with
+/// `EvalError::WaitDieAbort` (wait-die)
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Acquire {
     Held,
-    Wait(WaitKey),
+    Wait,
 }
 
 /// A peer's code update request, keyed by the peer that sent it and its
@@ -599,10 +598,10 @@ pub struct Manager {
     /// `TxnId` (including both currently executing transactions and idle
     /// participants holding buffered writes and locks until `Commit` or `Abort`).
     pub txns: HashMap<TxnId, TxnEntry>,
-    /// The transactions waiting for each lock, oldest first (wait-die lets
-    /// only a transaction older than every conflicting holder wait). Granted
-    /// as the locks of their service change (`wake`)
-    waiters: HashMap<WaitKey, Vec<Waiter>>,
+    /// The transactions waiting for a lock of each service, oldest first
+    /// (wait-die lets only a transaction older than every conflicting holder
+    /// wait). Granted as the locks of their service change (`wake`)
+    waiters: HashMap<ServiceNetId, Vec<Waiter>>,
     /// The peers' requests being served, by reply address and request ID,
     /// reassured by keepalives while they wait on locks or on other nodes
     served: HashSet<(String, u64)>,
@@ -663,6 +662,14 @@ pub(crate) fn commit_response(request_id: u64, result: Result<(), String>) -> Me
 /// Why work for `tid` stopped: an abort reached it
 fn aborted(tid: &TxnId) -> EvalError {
     EvalError::RunningTransaction(format!("{tid:?} received an abort while running"))
+}
+
+/// Why a lock request for `tid` is refused: its transaction is committing
+/// past its lock admission, or aborting
+fn locks_refused(tid: &TxnId) -> EvalError {
+    EvalError::RunningTransaction(format!(
+        "cannot acquire locks for committing or aborting transaction {tid:?}"
+    ))
 }
 
 pub(crate) fn shutting_down() -> EvalError {
@@ -3604,17 +3611,14 @@ impl Manager {
         txn_id: &TxnId,
         allow_new_member: bool,
     ) -> Result<Acquire, EvalError> {
-        let sid = self.service_net_id_for_name(service_name);
         let service = self.services.get_mut(&service_name).ok_or_else(|| {
             EvalError::ServiceNotFound(format!(
                 "Service '{}' not found",
                 self.interner.get(service_name)
             ))
         })?;
-        if let wait @ Acquire::Wait(_) =
-            service_boundary(service, txn_id, &sid, service_name, &self.interner)?
-        {
-            return Ok(wait);
+        if service_boundary(service, txn_id, service_name, &self.interner)? == Acquire::Wait {
+            return Ok(Acquire::Wait);
         }
         let var_state = if allow_new_member {
             service
@@ -3638,7 +3642,7 @@ impl Manager {
                     "transaction died contending for write lock on '{}'",
                     self.interner.get(var)
                 ))),
-                crate::runtime::txn::WaitDie::Wait => Ok(Acquire::Wait(WaitKey::Member(sid, var))),
+                crate::runtime::txn::WaitDie::Wait => Ok(Acquire::Wait),
             }
         }
     }
@@ -3659,17 +3663,14 @@ impl Manager {
         var: Symbol,
         txn_id: &TxnId,
     ) -> Result<Acquire, EvalError> {
-        let sid = self.service_net_id_for_name(service_name);
         let service = self.services.get_mut(&service_name).ok_or_else(|| {
             EvalError::ServiceNotFound(format!(
                 "Service '{}' not found",
                 self.interner.get(service_name)
             ))
         })?;
-        if let wait @ Acquire::Wait(_) =
-            service_boundary(service, txn_id, &sid, service_name, &self.interner)?
-        {
-            return Ok(wait);
+        if service_boundary(service, txn_id, service_name, &self.interner)? == Acquire::Wait {
+            return Ok(Acquire::Wait);
         }
         let var_state = service.vars.get_mut(&var).ok_or_else(|| {
             EvalError::VarNotFound(format!("Variable '{}' not found", self.interner.get(var)))
@@ -3682,7 +3683,7 @@ impl Manager {
                     "transaction died contending for read lock on '{}'",
                     self.interner.get(var)
                 ))),
-                crate::runtime::txn::WaitDie::Wait => Ok(Acquire::Wait(WaitKey::Member(sid, var))),
+                crate::runtime::txn::WaitDie::Wait => Ok(Acquire::Wait),
             }
         }
     }
@@ -3708,19 +3709,20 @@ impl Manager {
 
     /// Take the lock `tid` wants, recorded in its entry, or register to wait
     /// for it, in the same step so that no release falls between them. A
-    /// grant can make a younger waiter of the service die (`wake`). An
-    /// aborted transaction takes and waits for nothing: its abort has failed
-    /// its waits already, and nothing would end a new one. Past the shutdown
-    /// deadline, nothing would grant a wait either, so it is refused
+    /// grant can make a younger waiter of the service die (`wake`). A
+    /// transaction that no longer takes locks (`check_locks_accepted`), such
+    /// as an aborted one, takes and waits for nothing: what closed its lock
+    /// admission has failed its waits already, and nothing would end a new
+    /// one. Past the shutdown deadline, nothing would grant a wait either, so
+    /// it is refused
     pub(crate) fn lock(&mut self, tid: &TxnId, want: Want) -> Result<(), Blocked> {
         self.check_txn(tid)?;
-        let key = match self.try_acquire(tid, want)? {
-            Acquire::Held => {
-                self.wake(&self.service_net_id_for_name(want.service()));
-                return Ok(());
-            }
-            Acquire::Wait(key) => key,
-        };
+        self.check_locks_accepted(tid)?;
+        let sid = self.service_net_id_for_name(want.service());
+        if self.try_acquire(tid, want)? == Acquire::Held {
+            self.wake(&sid);
+            return Ok(());
+        }
         if self
             .shutdown_deadline
             .is_some_and(|at| TimerInstant::now() >= at)
@@ -3728,7 +3730,7 @@ impl Manager {
             return Err(shutting_down().into());
         }
         let (grant, wait) = oneshot::channel();
-        let waiters = self.waiters.entry(key).or_default();
+        let waiters = self.waiters.entry(sid).or_default();
         let at = waiters.partition_point(|waiter| waiter.tid < *tid);
         waiters.insert(
             at,
@@ -3752,36 +3754,26 @@ impl Manager {
     /// Settle the waiters for the locks of service `sid`, oldest first, after
     /// a lock there was released or granted. Each acquisition runs again:
     /// held, it is recorded in the waiter's entry and granted; a holder now
-    /// older than the waiter makes it die (wait-die); else it waits on, for
-    /// the key it now waits for, perhaps another member a service lock
-    /// needs. An older waiter still blocked holds up no younger one that can
-    /// take its lock, such as a holder's upgrade the older waits for. One
-    /// that no longer waits, or whose transaction has gone or aborted, is
-    /// dropped
+    /// older than the waiter makes it die (wait-die); else it waits on,
+    /// perhaps now for another member a service lock needs. An older waiter
+    /// still blocked holds up no younger one that can take its lock, such as
+    /// a holder's upgrade the older waits for. One that no longer waits is
+    /// dropped, and one whose transaction no longer takes locks is refused
     fn wake(&mut self, sid: &ServiceNetId) {
-        let keys: Vec<WaitKey> = self
-            .waiters
-            .keys()
-            .filter(|key| key.service() == sid)
-            .cloned()
-            .collect();
-        let mut waiting: Vec<Waiter> = keys
-            .iter()
-            .flat_map(|key| self.waiters.remove(key).unwrap_or_default())
-            .collect();
-        waiting.sort_by(|a, b| a.tid.cmp(&b.tid));
+        let Some(waiting) = self.waiters.remove(sid) else {
+            return;
+        };
+        let mut still = Vec::new();
         for waiter in waiting {
             if waiter.grant.is_closed() {
                 continue;
             }
             let outcome = match self.txns.get(&waiter.tid) {
-                Some(entry) if entry.state != TxnState::Aborted => {
-                    self.try_acquire(&waiter.tid, waiter.want)
-                }
-                _ => Err(aborted(&waiter.tid)),
+                Some(entry) if entry.accepts_locks() => self.try_acquire(&waiter.tid, waiter.want),
+                _ => Err(locks_refused(&waiter.tid)),
             };
             match outcome {
-                Ok(Acquire::Wait(key)) => self.waiters.entry(key).or_default().push(waiter),
+                Ok(Acquire::Wait) => still.push(waiter),
                 Ok(Acquire::Held) => {
                     let _ = waiter.grant.send(Ok(()));
                 }
@@ -3789,6 +3781,9 @@ impl Manager {
                     let _ = waiter.grant.send(Err(error));
                 }
             }
+        }
+        if !still.is_empty() {
+            self.waiters.insert(sid.clone(), still);
         }
     }
 
@@ -3802,51 +3797,34 @@ impl Manager {
         self.waiters.retain(|_, waiters| !waiters.is_empty());
     }
 
-    /// Helper to get all locked keys (variables and service locks) for a transaction
-    fn all_locked_keys(&self, txn: &Transaction) -> HashSet<WaitKey> {
-        let mut keys = HashSet::new();
-        for (sid, var) in &txn.locked {
-            keys.insert(WaitKey::Member(sid.clone(), *var));
-        }
-        for sid in &txn.service_locked {
-            keys.insert(WaitKey::Service(sid.clone()));
-        }
-        keys
-    }
-
-    /// Release all locks (both member and service level) held by a transaction
+    /// Release all locks (both member and service level) held by a
+    /// transaction, the one place locks are released, then grant what waits
+    /// for the locks of their services (`wake`)
     pub fn release_all_locks(&mut self, tid: &TxnId) {
         let Some(entry) = self.txns.get(tid) else {
             return;
         };
-        let keys = self.all_locked_keys(&entry.txn);
-        self.release_locks(&keys, tid);
-    }
-
-    /// Release `locked`, then grant what waits for the locks of their
-    /// services (`wake`)
-    fn release_locks(&mut self, locked: &HashSet<WaitKey>, txn_id: &TxnId) {
-        for key in locked {
-            match key {
-                WaitKey::Service(sid) => {
-                    if let Some(service) = self.service_by_net_id_mut(sid) {
-                        if service.service_lock.as_ref() == Some(txn_id) {
-                            service.service_lock = None;
-                        }
-                    }
-                }
-                WaitKey::Member(sid, var) => {
-                    if let Some(service) = self.service_by_net_id_mut(sid) {
-                        if let Some(var_state) = service.vars.get_mut(var) {
-                            var_state.lock.release(txn_id);
-                        }
-                    }
+        let members: Vec<_> = entry.txn.locked.iter().cloned().collect();
+        let services: HashSet<ServiceNetId> = entry.txn.service_locked.clone();
+        for sid in &services {
+            if let Some(service) = self.service_by_net_id_mut(sid) {
+                if service.service_lock.as_ref() == Some(tid) {
+                    service.service_lock = None;
                 }
             }
         }
-        let services: HashSet<&ServiceNetId> = locked.iter().map(WaitKey::service).collect();
-        for sid in services {
-            self.wake(sid);
+        let mut released = services;
+        for (sid, var) in members {
+            if let Some(var_state) = self
+                .service_by_net_id_mut(&sid)
+                .and_then(|service| service.vars.get_mut(&var))
+            {
+                var_state.lock.release(tid);
+            }
+            released.insert(sid);
+        }
+        for sid in released {
+            self.wake(&sid);
         }
     }
 
@@ -3898,7 +3876,10 @@ impl Manager {
             .get_mut(tid)
             .expect("transaction entry must exist");
         entry.participants_frozen = true;
-        entry.txn.participants.iter().cloned().collect()
+        let participants = entry.txn.participants.iter().cloned().collect();
+        // A lock request still waiting can no longer take its lock
+        self.fail_waiters(|waiting| waiting == tid, || locks_refused(tid));
+        participants
     }
 
     /// Borrow an existing transaction's data by ID.
@@ -3966,6 +3947,18 @@ impl Manager {
         }
     }
 
+    /// Mark `tid` aborted, and end with its abort every wait of its
+    /// executions here, for a reply or a lock, so none outlives it. Shared by
+    /// a failed participant (`fail_txn`), its originator's own abort
+    /// (`begin_abort`) and a peer's (`abort_txn`)
+    fn doom(&mut self, tid: &TxnId) {
+        if let Some(entry) = self.txns.get_mut(tid) {
+            entry.state = TxnState::Aborted;
+        }
+        self.fail_replies(|pending| pending.tid.as_ref() == Some(tid), || aborted(tid));
+        self.fail_waiters(|waiting| waiting == tid, || aborted(tid));
+    }
+
     /// A participant execution of `tid` failed: mark it `Aborted` and release
     /// its local locks. Its participants are left for its originator's
     /// abort, which reaches them through this entry (`abort_txn`): aborting
@@ -3973,10 +3966,7 @@ impl Manager {
     /// transaction's chain, which awaits this node's reply with the cause of
     /// the failure. With none, the entry goes once its last execution leaves
     pub(crate) fn fail_txn(&mut self, tid: &TxnId, execution: TxnExecution) {
-        if let Some(entry) = self.txns.get_mut(tid) {
-            entry.state = TxnState::Aborted;
-        }
-        self.fail_waiters(|waiting| waiting == tid, || aborted(tid));
+        self.doom(tid);
         self.release_all_locks(tid);
         self.leave_txn(tid, execution);
     }
@@ -4103,8 +4093,9 @@ impl Manager {
     /// once, for the abort forwarding it then owns: the execution returned
     /// keeps the entry meanwhile
     pub(crate) fn begin_abort(&mut self, tid: &TxnId) -> Option<(Vec<Address>, TxnExecution)> {
-        let entry = self.txns.get_mut(tid)?;
-        entry.state = TxnState::Aborted;
+        self.txns.get(tid)?;
+        self.doom(tid);
+        let entry = self.txns.get_mut(tid).expect("checked above");
         let participants = std::mem::take(&mut entry.txn.participants);
         Some((participants.into_iter().collect(), entry.enter()))
     }
@@ -4122,22 +4113,20 @@ impl Manager {
     /// finishes it; the acknowledgement cannot say so until #54. An absent
     /// one has nothing left to forward
     pub(crate) fn abort_txn(&mut self, tid: &TxnId) -> Option<Work> {
-        if self
+        if !self
             .txns
             .get(tid)
-            .is_some_and(|entry| entry.state == TxnState::Committing)
+            .is_some_and(|entry| entry.state != TxnState::Committing)
         {
             return None;
         }
-        let entry = self.txns.get_mut(tid)?;
-        entry.state = TxnState::Aborted;
+        self.doom(tid);
+        let entry = self.txns.get_mut(tid).expect("checked above");
         let participants: Vec<_> = std::mem::take(&mut entry.txn.participants)
             .into_iter()
             .collect();
         let forwarding = (!participants.is_empty()).then(|| entry.enter());
         let idle = entry.active_execs() == 0;
-        self.fail_replies(|pending| pending.tid.as_ref() == Some(tid), || aborted(tid));
-        self.fail_waiters(|waiting| waiting == tid, || aborted(tid));
         self.release_all_locks(tid);
         if idle {
             self.txns.remove(tid);
@@ -4152,9 +4141,7 @@ impl Manager {
     /// Refuse a lock request for `tid` (`TxnEntry::accepts_locks`)
     pub(crate) fn check_locks_accepted(&self, tid: &TxnId) -> Result<(), EvalError> {
         if self.refuses_locks(tid) {
-            return Err(EvalError::RunningTransaction(format!(
-                "cannot acquire locks for committing or aborting transaction {tid:?}"
-            )));
+            return Err(locks_refused(tid));
         }
         Ok(())
     }
@@ -4165,7 +4152,6 @@ impl Manager {
         service_name: Symbol,
         txn_id: &TxnId,
     ) -> Result<Acquire, EvalError> {
-        let sid = self.service_net_id_for_name(service_name);
         let service = self.services.get_mut(&service_name).ok_or_else(|| {
             EvalError::ServiceNotFound(format!(
                 "Service '{}' not found",
@@ -4189,31 +4175,31 @@ impl Manager {
                     self.interner.get(service_name)
                 )));
             } else {
-                return Ok(Acquire::Wait(WaitKey::Service(sid.clone())));
+                return Ok(Acquire::Wait);
             }
         }
 
         // Step 2: Defensive O(N) scan across member variables
         // Before granting the service-level lock, scan all member
         // variables to ensure no other transaction holds an active
-        // member lock. If contention exists, apply wait-die against
-        // the oldest lock holder on that variable
-        for (var_name, var_state) in &service.vars {
-            if let Some(other_holder) = var_state.lock.oldest_other_holder(txn_id) {
-                let holder_older = &other_holder < txn_id;
-                if holder_older {
-                    return Err(EvalError::WaitDieAbort(format!(
-                        "transaction died contending for service lock on '{}'",
-                        self.interner.get(service_name)
-                    )));
-                } else {
-                    return Ok(Acquire::Wait(WaitKey::Member(sid, *var_name)));
-                }
+        // member lock. The service lock conflicts with every one, so
+        // wait-die applies against the oldest holder of any of them
+        let oldest = service
+            .vars
+            .values()
+            .filter_map(|var_state| var_state.lock.oldest_other_holder(txn_id))
+            .min();
+        match oldest {
+            Some(holder) if holder < *txn_id => Err(EvalError::WaitDieAbort(format!(
+                "transaction died contending for service lock on '{}'",
+                self.interner.get(service_name)
+            ))),
+            Some(_) => Ok(Acquire::Wait),
+            None => {
+                service.service_lock = Some(txn_id.clone());
+                Ok(Acquire::Held)
             }
         }
-
-        service.service_lock = Some(txn_id.clone());
-        Ok(Acquire::Held)
     }
 
     /// The local part of a lock group acquisition: direct locks and
@@ -6295,8 +6281,7 @@ mod tests {
     #[tokio::test]
     async fn test_wait_die_older_takes_wait_path() {
         // Wait-die: an older transaction contending for a lock held by
-        // a younger transaction takes the wait path, carrying the
-        // contended `WaitKey` to wait on
+        // a younger transaction takes the wait path
         let mut tc = TestContext::new();
         tc.node
             .create_service(
@@ -6330,7 +6315,7 @@ mod tests {
                 .unwrap()
                 .lock = crate::runtime::txn::VarLock::WriteLocked(younger);
             let result = m.acquire_write_lock(tc.s1, tc.x, &older, false);
-            assert!(matches!(result, Ok(Acquire::Wait(_))), "{result:?}");
+            assert!(matches!(result, Ok(Acquire::Wait)), "{result:?}");
         });
     }
 

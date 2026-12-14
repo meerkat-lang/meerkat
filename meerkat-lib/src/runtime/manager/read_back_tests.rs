@@ -516,6 +516,27 @@ async fn repeated_read_back_sees_an_intervening_write() {
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
 }
 
+/// A def cycle across nodes, which only a transaction's own write can make,
+/// is reported as one rather than recursing: `a.x` calls `a.f`, which the
+/// transaction set to read `b.y`, which `b` computes from `a.x`. The
+/// read-back of `a.x` finds it being computed under the transaction
+#[tokio::test]
+async fn cross_node_def_cycle_is_reported() {
+    let (mut a, a_address) =
+        TestNode::listening("service a { var f = fn (n: int) => n; pub def x = f(0); }").await;
+    let (mut b, b_address) = node_importing(
+        "service a { var f = fn (n: int) => n; pub def x = f(0); } service b { pub def y = a.x; }",
+        "a",
+        &a_address,
+    )
+    .await;
+    a.import("b", &b_address);
+    let stmts = parse_action(&mut a, "f = fn (n: int) => b.y; assert(x == 0);");
+    let error = run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap_err();
+    assert!(error.to_string().contains("Cyclic definition"), "{error}");
+    settle_txns(vec![&mut a, &mut b]).await;
+}
+
 /// A remote def read under a transaction is computed by its owner from the
 /// transaction's view, so it reflects a write a composed action made earlier
 /// in the transaction, and the history of what it was computed from reaches

@@ -4,33 +4,14 @@ use crate::net::{Address, ServiceNetId};
 use crate::runtime::ast::Value;
 use crate::runtime::interner::Symbol;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Mutex;
 use web_time::{SystemTime, UNIX_EPOCH};
 
-/// Key identifying a lockable resource (service or member), and the
-/// waiters for it
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum WaitKey {
-    /// Service-level lock resource key
-    Service(ServiceNetId),
-    /// Member-level variable lock resource key
-    Member(ServiceNetId, Symbol),
-}
-
-impl WaitKey {
-    /// The service the resource belongs to
-    pub fn service(&self) -> &ServiceNetId {
-        match self {
-            WaitKey::Service(sid) | WaitKey::Member(sid, _) => sid,
-        }
-    }
-}
-
-/// The one lock a transaction waiting on a `WaitKey` wants, by service and
-/// member name. Granting it re-runs the acquisition
+/// The one lock a waiting transaction wants, by service and member name.
+/// Granting it re-runs the acquisition
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Want {
     Read(Symbol, Symbol),
@@ -374,12 +355,11 @@ pub struct Transaction {
     pub(crate) participant_writes: HashSet<(Symbol, Symbol)>,
 }
 
-/// A def an execution is computing on read, with the pair each member read
-/// returned. An execution keeps its own, innermost last: a def already there
-/// is a cycle
-#[derive(Debug)]
+/// The pair each member read returned, in a def an execution is computing
+/// on read. An execution keeps its own, innermost last, so another
+/// execution of the transaction never records into or pops it
+#[derive(Debug, Default)]
 pub(crate) struct Computing {
-    pub(crate) def: (Symbol, Symbol),
     pub(crate) reads: HashMap<(Symbol, Symbol), ReadEntry>,
 }
 
@@ -423,6 +403,9 @@ pub struct TxnEntry {
     /// Number of active executions currently operating on this transaction on
     /// this node (including nested `LockRequest`s and abort forwarding).
     active_execs: Rc<Cell<usize>>,
+    /// The defs being computed on read under this transaction here, by any
+    /// of its executions (`TxnEntry::compute`)
+    computing: Rc<RefCell<HashSet<(Symbol, Symbol)>>>,
     /// Set before copying the commit recipients. No lock callback may add
     /// reservations or participants after that boundary, even if its owner
     /// is still executing while it waits for commit acknowledgements.
@@ -435,6 +418,7 @@ impl TxnEntry {
             txn,
             state: TxnState::Active,
             active_execs: Rc::default(),
+            computing: Rc::default(),
             participants_frozen: false,
         }
     }
@@ -460,6 +444,20 @@ impl TxnEntry {
                 && self.active_execs() > 0)
     }
 
+    /// Mark `def` as being computed under this transaction until the guard
+    /// returned is dropped, or `None` if it is already: reading it again is
+    /// then a cycle, even when the read comes back from another node, as a
+    /// transaction has one sequential chain of executions
+    pub(crate) fn compute(&self, def: (Symbol, Symbol)) -> Option<DefComputation> {
+        self.computing
+            .borrow_mut()
+            .insert(def)
+            .then(|| DefComputation {
+                computing: self.computing.clone(),
+                def,
+            })
+    }
+
     pub(crate) fn enter(&self) -> TxnExecution {
         let nested = self.active_execs() > 0;
         self.active_execs.set(self.active_execs() + 1);
@@ -467,6 +465,21 @@ impl TxnEntry {
             active_execs: self.active_execs.clone(),
             nested,
         }
+    }
+}
+
+/// A def being computed under a transaction (`TxnEntry::compute`), until
+/// this is dropped, on every exit including cancellation. It owns no
+/// transaction data and never borrows the manager on drop
+#[must_use = "keep the computation guard alive until the def is computed"]
+pub(crate) struct DefComputation {
+    computing: Rc<RefCell<HashSet<(Symbol, Symbol)>>>,
+    def: (Symbol, Symbol),
+}
+
+impl Drop for DefComputation {
+    fn drop(&mut self) {
+        self.computing.borrow_mut().remove(&self.def);
     }
 }
 

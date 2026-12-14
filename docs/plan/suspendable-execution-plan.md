@@ -753,23 +753,42 @@ As built:
   repeated read lock is kept, not re-taken, and `assign` and
   `append_table_row` buffer only after `begin_write` has the lock, so a
   value is never cloned for a retry.
-- Waiters are kept per `WaitKey`, oldest first. `Manager::wake(service)`
-  settles every waiter on that service's keys in age order, after any
-  release (`release_locks`) and after any grant (`lock`): each acquisition
-  runs again, and is granted, told to die, or moved to the key it now waits
-  for. Settling the whole service at once covers a `Service` want that waits
-  on a member key, and member waiters behind a new service lock, with one
-  rule. A waiter whose receiver is closed, or whose entry has gone or
-  aborted, is dropped or refused. `pass_on` and the loop's `take_woken` go:
-  the grant wakes the task itself.
-- `abort_txn` and `fail_txn` fail their transaction's waiters, and
-  `stop_waiting` fails them all; past the shutdown deadline `lock` refuses
-  to wait.
+- Waiters are kept per service, not per `WaitKey`, oldest first, and
+  `WaitKey` goes. `Manager::wake(service)` settles that service's waiters
+  in age order, after any release (`release_all_locks`, now the one place
+  locks are released) and after any grant (`lock`): each acquisition runs
+  again, and is granted or told to die, or waits on. Settling the whole
+  service at once covers a `Service` want waiting on one member after
+  another, and member waiters behind a new service lock, with one rule, so
+  no waiter moves between queues. A waiter whose receiver is closed is
+  dropped, and one whose transaction no longer takes locks
+  (`TxnEntry::accepts_locks`) is refused. `pass_on` and the loop's
+  `take_woken` go: the grant wakes the task itself.
+- `lock` refuses a transaction that no longer takes locks, aborted or past
+  closing its lock admission, before acquiring or waiting. Closing it
+  (`freeze_participants`) fails the transaction's waiters, so a lock request
+  waiting under a committing transaction is never granted a lock nothing
+  would release. A service lock weighs wait-die against the oldest holder
+  of any member, not the first one met.
+- The three ways a transaction is aborted here, a failed participant
+  (`fail_txn`), its originator's own abort (`begin_abort`) and a peer's
+  (`abort_txn`), share `Manager::doom`, which fails its executions' reply
+  and lock waits; `stop_waiting` fails them all, and past the shutdown
+  deadline `lock` refuses to wait.
 - Keepalives come from `Manager::served`, the requests being served,
   registered when dispatch starts their work and removed by
   `finish_serving` when answered, for transactional and standalone requests
   alike. `owes_peers` no longer counts waiting work: it is a task the runtime
   counts.
+- Defs being computed on read are marked on the transaction's entry
+  (`TxnEntry::compute`, released by a guard on every exit), as well as each
+  execution keeping its own frames of reads. A read reaching a def being
+  computed, here or through a read-back from another node, is a cycle,
+  which a transaction's own write of a function value can make across
+  nodes; checking only the execution's frames let it recurse between them.
+- `execute_transaction` passes every failure, including one from its
+  commit's lock step, through `finish_txn`, so a doomed attempt is never
+  retried.
 - `ParkedRequest` became `TxnRequest` and `Work::Parked` became
   `Work::Joined`, answered by `Manager::answer`.
 - Read-backs are served: the dispatcher's rejection arms,
@@ -794,8 +813,9 @@ As built:
   `LockAcquisition`) and the transaction-wide abort a failed nested lock
   request sent the peers it added (raised on #350), and keeps the failure's
   own cause, rather than an abort, as the error on every node up the chain.
-- Deleted as the plan lists, and also `WaitKey`'s description for a
-  reported wait (`describe_wait_key`) and the update's rendering of a wait.
+- Deleted as the plan lists, and also `WaitKey`, `describe_wait_key`,
+  `all_locked_keys` and `release_locks`, and the update's rendering of a
+  wait.
 - Evidence: `manager::lock_tests` covers the lock-grant interleavings above
   (a release in the same step as the registrations granting the oldest and
   making younger waiters die, compatible readers granted together, an older
@@ -812,7 +832,12 @@ As built:
   `failed_read_back_keeps_its_cause_and_cleans_up`,
   `read_back_memo_is_forgotten_when_the_action_returns` and
   `repeated_read_back_sees_an_intervening_write`;
-  `an_aborted_waiter_does_not_wait_again` covers the abort after a grant.
+  `an_aborted_waiter_does_not_wait_again` covers the abort after a grant,
+  `closing_lock_admission_ends_a_waiting_lock_request`,
+  `an_originators_abort_ends_nested_waits` and
+  `a_service_lock_dies_behind_any_older_member_holder` the review's other
+  findings, and `cross_node_def_cycle_is_reported` a cycle through a
+  read-back.
   `suspended_action_test.rs` replaces `parked_replay_test.rs`: composed
   actions before a lock wait run once, successive actions keep earlier
   writes, and an abort ends a waiting action and reaches its participants.

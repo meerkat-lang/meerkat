@@ -111,8 +111,9 @@ impl ManagerHandle {
                     })
                     .await
                     .map(|()| effect),
-                Err(error) => self.with(|m| m.finish_txn(&txn_id, Err(error))),
+                Err(error) => Err(error),
             };
+            let effect = self.with(|m| m.finish_txn(&txn_id, effect));
             let error = match effect {
                 Ok(effect) => {
                     // A participant may refuse Commit after local writes were

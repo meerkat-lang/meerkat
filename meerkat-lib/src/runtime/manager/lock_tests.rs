@@ -174,19 +174,81 @@ async fn a_service_waiter_moves_to_each_member_it_waits_for() {
         m.lock(&hy, Want::Write(s, y, false)).unwrap();
         let mut grant = must_wait(m, &svc, Want::Service(s));
         let sid = m.service_net_id_for_name(s);
-        let first = m.waiters.keys().next().unwrap().clone();
-        let (first_holder, second_holder, second) = if first == WaitKey::Member(sid.clone(), x) {
-            (hx, hy, WaitKey::Member(sid.clone(), y))
-        } else {
-            (hy, hx, WaitKey::Member(sid.clone(), x))
-        };
-        m.release_all_locks(&first_holder);
+        m.release_all_locks(&hx);
         assert!(outcome(&mut grant).is_none());
-        assert_eq!(m.waiters.keys().collect::<Vec<_>>(), vec![&second]);
-        m.release_all_locks(&second_holder);
+        assert!(m.waits_for_lock(&svc));
+        m.release_all_locks(&hy);
         assert!(granted(&mut grant));
         assert_eq!(m.services[&s].service_lock, Some(svc.clone()));
         assert!(m.txn(&svc).service_locked.contains(&sid));
+    });
+}
+
+/// A service lock conflicts with every member lock, so wait-die weighs it
+/// against the oldest holder of any of them: a requester younger than one
+/// dies, whichever members it meets first
+#[tokio::test]
+async fn a_service_lock_dies_behind_any_older_member_holder() {
+    let (mut node, s, x, y) = node().await;
+    node.with(|m| {
+        let [older, svc, younger] = [aged(1), aged(5), aged(10)];
+        let _executions = enter(m, &[&older, &svc, &younger]);
+        m.lock(&younger, Want::Write(s, x, false)).unwrap();
+        m.lock(&older, Want::Write(s, y, false)).unwrap();
+        assert!(matches!(
+            m.lock(&svc, Want::Service(s)),
+            Err(Blocked::Error(EvalError::WaitDieAbort(_)))
+        ));
+        assert!(!m.waits_for_lock(&svc));
+    });
+}
+
+/// A lock request waiting under a committing transaction, while its owner
+/// still forwards work, is refused when the owner closes lock admission
+/// (`freeze_participants`), and is never granted the lock afterwards, which
+/// nothing would then release
+#[tokio::test]
+async fn closing_lock_admission_ends_a_waiting_lock_request() {
+    let (mut node, s, x, _) = node().await;
+    node.with(|m| {
+        let [tid, younger] = [aged(1), aged(10)];
+        let _executions = enter(m, &[&tid, &younger]);
+        m.lock(&younger, Want::Write(s, x, false)).unwrap();
+        m.txns.get_mut(&tid).unwrap().state = TxnState::Committing;
+        let _nested = m.enter_txn(&tid);
+        let mut grant = must_wait(m, &tid, Want::Write(s, x, false));
+        m.freeze_participants(&tid);
+        assert!(matches!(
+            outcome(&mut grant),
+            Some(Err(EvalError::RunningTransaction(_)))
+        ));
+        assert!(matches!(
+            m.lock(&tid, Want::Read(s, x)),
+            Err(Blocked::Error(_))
+        ));
+        m.release_all_locks(&younger);
+        assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
+    });
+}
+
+/// An originator's own abort (`begin_abort`) ends the lock waits of the
+/// executions nested in its transaction here, such as a read-back, as a
+/// peer's abort does
+#[tokio::test]
+async fn an_originators_abort_ends_nested_waits() {
+    let (mut node, s, x, _) = node().await;
+    node.with(|m| {
+        let [tid, younger] = [aged(1), aged(10)];
+        let _executions = enter(m, &[&tid, &younger]);
+        m.lock(&younger, Want::Write(s, x, false)).unwrap();
+        let _nested = m.enter_txn(&tid);
+        let mut grant = must_wait(m, &tid, Want::Read(s, x));
+        let (_, _forwarding) = m.begin_abort(&tid).unwrap();
+        assert!(matches!(
+            outcome(&mut grant),
+            Some(Err(EvalError::RunningTransaction(_)))
+        ));
+        assert!(m.waiters.is_empty());
     });
 }
 

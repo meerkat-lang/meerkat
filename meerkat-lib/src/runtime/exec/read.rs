@@ -71,7 +71,9 @@ impl ManagerHandle {
     /// member read returned. Evaluation has an empty environment and no batch
     /// of inputs, so every member it reads goes through `read` under `tid`,
     /// and is locked until the transaction ends. The def's frame, owned by
-    /// this execution, detects a cycle, and is popped on every exit.
+    /// this execution, is popped on every exit. The transaction's entry marks
+    /// the def as being computed meanwhile, so a read reaching it again,
+    /// here or through a read-back from another node, is a cycle.
     pub(crate) async fn evaluate_def(
         &mut self,
         def: (Symbol, Symbol),
@@ -79,20 +81,18 @@ impl ManagerHandle {
         tid: &TxnId,
         frames: &mut Vec<Computing>,
     ) -> Result<(Value, HashMap<(Symbol, Symbol), ReadEntry>), EvalError> {
-        if frames.iter().any(|frame| frame.def == def) {
-            return Err(self.with(|m| {
+        let computing = self.with(|m| {
+            m.txns[tid].compute(def).ok_or_else(|| {
                 EvalError::RuntimeError(format!(
                     "Cyclic definition: '{}.{}' depends on itself",
                     m.interner.get(def.0),
                     m.interner.get(def.1)
                 ))
-            }));
-        }
-        frames.push(Computing {
-            def,
-            reads: HashMap::new(),
-        });
+            })
+        })?;
+        frames.push(Computing::default());
         let value = eval_in(code, &[], self, def.0, Some(tid), frames).await;
+        drop(computing);
         let frame = frames.pop().expect("pushed above");
         Ok((value?, frame.reads))
     }

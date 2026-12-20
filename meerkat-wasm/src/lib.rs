@@ -49,18 +49,67 @@ fn status(msg: &str) {
     }
 }
 
-/// The `html` def to render: the first loaded service that declares one.
-/// Imported services run on the server, so they are not among these
-fn html_def(manager: &mut Manager) -> Option<Expr> {
+/// Report why nothing can be rendered: in `out`, and on the loading screen,
+/// which is all a page loaded from URL parameters shows until a render,
+/// with its spinner stopped
+fn report(msg: &str) {
+    status(msg);
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+        return;
+    };
+    if let Some(el) = doc.get_element_by_id("status-text") {
+        el.set_text_content(Some(msg));
+    }
+    if let Ok(Some(spinner)) = doc.query_selector("#status .spinner") {
+        spinner.remove();
+    }
+}
+
+/// The `html` def to render: that of the first service `loaded` (in
+/// declaration order) that declares one, or else the first service's, which
+/// renders if a code update adds it. Imported services run on the server,
+/// so they are not among these
+fn html_def(manager: &mut Manager, loaded: &[Symbol]) -> Option<Expr> {
     let html = manager.interner.insert("html");
-    manager
-        .services
+    let declares = |service: &Symbol| {
+        manager
+            .services
+            .get(service)
+            .is_some_and(|svc| svc.vars.contains_key(&html))
+    };
+    let service_name = *loaded
         .iter()
-        .find(|(_, svc)| svc.vars.contains_key(&html))
-        .map(|(&service_name, _)| Expr::MemberAccess {
-            service_name,
-            member_name: html,
-        })
+        .find(|service| declares(service))
+        .or(loaded.first())?;
+    Some(Expr::MemberAccess {
+        service_name,
+        member_name: html,
+    })
+}
+
+thread_local! {
+    /// Clicks submitted, finished, and failed, for the page and its tests:
+    /// recorded as the `data-clicks-*` attributes of the document's body
+    static CLICK_COUNTS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+/// Count a click as submitted (0), finished (1) or failed (2)
+fn count_click(which: usize) {
+    let counts = CLICK_COUNTS.with(|c| {
+        let mut counts = c.get();
+        counts[which] += 1;
+        c.set(counts);
+        counts
+    });
+    let Some(body) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.body())
+    else {
+        return;
+    };
+    for (name, n) in ["submitted", "finished", "failed"].iter().zip(counts) {
+        let _ = body.set_attribute(&format!("data-clicks-{}", name), &n.to_string());
+    }
 }
 
 /// Render each value of the `html` def the runtime sends, as it arrives,
@@ -74,8 +123,8 @@ async fn render(mut html: Observations, actions: RuntimeHandle) {
                 // previous render's listeners went with them
                 attach_handlers(&actions, h.handlers().to_vec());
             }
-            Ok(other) => status(&format!("html is not HTML: {:?}", other)),
-            Err(e) => status(&format!("html has no value: {}", e)),
+            Ok(other) => report(&format!("html is not HTML: {:?}", other)),
+            Err(e) => report(&format!("html has no value: {}", e)),
         }
     }
 }
@@ -138,13 +187,25 @@ fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>) {
                 })],
                 env: Vec::new(),
             };
+            count_click(0);
             match actions.submit(CLICKS, run) {
                 Ok(outcome) => wasm_bindgen_futures::spawn_local(async move {
-                    if let Ok(Err(e)) = outcome.await {
+                    let failure = match outcome.await {
+                        Ok(Ok(_)) => None,
+                        Ok(Err(e)) => Some(e.to_string()),
+                        Err(_) => Some("the runtime stopped".to_string()),
+                    };
+                    if let Some(e) = failure {
                         status(&format!("action failed: {}", e));
+                        count_click(2);
                     }
+                    count_click(1);
                 }),
-                Err(e) => status(&format!("action failed: {}", e)),
+                Err(e) => {
+                    status(&format!("action failed: {}", e));
+                    count_click(2);
+                    count_click(1);
+                }
             }
         });
         let _ = target
@@ -183,7 +244,7 @@ pub async fn load_service(server_ws_addr: String, path: String) -> Result<String
 
     let mut runtime = Runtime::new(manager);
     let mut handle = runtime.fork();
-    let summary = runtime
+    let (summary, loaded) = runtime
         .serve_until(async move { load(&mut handle, &path, server_addr).await })
         .await
         .map_err(js_err)?;
@@ -191,7 +252,7 @@ pub async fn load_service(server_ws_addr: String, path: String) -> Result<String
 
     // The runtime sends the html def's current value at once, then each
     // change as the commit or delivery that makes it is handled
-    let html = match runtime.with(html_def) {
+    let html = match runtime.with(|m| html_def(m, &loaded)) {
         Some(def) => Some(runtime.observe(def).map_err(js_err)?),
         None => None,
     };
@@ -206,12 +267,13 @@ pub async fn load_service(server_ws_addr: String, path: String) -> Result<String
 
 /// Fetch the `.mkt` at `path` from `server_addr`, parse it, and load it:
 /// its imports are registered as remote, and its services instantiated,
-/// subscribing to what they read. Returns a summary of what was loaded
+/// subscribing to what they read. Returns a summary of what was loaded, and
+/// the services instantiated, in declaration order
 async fn load(
     handle: &mut ManagerHandle,
     path: &str,
     server_addr: Address,
-) -> Result<String, meerkat_lib::runtime::interpreter::EvalError> {
+) -> Result<(String, Vec<Symbol>), meerkat_lib::runtime::interpreter::EvalError> {
     // 1. Fetch source.
     let source = handle
         .fetch_service_source(path, server_addr.clone())
@@ -224,6 +286,7 @@ async fn load(
 
     // 3. Load: imports -> remote, services -> instantiate (auto-subscribes).
     let mut summary = String::new();
+    let mut loaded = Vec::new();
     for stmt in stmts {
         match stmt {
             Stmt::Import {
@@ -238,6 +301,7 @@ async fn load(
             }
             Stmt::Service { name, decls } => {
                 handle.create_service(name, decls).await?;
+                loaded.push(name);
                 let name = handle.with(|m| m.interner.get(name).to_string());
                 summary.push_str(&format!("service {} instantiated\n", name));
             }
@@ -247,5 +311,5 @@ async fn load(
     if summary.is_empty() {
         summary.push_str("(no services or imports found)");
     }
-    Ok(summary)
+    Ok((summary, loaded))
 }

@@ -549,9 +549,17 @@ other, and the `try_borrow_mut` retries, `serve_network_events` and
   task's commit, so a change arrives with the commit or delivery that makes
   it. Like watches they read only stored local values, refuse a remote read
   (#317), and close at shutdown with session outputs; a dropped receiver
-  stops being checked.
-- The browser observes the first loaded service's `html` def and renders
-  each value it is sent, attaching that value's handlers. The render loop,
+  stops being checked. An observer is sent the value as of each check, not
+  every intermediate value: changes committed before the loop next runs
+  arrive as one, which suits rendering. Per rule 7 of the suspendable plan
+  it may see a var's new value before propagation recomputes a def; the
+  def's change follows. Sessions' watches still report each statement.
+- The browser observes the `html` def of the first service it loaded, in
+  declaration order, that declares one (else the first service's, so a code
+  update adding it renders), and renders each value it is sent, attaching
+  that value's handlers. When `html` is missing or not HTML it says so on
+  the loading screen and in `#out`. Clicks are counted in the body's
+  `data-clicks-{submitted,finished,failed}` attributes. The render loop,
   its `view` handle and `meerkat-wasm`'s `gloo-timers` dependency go.
   `meerkat-lib` keeps `gloo-timers` for its wasm timers.
 - Handler semantics are unchanged: an `onclick` binds to the first button,
@@ -569,8 +577,11 @@ Evidence:
   client's change; a click on `client_button.mkt` invoking `s1.inc_x` on the
   server, re-rendering both open pages; and two clicks dispatched in one
   JavaScript turn, so the second is submitted while the first's request is
-  pending, both committing with no failure reported. Passed 9 of 9 local
-  runs. With observers left unchecked, it fails at the pushed update.
+  pending, both committing; the test waits for all three clicks to finish
+  before checking none failed. It also loads `html_not_html.mkt` and checks
+  the diagnostic is shown. With observers left unchecked, it fails at the
+  pushed update; with the page writing the summary over `#out` again, at the
+  diagnostic check.
 - On 2026-12-20, on `main` at `b94f687` plus W, every check in
   `.github/workflows/ci.yml` passed, as did `cargo check -p meerkat-wasm
   --target wasm32-unknown-unknown` and `python3 scripts/test_mkn.py` (40/40).

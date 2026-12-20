@@ -193,12 +193,15 @@ struct Observer {
 
 impl Observer {
     /// Send the expression's value if it changed, as watches do. Returns
-    /// whether the receiver is still there
+    /// whether the receiver is still there; a dropped one is not evaluated
     fn check(&mut self, manager: &Manager) -> bool {
+        if self.sink.is_closed() {
+            return false;
+        }
         let now = eval_now(&self.expr, &[], manager, Symbol::empty(), Snapshot::Local)
             .map_err(|e| e.to_string());
         if now == self.last {
-            return !self.sink.is_closed();
+            return true;
         }
         self.last = now.clone();
         self.sink.send(now).is_ok()
@@ -438,7 +441,17 @@ impl Runtime {
     /// evaluated, such as a def with no value yet. Like a session's watches,
     /// it reads only stored local values, without locks or RPCs, and is
     /// checked after each event the runtime handles, so a change arrives as
-    /// soon as the commit or delivery that makes it, with no polling. An
+    /// soon as the commit or delivery that makes it, with no polling.
+    ///
+    /// What it is sent is the value as of each check, not every value in
+    /// between: a frontend wants the latest state, not a history. Changes
+    /// that tasks commit before the loop next runs arrive as one, and a value
+    /// that changes and changes back may send nothing. To see each
+    /// statement's change, use a session's `Watch`, which its commands report
+    /// at their statement boundaries. Like a watch, it may also see stored
+    /// values between a commit's local install and its propagation, such as
+    /// a var's new value beside a def not yet recomputed; the def's own
+    /// change follows when propagation completes. An
     /// expression that reads a remote service is refused, as for a watch:
     /// observe a local def that reads it instead. Shutdown closes the
     /// receiver along with session outputs; dropping it stops the checks

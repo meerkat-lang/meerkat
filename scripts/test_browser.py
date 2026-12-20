@@ -15,7 +15,10 @@ Exercises the full browser workflow described in docs/web-client.md:
      click runs `s1.inc_x` on the server, and both pages re-render.
   7. Click twice in one JavaScript turn, so the second click is submitted
      while the first click's request to the server is still pending. Both
-     actions commit, and no action reports a failure.
+     actions commit, and once all three clicks have finished (the client's
+     `data-clicks-*` counts), none failed.
+  8. Open `html_not_html.mkt`, whose `html` is not HTML: the loading screen
+     shows why nothing renders, rather than spinning.
 
 Prerequisites:
     cargo build --locked -p meerkat
@@ -53,6 +56,7 @@ DEFAULT_MEERKAT_BIN = (
 DEFAULT_WWW_DIR = REPO_ROOT / "meerkat-wasm" / "www"
 S1_MKT = REPO_ROOT / "meerkat" / "tests" / "s1.mkt"
 CLIENT_BUTTON_MKT = "client_button.mkt"
+HTML_NOT_HTML_MKT = "html_not_html.mkt"
 POKE_S1_MKT = REPO_ROOT / "meerkat" / "tests" / "poke_s1.mkt"
 
 SERVER_READY_LINE = "Server running, press Ctrl+C to stop..."
@@ -459,11 +463,36 @@ def run_browser_test(
                     button.evaluate("b => { b.click(); b.click(); }")
                     expect(button_render).to_contain_text("z = 10", timeout=timeout_ms)
                     expect(render).to_have_text("z = 10", timeout=timeout_ms)
-                    button_out = button_page.locator("#out").inner_text(timeout=timeout_ms)
-                    if "failed" in button_out:
-                        raise AssertionError(f"A click's action failed: {button_out}")
+                    # A pushed value can arrive before its action's commit
+                    # is acknowledged: wait for every click to finish
+                    body = button_page.locator("body")
+                    expect(body).to_have_attribute("data-clicks-submitted", "3")
+                    expect(body).to_have_attribute(
+                        "data-clicks-finished", "3", timeout=timeout_ms
+                    )
+                    failed = body.get_attribute("data-clicks-failed")
+                    if failed != "0":
+                        button_out = button_page.locator("#out").text_content()
+                        raise AssertionError(f"{failed} click(s) failed: {button_out}")
                     if page_errors:
                         raise AssertionError(f"Uncaught browser error(s) during clicks: {page_errors}")
+
+                    # 6. An html def that is not HTML is reported where the
+                    #    page shows it, not left behind the spinner
+                    bad_page = browser.new_page()
+                    observe(bad_page)
+                    bad_page.goto(
+                        build_client_url(httpd.base_url, server.ws_addr, HTML_NOT_HTML_MKT),
+                        wait_until="domcontentloaded",
+                        timeout=timeout_ms,
+                    )
+                    expect(bad_page.locator("#status-text")).to_contain_text(
+                        "html is not HTML", timeout=timeout_ms
+                    )
+                    expect(bad_page.locator("#status .spinner")).to_have_count(0)
+                    if "html is not HTML" not in (bad_page.locator("#out").text_content() or ""):
+                        raise AssertionError("the summary overwrote the render diagnostic in #out")
+                    bad_page.close()
                 except Exception as exc:
                     if page is not None:
                         try:

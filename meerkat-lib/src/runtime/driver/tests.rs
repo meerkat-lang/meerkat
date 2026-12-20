@@ -1773,7 +1773,18 @@ async fn observer_reports_errors_refuses_remote_reads_and_stops_when_dropped() {
     assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
     assert_eq!(runtime.state.observers.len(), 1);
 
+    // A dropped receiver is not evaluated again: an observer whose
+    // expression is now an error would otherwise be evaluated to find that
     drop(observed);
+    runtime.state.observers[0].expr = Expr::Variable {
+        name: symbol(&mut runtime, "unbound"),
+    };
+    let last = runtime.state.observers[0].last.clone();
+    assert!(!runtime.state.observers[0].check(&Manager::default()));
+    assert_eq!(
+        runtime.state.observers[0].last, last,
+        "evaluated after drop"
+    );
     runtime.state.check_watches();
     assert!(runtime.state.observers.is_empty());
 }

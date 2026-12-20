@@ -521,8 +521,15 @@ impl NetworkActor {
                                                 }
                                             }
                                         } else {
-                                            // Not connected dial the relay
-                                            if let Err(e) = swarm.dial(relay_multiaddr.clone()) {
+                                            // Not connected: dial the relay using a fresh ephemeral port
+                                            // rather than `libp2p-tcp`'s default `PortUse::Reuse`, which
+                                            // binds outbound sockets to `0.0.0.0:<listen_port>` and can
+                                            // fail with `EADDRINUSE` on `TIME_WAIT` collisions.
+                                            let dial_opts = libp2p::swarm::dial_opts::DialOpts::unknown_peer_id()
+                                                .address(relay_multiaddr.clone())
+                                                .allocate_new_port()
+                                                .build();
+                                            if let Err(e) = swarm.dial(dial_opts) {
                                                 let _ = reply_tx.send(Err(format!("Failed to dial relay: {:?}", e)));
                                             } else {
                                                 pending_relay = Some(PendingRelayState::Dialing(
@@ -646,8 +653,13 @@ impl NetworkActor {
                 // Call `swarm.dial` with explicit DialOpts to inject the `peer_id`.
                 // If the dial fails asynchronously, this guarantees the OutgoingConnectionError
                 // will include the peer_id so we can clean up `pending_sends` and emit SendFailed.
+                // Request a fresh ephemeral port (`allocate_new_port`): `DialOpts` defaults to
+                // `PortUse::Reuse`, which makes `libp2p-tcp` bind outbound sockets to
+                // `0.0.0.0:<listen_port>` and fail with `EADDRINUSE` (without falling back)
+                // whenever that port collides with a `TIME_WAIT` socket.
                 let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
                     .addresses(vec![multiaddr])
+                    .allocate_new_port()
                     .build();
                 if let Err(e) = swarm.dial(dial_opts) {
                     let _ = event_tx.send(NetworkEvent::SendFailed {
@@ -1136,5 +1148,119 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("received only {}/{TOTAL} messages", seen.len()));
         assert_eq!(seen.len(), TOTAL);
+    }
+
+    fn tcp_port(addr: &Multiaddr) -> u16 {
+        addr.iter()
+            .find_map(|p| match p {
+                Protocol::Tcp(port) => Some(port),
+                _ => None,
+            })
+            .expect("multiaddr has tcp port")
+    }
+
+    /// Outbound dials must allocate a fresh ephemeral source port rather than
+    /// reusing the node's own listening port (`PortUse::Reuse`), which makes
+    /// `libp2p-tcp` bind to `0.0.0.0:<listen_port>` and fail with `EADDRINUSE`
+    /// on `TIME_WAIT` collisions.
+    #[tokio::test]
+    async fn outbound_dials_do_not_reuse_local_listen_port() {
+        use libp2p::core::ConnectedPoint;
+        use libp2p::swarm::SwarmEvent;
+
+        let (mut server, server_peer) = build_swarm(None).await.unwrap();
+        server
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let server_listen = loop {
+            if let Some(SwarmEvent::NewListenAddr { address, .. }) = server.next().await {
+                break address;
+            }
+        };
+        let target = Address::new(format!("{}/p2p/{server_peer}", server_listen));
+
+        // 1. Peer send path (`handle_send`)
+        let mut sender = NetworkActor::new(NodeType::Server).await.unwrap();
+        let NetworkReply::ListenSuccess { addr: sender_addr } = sender
+            .handle_command(NetworkCommand::Listen {
+                addr: Address::new("/ip4/127.0.0.1/tcp/0"),
+            })
+            .await
+        else {
+            panic!("sender listen");
+        };
+        let sender_listen_port = tcp_port(&sender_addr.0.parse().unwrap());
+        sender
+            .send_message(
+                target.clone(),
+                MeerkatMessage::Ping {
+                    content: "port-check".into(),
+                },
+            )
+            .unwrap();
+
+        let sender_source_port = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(SwarmEvent::ConnectionEstablished {
+                    peer_id,
+                    endpoint: ConnectedPoint::Listener { send_back_addr, .. },
+                    ..
+                }) = server.next().await
+                {
+                    if peer_id == sender.local_peer_id {
+                        break tcp_port(&send_back_addr);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for sender connection");
+        assert_ne!(
+            sender_source_port, sender_listen_port,
+            "handle_send reused the local listening port"
+        );
+
+        // 2. Relay dial path (`ListenViaRelay`)
+        let mut relay_client = NetworkActor::new(NodeType::Server).await.unwrap();
+        let NetworkReply::ListenSuccess {
+            addr: relay_client_addr,
+        } = relay_client
+            .handle_command(NetworkCommand::Listen {
+                addr: Address::new("/ip4/127.0.0.1/tcp/0"),
+            })
+            .await
+        else {
+            panic!("relay_client listen");
+        };
+        let relay_client_listen_port = tcp_port(&relay_client_addr.0.parse().unwrap());
+        let relay_client_peer = relay_client.local_peer_id;
+        let relay_task = tokio::spawn(async move {
+            let _ = relay_client
+                .handle_command(NetworkCommand::ListenViaRelay { relay_addr: target })
+                .await;
+        });
+
+        let relay_source_port = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(SwarmEvent::ConnectionEstablished {
+                    peer_id,
+                    endpoint: ConnectedPoint::Listener { send_back_addr, .. },
+                    ..
+                }) = server.next().await
+                {
+                    if peer_id == relay_client_peer {
+                        break tcp_port(&send_back_addr);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for relay dial connection");
+        relay_task.abort();
+        let _ = relay_task.await;
+        assert_ne!(
+            relay_source_port, relay_client_listen_port,
+            "ListenViaRelay reused the local listening port"
+        );
     }
 }

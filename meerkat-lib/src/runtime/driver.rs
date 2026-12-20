@@ -177,6 +177,34 @@ fn reject(operation: Operation) {
     let _ = operation.reply.send(Err(stopped()));
 }
 
+/// What an observer is sent: its expression's new value, or why it could
+/// not be evaluated. See `Runtime::observe`
+pub type Observed = Result<Value, String>;
+
+/// The values an observer is sent, in order
+pub type Observations = mpsc::UnboundedReceiver<Observed>;
+
+/// An expression an embedder observes, with what it was last sent
+struct Observer {
+    expr: Expr,
+    last: Observed,
+    sink: mpsc::UnboundedSender<Observed>,
+}
+
+impl Observer {
+    /// Send the expression's value if it changed, as watches do. Returns
+    /// whether the receiver is still there
+    fn check(&mut self, manager: &Manager) -> bool {
+        let now = eval_now(&self.expr, &[], manager, Symbol::empty(), Snapshot::Local)
+            .map_err(|e| e.to_string());
+        if now == self.last {
+            return !self.sink.is_closed();
+        }
+        self.last = now.clone();
+        self.sink.send(now).is_ok()
+    }
+}
+
 /// An expression a session watches, with the last value or error it was shown
 struct Watch {
     label: String,
@@ -301,6 +329,7 @@ struct State {
     /// For tasks' events
     events: mpsc::UnboundedSender<Event>,
     sessions: HashMap<u64, Session>,
+    observers: Vec<Observer>,
     import_urls: HashMap<String, String>,
     /// Tasks not yet finished: local commands and work for peers
     tasks: usize,
@@ -347,6 +376,7 @@ impl Runtime {
                 },
                 events: tx,
                 sessions: HashMap::new(),
+                observers: Vec::new(),
                 import_urls: HashMap::new(),
                 tasks: 0,
                 commands: 0,
@@ -403,11 +433,42 @@ impl Runtime {
         outputs
     }
 
+    /// Send each change in the value of `expr` to the returned receiver,
+    /// starting with its current value: its value, or why it could not be
+    /// evaluated, such as a def with no value yet. Like a session's watches,
+    /// it reads only stored local values, without locks or RPCs, and is
+    /// checked after each event the runtime handles, so a change arrives as
+    /// soon as the commit or delivery that makes it, with no polling. An
+    /// expression that reads a remote service is refused, as for a watch:
+    /// observe a local def that reads it instead. Shutdown closes the
+    /// receiver along with session outputs; dropping it stops the checks
+    pub fn observe(&mut self, expr: Expr) -> Result<Observations, EvalError> {
+        let (sink, observed) = mpsc::unbounded_channel();
+        let first = self
+            .state
+            .handle
+            .with(|m| eval_now(&expr, &[], m, Symbol::empty(), Snapshot::Local));
+        let first = match first {
+            Err(EvalError::RuntimeError(msg)) if msg == REMOTE_WATCH_UNSUPPORTED => {
+                return Err(EvalError::RuntimeError(msg));
+            }
+            first => first.map_err(|e| e.to_string()),
+        };
+        let _ = sink.send(first.clone());
+        self.state.observers.push(Observer {
+            expr,
+            last: first,
+            sink,
+        });
+        Ok(observed)
+    }
+
     /// Serve until a stop command, then shut down. The shutdown starts no
     /// command: each one still queued, or arriving, is rejected. Commands
     /// already running finish first, with the requests they need served, for
     /// up to `REPLY_TIMEOUT`: past it, their waits for replies and locks end
-    /// with an error, as later ones do at once. Then session outputs close, and work owed to peers drains for up to
+    /// with an error, as later ones do at once. Then session outputs and
+    /// observers close, and work owed to peers drains for up to
     /// `REPLY_TIMEOUT`: their requests running, participant transactions
     /// awaiting their originators' decisions, requests waiting for their
     /// locks, and held code updates. A request that would start new work
@@ -784,12 +845,15 @@ impl State {
         self.handle.with(|m| state.watch(expr, m))
     }
 
+    /// Check the sessions' watches and the observers
     fn check_watches(&mut self) {
         let sessions = &mut self.sessions;
+        let observers = &mut self.observers;
         self.handle.with(|m| {
             for state in sessions.values_mut() {
                 state.check_watches(m);
             }
+            observers.retain_mut(|observer| observer.check(m));
         });
     }
 
@@ -832,6 +896,7 @@ impl State {
             self.handle(event);
         }
         self.sessions.clear();
+        self.observers.clear();
         let deadline = TimerInstant::now() + REPLY_TIMEOUT;
         self.handle.with(|m| m.shutdown_deadline = Some(deadline));
         while self.tasks > 0 || self.handle.with(|m| m.owes_peers()) {

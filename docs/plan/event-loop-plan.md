@@ -3,7 +3,9 @@
 Status: slices A, B, D and E merged; slice F, the final cleanup and
 acceptance audit, is recorded under "Slice F: audit and evidence" below.
 Merging F completes #28's slices. Two RPC timing gaps from §2 remain open and
-are deferred to #336 so that #213 can start promptly. Originally based on the
+are deferred to #336 so that #213 can start promptly. Slice W, the browser
+frontend, followed #213 and is recorded under "Slice W: as built and
+evidence". Originally based on the
 code at `90108cc` (main after PR #305), the
 [suspendable-execution design](../design/suspendable-execution.md),
 and the current discussions on [#28](https://github.com/meerkat-lang/meerkat/issues/28)
@@ -533,6 +535,46 @@ After `cargo build -p meerkat`, `python3 scripts/test_mkn.py` passed 37/37.
 The known flaky tests, `cascade_lock_wait` (#244) and `diamond_topology`
 (#313), passed in this run.
 
+## Slice W: as built and evidence
+
+#213's PR 4c (#364) already moved `meerkat-wasm` onto `Runtime`, spawned on
+the browser's executor: clicks submit `Command::Action`s that run beside each
+other, and the `try_borrow_mut` retries, `serve_network_events` and
+`dispatch_network_events` are gone. W removes the last browser loop, the
+100 ms render poll.
+
+- `Runtime::observe(expr)` returns a receiver of the expression's value,
+  sent at once and then on each change. Observers are checked where session
+  watches are, after every event the loop handles, including `Changed` from a
+  task's commit, so a change arrives with the commit or delivery that makes
+  it. Like watches they read only stored local values, refuse a remote read
+  (#317), and close at shutdown with session outputs; a dropped receiver
+  stops being checked.
+- The browser observes the first loaded service's `html` def and renders
+  each value it is sent, attaching that value's handlers. The render loop,
+  its `view` handle and `meerkat-wasm`'s `gloo-timers` dependency go.
+  `meerkat-lib` keeps `gloo-timers` for its wasm timers.
+- Handler semantics are unchanged: an `onclick` binds to the first button,
+  other events to the first input. Element-to-handler binding, value-carrying
+  events and reactive handler bindings remain #271.
+
+Evidence:
+
+- Driver tests: `observer_receives_each_change_until_shutdown` (an action's
+  change arrives, an unchanged value sends nothing, shutdown closes the
+  receiver), `observer_receives_a_change_a_peer_makes`, and
+  `observer_reports_errors_refuses_remote_reads_and_stops_when_dropped`.
+- `scripts/test_browser.py`, run in CI, now covers the four smoke checks of
+  criterion 6: loading over WebSocket; a render update pushed after another
+  client's change; a click on `client_button.mkt` invoking `s1.inc_x` on the
+  server, re-rendering both open pages; and two clicks dispatched in one
+  JavaScript turn, so the second is submitted while the first's request is
+  pending, both committing with no failure reported. Passed 9 of 9 local
+  runs. With observers left unchecked, it fails at the pushed update.
+- On 2026-12-20, on `main` at `b94f687` plus W, every check in
+  `.github/workflows/ci.yml` passed, as did `cargo check -p meerkat-wasm
+  --target wasm32-unknown-unknown` and `python3 scripts/test_mkn.py` (40/40).
+
 ## Sequencing with other work
 
 - **Before or with slice A:** #307 (the reply dropped after a keepalive)
@@ -558,7 +600,7 @@ The known flaky tests, `cascade_lock_wait` (#244) and `diamond_topology`
   so it needs no ordering against E2; coordinate shared completion APIs.
   Unit J (#180) needs #213 as well as its sequential-update prerequisites;
   a prompt #213 removes the suspension dependency.
-- **After #213:** slice W, the browser frontend.
+- **After #213:** slice W, the browser frontend (done; see above).
 - **#244:** after #307 lands, run `cascade_lock_wait` repeatedly. Keepalives
   run on the runtime's maintenance deadline (`Manager::maintenance_due`), armed
   while a request is parked, so a two-second park can receive one, and #307

@@ -2,8 +2,9 @@
 //! over libp2p WebSocket, fetches a `.mkt` file by path, parses it, and
 //! instantiates its services. Imported services are registered as remote
 //! (they live on the server), so their defs are live network lookups that
-//! drive reactive updates. A background loop re-renders the `html` def to the
-//! DOM as Update messages arrive.
+//! drive reactive updates. The runtime pushes each new value of the `html` def
+//! (`Runtime::observe`), which is rendered to the DOM as it arrives, with no
+//! polling (#154).
 //!
 //! The node runs on a `Runtime`, spawned on the browser's executor (#213).
 //! A click submits its handler as a `Command::Action`, which runs beside any
@@ -11,7 +12,7 @@
 
 use meerkat_lib::net::{Address, NetworkActor, NodeType};
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Stmt, Value};
-use meerkat_lib::runtime::driver::{Command, Runtime, RuntimeHandle};
+use meerkat_lib::runtime::driver::{Command, Observations, Runtime, RuntimeHandle};
 use meerkat_lib::runtime::exec::ManagerHandle;
 use meerkat_lib::runtime::interner::{Interner, Symbol};
 use meerkat_lib::runtime::manager::Manager;
@@ -48,30 +49,35 @@ fn status(msg: &str) {
     }
 }
 
-/// Read the current rendered value of any loaded service's `html` def.
-fn current_html(manager: &Manager, html_sym: Symbol) -> Option<String> {
-    for svc in manager.services.values() {
-        if let Some(vs) = svc.vars.get(&html_sym) {
-            if let Value::Html(h) = &vs.value {
-                return Some(h.to_string());
-            }
-        }
-    }
-    None
+/// The `html` def to render: the first loaded service that declares one.
+/// Imported services run on the server, so they are not among these
+fn html_def(manager: &mut Manager) -> Option<Expr> {
+    let html = manager.interner.insert("html");
+    manager
+        .services
+        .iter()
+        .find(|(_, svc)| svc.vars.contains_key(&html))
+        .map(|(&service_name, _)| Expr::MemberAccess {
+            service_name,
+            member_name: html,
+        })
 }
 
-/// #153: read the event handlers bound in the current `html` value, as
-/// (event, action-value) pairs. Returns an owned copy so no borrow of the
-/// manager is held while listeners are attached.
-fn current_handlers(manager: &Manager, html_sym: Symbol) -> Vec<(String, Value)> {
-    for svc in manager.services.values() {
-        if let Some(vs) = svc.vars.get(&html_sym) {
-            if let Value::Html(h) = &vs.value {
-                return h.handlers().to_vec();
+/// Render each value of the `html` def the runtime sends, as it arrives,
+/// with its handlers attached. Ends when the runtime shuts down
+async fn render(mut html: Observations, actions: RuntimeHandle) {
+    while let Some(observed) = html.recv().await {
+        match observed {
+            Ok(Value::Html(h)) => {
+                render_to_dom(h.as_str());
+                // #153: set_inner_html replaced the DOM nodes, so the
+                // previous render's listeners went with them
+                attach_handlers(&actions, h.handlers().to_vec());
             }
+            Ok(other) => status(&format!("html is not HTML: {:?}", other)),
+            Err(e) => status(&format!("html has no value: {}", e)),
         }
     }
-    Vec::new()
 }
 
 // #153: attach DOM click listeners for the current html value's handlers.
@@ -152,9 +158,9 @@ fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>) {
 }
 
 /// Connect to `server_ws_addr`, fetch and instantiate the `.mkt` at `path`,
-/// then run the node, with a background loop that re-renders the `html` def
-/// as reactive updates arrive. Returns once loading is done; the node and the
-/// loop keep running.
+/// then run the node, rendering the `html` def each time the runtime pushes
+/// a new value. Returns once loading is done; the node and the rendering keep
+/// running.
 #[wasm_bindgen]
 pub async fn load_service(server_ws_addr: String, path: String) -> Result<String, JsValue> {
     console_error_panic_hook::set_once();
@@ -183,37 +189,17 @@ pub async fn load_service(server_ws_addr: String, path: String) -> Result<String
         .map_err(js_err)?;
     status(&summary);
 
-    let html_sym = runtime.with(|m| m.interner.insert("html"));
-    let mut view = runtime.fork();
+    // The runtime sends the html def's current value at once, then each
+    // change as the commit or delivery that makes it is handled
+    let html = match runtime.with(html_def) {
+        Some(def) => Some(runtime.observe(def).map_err(js_err)?),
+        None => None,
+    };
     let actions = runtime.handle();
     wasm_bindgen_futures::spawn_local(runtime.run());
-
-    // Initial render, then attach click listeners for any handlers.
-    let mut last = view.with(|m| current_html(m, html_sym));
-    if let Some(html) = &last {
-        render_to_dom(html);
-        attach_handlers(&actions, view.with(|m| current_handlers(m, html_sym)));
+    if let Some(html) = html {
+        wasm_bindgen_futures::spawn_local(render(html, actions));
     }
-
-    // 4. Background render loop: re-render the html def whenever reactive
-    //    Update messages, which the runtime applies, change it. Push-based
-    //    rendering is slice W of the event-loop plan.
-    wasm_bindgen_futures::spawn_local(async move {
-        loop {
-            // Wasm-safe yield (no tokio timer in the browser).
-            gloo_timers::future::TimeoutFuture::new(100).await;
-            let now = view.with(|m| current_html(m, html_sym));
-            if now != last {
-                if let Some(html) = &now {
-                    render_to_dom(html);
-                    // #153: re-attach listeners; set_inner_html replaced the
-                    // DOM nodes, so previous listeners are gone with them.
-                    attach_handlers(&actions, view.with(|m| current_handlers(m, html_sym)));
-                }
-                last = now;
-            }
-        }
-    });
 
     Ok(summary)
 }

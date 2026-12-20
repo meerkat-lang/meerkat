@@ -1637,6 +1637,147 @@ async fn watch_reports_local_def_recomputed_by_peer_action() {
     assert_eq!(shown, Some(Output::Line("[watch] s.twice: 0 => 2".into())));
 }
 
+fn int(n: i32) -> Observed {
+    Ok(Value::Int { val: n })
+}
+
+// An observer is sent the current value, then each change as the commit that
+// makes it is handled, with nothing polling: an action's, a peer's, and a
+// recompute's. An unchanged value sends nothing; shutdown closes it.
+#[tokio::test]
+async fn observer_receives_each_change_until_shutdown() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut runtime = Runtime::new(Manager::default());
+            execute(
+                &mut runtime,
+                0,
+                Command::Input("service s { var x = 0; pub def twice = x * 2; }".into()),
+            )
+            .await
+            .unwrap();
+            let s = symbol(&mut runtime, "s");
+            let x = symbol(&mut runtime, "x");
+            let twice = symbol(&mut runtime, "twice");
+            let mut observed = runtime
+                .observe(Expr::MemberAccess {
+                    service_name: s,
+                    member_name: twice,
+                })
+                .unwrap();
+            assert_eq!(observed.try_recv(), Ok(int(0)));
+            let handle = runtime.handle();
+            let driver = tokio::task::spawn_local(runtime.run());
+            let assign = |n| Command::Action {
+                service: s,
+                statements: vec![ActionStmt::Assign {
+                    name: x,
+                    expr: literal(n),
+                }],
+                env: vec![],
+            };
+            handle.submit(1, assign(3)).unwrap().await.unwrap().unwrap();
+            assert_eq!(observed.recv().await, Some(int(6)));
+            // The same value again sends nothing; the next change does
+            handle.submit(1, assign(3)).unwrap().await.unwrap().unwrap();
+            handle.submit(1, assign(4)).unwrap().await.unwrap().unwrap();
+            assert_eq!(observed.recv().await, Some(int(8)));
+            handle.stop().unwrap();
+            driver.await.unwrap();
+            assert_eq!(observed.recv().await, None);
+        })
+        .await;
+}
+
+// A peer's action changes what is observed, as for a watch (#125)
+#[tokio::test]
+async fn observer_receives_a_change_a_peer_makes() {
+    let mut runtime = Runtime::new(Manager::default());
+    execute(
+        &mut runtime,
+        0,
+        Command::Input("service s { var x = 0; pub def twice = x * 2; }".into()),
+    )
+    .await
+    .unwrap();
+    let s = symbol(&mut runtime, "s");
+    let twice = symbol(&mut runtime, "twice");
+    let mut observed = runtime
+        .observe(Expr::MemberAccess {
+            service_name: s,
+            member_name: twice,
+        })
+        .unwrap();
+    assert_eq!(observed.try_recv(), Ok(int(0)));
+    let stmt = runtime.with(|m| {
+        crate::net::codec::encode_action_stmt(
+            &ActionStmt::Assign {
+                name: m.interner.insert("x"),
+                expr: literal(1),
+            },
+            &m.interner,
+        )
+        .unwrap()
+    });
+    runtime
+        .handle()
+        .deliver(message(MeerkatMessage::ActionRequest {
+            request_id: 1,
+            service: "s".into(),
+            stmts: vec![stmt],
+            env: vec![],
+            reply_to: String::new(),
+            txn_id: None,
+        }))
+        .unwrap();
+    let seen = tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(observed.recv()))
+        .await
+        .expect("the peer's action sent the observer nothing");
+    assert_eq!(seen, Some(int(2)));
+}
+
+// An expression that cannot be evaluated yet is sent its error, then its value
+// once it has one. Reading a remote service is refused, as for a watch, and a
+// dropped receiver stops being checked.
+#[tokio::test]
+async fn observer_reports_errors_refuses_remote_reads_and_stops_when_dropped() {
+    let mut runtime = Runtime::new(Manager::default()).with_import_urls(HashMap::from([(
+        "remote".into(),
+        "/ip4/127.0.0.1/tcp/1/remote".into(),
+    )]));
+    let s = symbol(&mut runtime, "s");
+    let x = symbol(&mut runtime, "x");
+    let read_x = Expr::MemberAccess {
+        service_name: s,
+        member_name: x,
+    };
+    let mut observed = runtime.observe(read_x.clone()).unwrap();
+    assert!(matches!(observed.try_recv(), Ok(Err(_))));
+    execute(
+        &mut runtime,
+        0,
+        Command::Input("service s { var x = 5; }".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed.try_recv(), Ok(int(5)));
+
+    execute(&mut runtime, 0, Command::Input("import remote".into()))
+        .await
+        .unwrap();
+    let remote = symbol(&mut runtime, "remote");
+    let refused = runtime.observe(Expr::ServiceAccess {
+        service: remote,
+        member: x,
+    });
+    assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
+    assert_eq!(runtime.state.observers.len(), 1);
+
+    drop(observed);
+    runtime.state.check_watches();
+    assert!(runtime.state.observers.is_empty());
+}
+
 #[tokio::test]
 async fn repl_and_watch_resolve_record_field_names() {
     let mut runtime = Runtime::new(Manager::default());

@@ -138,12 +138,14 @@ running the cached build.
 
 ## Limitations and further work
 
-The client polls for network events on a timer rather than waiting to be
-notified; making event consumption notification-driven affects the native paths
-as well and is tracked in issue #154.
+The client renders each new value of `html` as the runtime pushes it, with
+no polling (#154).
 
-A page is a view and cannot yet send anything back.  A design for triggering
-actions from the client is under discussion in issue #153.
+A button can run an action when clicked (#153): load `client_button.mkt`
+against `s1.mkt` and each click runs `s1.inc_x` on the server.  Only a
+no-argument action works as a handler, and an `onclick` handler binds to the
+first button on the page, any other event to the first input.  Binding
+handlers to particular elements, and events that pass a value, are #271.
 
 Interpolated values are formatted via the runtime `Display` implementation and
 inserted directly into the rendered markup (no HTML escaping), so this is safe

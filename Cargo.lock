@@ -2378,7 +2378,6 @@ name = "meerkat-wasm"
 version = "0.3.0"
 dependencies = [
  "console_error_panic_hook",
- "gloo-timers 0.3.0",
  "meerkat-lib",
  "petgraph",
  "wasm-bindgen",

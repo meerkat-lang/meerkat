@@ -6,9 +6,7 @@ use crate::net::ServiceNetId;
 use crate::runtime::ast::{ActionStmt, Value};
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::{execute, execute_seq, EvalError, ExecuteEffect};
-use crate::runtime::manager::{
-    retry_backoff, MAX_WAIT_DIE_RETRIES, WAIT_DIE_RETRY_BACKOFF_MS, WAIT_ON_RETRY_BACKOFF_MS,
-};
+use crate::runtime::manager::{retry_backoff, MAX_WAIT_DIE_RETRIES};
 use crate::runtime::txn::{TxnExecution, TxnId, VClock};
 
 impl ManagerHandle {
@@ -77,8 +75,10 @@ impl ManagerHandle {
         Ok(())
     }
 
-    /// Execute an action with lazy locking and retry the whole action on wait-die.
-    /// A client statement uses the same driver and publishes its effect on commit.
+    /// Execute an action with lazy locking, waiting for a lock held by
+    /// younger transactions and retrying the whole action when it dies
+    /// (wait-die). A client statement uses the same driver and publishes its
+    /// effect on commit.
     async fn execute_transaction(
         &mut self,
         service_name: Symbol,
@@ -103,15 +103,17 @@ impl ManagerHandle {
                 .map(|()| ExecuteEffect::None),
             };
             // Commit begins without yielding after the last check
-            let effect = self.with(|m| {
-                let effect = effect.and_then(|effect| {
-                    m.check_buffered_writes(&txn_id)?;
-                    Ok(effect)
-                });
-                let effect = m.finish_txn(&txn_id, effect)?;
-                m.begin_commit_txn(&txn_id)?;
-                Ok(effect)
-            });
+            let effect = match effect {
+                Ok(effect) => self
+                    .locking(|m| {
+                        m.check_buffered_writes(&txn_id)?;
+                        Ok(m.begin_commit_txn(&txn_id)?)
+                    })
+                    .await
+                    .map(|()| effect),
+                Err(error) => Err(error),
+            };
+            let effect = self.with(|m| m.finish_txn(&txn_id, effect));
             let error = match effect {
                 Ok(effect) => {
                     // A participant may refuse Commit after local writes were
@@ -133,27 +135,17 @@ impl ManagerHandle {
                 m.leave_and_remove_txn(&txn_id, execution);
             });
 
-            // A participant can park on its wait queue. The originator waits
-            // by retrying with fresh buffers under the same transaction age.
-            let backoff = match &error {
-                EvalError::WaitOn(_) => WAIT_ON_RETRY_BACKOFF_MS,
-                EvalError::WaitDieAbort(_) => WAIT_DIE_RETRY_BACKOFF_MS,
-                _ => return Err(error),
-            };
-            if txn_id.iteration == MAX_WAIT_DIE_RETRIES {
-                return Err(match error {
-                    EvalError::WaitOn(key) => EvalError::WaitDieAbort(format!(
-                        "gave up waiting for {} after {} retries",
-                        self.with(|m| m.describe_wait_key(&key)),
-                        MAX_WAIT_DIE_RETRIES
-                    )),
-                    other => other,
-                });
+            // A transaction that died retries with fresh buffers under the
+            // same transaction age
+            if !matches!(error, EvalError::WaitDieAbort(_))
+                || txn_id.iteration == MAX_WAIT_DIE_RETRIES
+            {
+                return Err(error);
             }
             txn_id = txn_id.retry();
             // The `Manager` is released while it backs off, so the holder's
             // commit or abort can arrive
-            retry_backoff(backoff).await;
+            retry_backoff().await;
         }
     }
 
@@ -177,7 +169,11 @@ impl ManagerHandle {
             .await
     }
 
-    /// `execute_action_participant`, its transaction already entered
+    /// `execute_action_participant`, its transaction already entered. A
+    /// failure fails its transaction here (`Manager::fail_txn`), unless it
+    /// joined an execution of it, such as a read-back into an outer one
+    /// suspended here: it then leaves the transaction to that execution,
+    /// which the failure reaches through its reply
     pub(crate) async fn action_participant(
         &mut self,
         service_name: Symbol,
@@ -186,58 +182,31 @@ impl ManagerHandle {
         tid: TxnId,
         execution: TxnExecution,
     ) -> Result<(), EvalError> {
-        // A `WaitOn` parks the whole action and re-runs it from the first
-        // statement, so a run that parks must leave the buffers as it found
-        // them, or `x = x + 1` reads its own buffered `1` on replay and
-        // commits `2`. Restored rather than cleared, because an earlier action
-        // under the same transaction id may have buffered writes here too.
-        // Locks and participants are kept: they hold this transaction's place
-        // in line and still need committing or aborting with it.
-        // `composed_seq` is rewound so a replayed composed action finds the
-        // record the parked run left in `composed_done`. All of this goes
-        // away once a parked action waits instead of re-running (#213 PR 5)
-        let before = self.with(|m| {
-            let txn = m.txn(&tid);
-            (
-                txn.written.clone(),
-                txn.read_cache.clone(),
-                txn.composed_seq,
-            )
-        });
         let mut env: Vec<(Symbol, Value)> = initial_env.to_vec();
-        let exec_error = execute_seq(stmts, &mut env, self, service_name, &tid)
-            .await
-            .err();
-        let exec_error = self.with(|m| {
-            let mut exec_error = exec_error.or_else(|| m.check_buffered_writes(&tid).err());
-            // Positions are dense, so a completed run that did not reach every
-            // recorded one branched past a composed action the parked run made,
-            // whose effect is buffered on the other node all the same. Positions
-            // below `start` belong to earlier actions under this transaction id
-            let start = before.2 as usize;
-            let composed_seq = m.txn(&tid).composed_seq as usize;
-            let composed_done_len = m.txn(&tid).composed_done.len();
-            if exec_error.is_none() && composed_seq < composed_done_len {
-                exec_error = Some(EvalError::LocalDispatchFailed(format!(
-                    "replayed action dispatched {} composed actions, but its parked run \
-                     had completed {}",
-                    composed_seq - start,
-                    composed_done_len - start
-                )));
+        let result = match execute_seq(stmts, &mut env, self, service_name, &tid).await {
+            Ok(()) => self.locking(|m| m.check_buffered_writes(&tid)).await,
+            Err(error) => Err(error),
+        };
+        self.finish_participant(&tid, result, execution)
+    }
+
+    /// End a participant's execution of `tid` with `result`, failing the
+    /// transaction (`action_participant`)
+    pub(crate) fn finish_participant<T>(
+        &mut self,
+        tid: &TxnId,
+        result: Result<T, EvalError>,
+        execution: TxnExecution,
+    ) -> Result<T, EvalError> {
+        self.with(|m| {
+            let result = m.finish_txn(tid, result);
+            if result.is_err() && !execution.is_nested() {
+                m.fail_txn(tid, execution);
+            } else {
+                m.leave_txn(tid, execution);
             }
-            let exec_error = m.finish_txn(&tid, exec_error.map_or(Ok(()), Err)).err();
-            if let Some(e @ EvalError::WaitOn(_)) = exec_error {
-                let txn = m.txn_mut(&tid);
-                (txn.written, txn.read_cache, txn.composed_seq) = before;
-                return Err(e);
-            }
-            Ok(exec_error)
-        })?;
-        if let Some(e) = exec_error {
-            self.with(|m| m.fail_txn(&tid, execution));
-            return Err(e);
-        }
-        Ok(())
+            result
+        })
     }
 
     /// Run `stmts` on the node owning `service_net_id`, under `tid` if given,
@@ -249,12 +218,8 @@ impl ManagerHandle {
         env: Vec<(Symbol, Value)>,
         tid: Option<&TxnId>,
     ) -> Result<(), EvalError> {
-        let Some((wait, claim)) =
-            self.with(|m| m.send_remote_action(service_net_id, &stmts, env, tid))?
-        else {
-            return Ok(());
-        };
+        let wait = self.with(|m| m.send_remote_action(service_net_id, &stmts, env, tid))?;
         let reply = self.reply(wait).await?;
-        self.with(|m| m.finish_remote_action(tid, claim, reply))
+        self.with(|m| m.finish_remote_action(tid, reply))
     }
 }

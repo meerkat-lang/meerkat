@@ -7,20 +7,17 @@ use crate::net::{Address, MeerkatMessage};
 use crate::runtime::ast::{ActionStmt, Value};
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::EvalError;
-use crate::runtime::manager::{action_response, commit_response, ParkedRequest, UpdateKey};
-use crate::runtime::txn::{TxnExecution, TxnId, VClock, WaitKey};
+use crate::runtime::manager::{action_response, commit_response, TxnRequest, UpdateKey};
+use crate::runtime::txn::{TxnExecution, TxnId, VClock};
 use crate::runtime::update;
 
 /// A request a node serves in a task of its own, because it may wait
 pub(crate) enum Work {
     /// A lookup, action or lock request under a transaction, already entered
-    /// so that an abort arriving before the task runs finds it, `woken` if it
-    /// waited for that lock key. Until #213's PR 5 it may park on a lock
-    /// instead of waiting for it
-    Parked {
-        request: ParkedRequest,
+    /// so that an abort arriving before the task runs finds it
+    Joined {
+        request: TxnRequest,
         execution: TxnExecution,
-        woken: Option<WaitKey>,
     },
     /// A read outside any transaction
     Lookup {
@@ -62,16 +59,7 @@ impl ManagerHandle {
     /// Do `work` and answer it
     pub(crate) async fn serve(&mut self, work: Work) {
         match work {
-            Work::Parked {
-                request,
-                execution,
-                woken,
-            } => {
-                self.serve_parked(request, execution).await;
-                if let Some(key) = woken {
-                    self.with(|m| m.pass_on(key));
-                }
-            }
+            Work::Joined { request, execution } => self.serve_joined(request, execution).await,
             Work::Lookup {
                 request_id,
                 reply_to,
@@ -81,7 +69,7 @@ impl ManagerHandle {
                 let result = self.lookup_with_clock(member, service, None).await;
                 self.with(|m| {
                     let response = m.lookup_reply(request_id, result);
-                    m.send_oneway(Address::new(&reply_to), response);
+                    m.finish_serving((reply_to, request_id), response);
                 });
             }
             Work::Action {
@@ -93,7 +81,7 @@ impl ManagerHandle {
             } => {
                 let result = self.execute_action_with_env(service, &stmts, &env).await;
                 let response = action_response(request_id, result.map_err(|e| e.to_string()));
-                self.with(|m| m.send_oneway(Address::new(&reply_to), response));
+                self.with(|m| m.finish_serving((reply_to, request_id), response));
             }
             Work::Update { key, update } => self.apply_admitted_update(key, update).await,
             Work::ForwardCommit {
@@ -115,27 +103,24 @@ impl ManagerHandle {
         }
     }
 
-    /// Run a participant request and either send its reply, or, if the requesting
-    /// transaction is older than a current lock holder (wait-die), park it on the
-    /// contended variable's queue to be re-run when that lock frees.
-    async fn serve_parked(&mut self, request: ParkedRequest, execution: TxnExecution) {
+    /// Run a participant request, waiting for the locks it needs, and send
+    /// its reply
+    async fn serve_joined(&mut self, request: TxnRequest, execution: TxnExecution) {
         // Refused since it was entered, it must not start: an abort, or its
         // owner's commit, has gone out already, and could not reach a
         // participant added now
         let refused = self.with(|m| match &request {
-            ParkedRequest::Lock { txn_id, .. } => m.check_locks_accepted(txn_id),
-            ParkedRequest::Action { tid, .. } | ParkedRequest::Lookup { tid, .. } => {
-                m.check_txn(tid)
-            }
+            TxnRequest::Lock { txn_id, .. } => m.check_locks_accepted(txn_id),
+            TxnRequest::Action { tid, .. } | TxnRequest::Lookup { tid, .. } => m.check_txn(tid),
         });
         if let Err(error) = refused {
             return self.with(|m| {
                 m.leave_txn(request.tid(), execution);
-                m.answer_parked(request, Err(error))
+                m.answer(request, Err(error))
             });
         }
         let result = match &request {
-            ParkedRequest::Action {
+            TxnRequest::Action {
                 service,
                 stmts,
                 env,
@@ -145,7 +130,7 @@ impl ManagerHandle {
                 .action_participant(*service, stmts, env, tid.clone(), execution)
                 .await
                 .map(|()| None),
-            ParkedRequest::Lookup {
+            TxnRequest::Lookup {
                 service,
                 member,
                 tid,
@@ -154,14 +139,14 @@ impl ManagerHandle {
                 .read_participant(*service, *member, tid.clone(), execution)
                 .await
                 .map(Some),
-            ParkedRequest::Lock {
+            TxnRequest::Lock {
                 txn_id, services, ..
             } => self
                 .lock_request(txn_id.clone(), services.clone(), execution)
                 .await
                 .map(|()| None),
         };
-        self.with(|m| m.answer_parked(request, result));
+        self.with(|m| m.answer(request, result));
     }
 
     /// Apply a peer's admitted code update, then hold it for its first values

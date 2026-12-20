@@ -1,16 +1,40 @@
-//! Lock groups: a code update's locks, and those a peer asks for under its
-//! transaction
+//! Lock waits, and lock groups: a code update's locks, and those a peer asks
+//! for under its transaction
 
 use super::ManagerHandle;
 use crate::net::{codec, LockGroup, MeerkatMessage};
 use crate::runtime::interpreter::EvalError;
-use crate::runtime::manager::{LockAcquisition, Manager};
+use crate::runtime::manager::{shutting_down, Blocked, Manager};
 use crate::runtime::txn::{TxnExecution, TxnId};
 use std::collections::HashMap;
 
 impl ManagerHandle {
-    /// Acquire a request's locks in the shared entry. A nested failure rolls
-    /// back only this request; a top-level failure discards the transaction.
+    /// Run `step`, which takes locks, until it no longer waits for one. A
+    /// wait is registered in the same `with` as the acquisition that failed
+    /// (`Manager::lock`), and its grant records the lock in the
+    /// transaction's entry, so the step finds it held when it runs again.
+    /// The locks it took before waiting stay held meanwhile. An abort of the
+    /// transaction, or the node's shutdown, ends the wait with an error
+    pub(crate) async fn locking<T>(
+        &mut self,
+        mut step: impl FnMut(&mut Manager) -> Result<T, Blocked>,
+    ) -> Result<T, EvalError> {
+        loop {
+            match self.with(&mut step) {
+                Ok(value) => return Ok(value),
+                Err(Blocked::Error(error)) => return Err(error),
+                Err(Blocked::Wait(grant)) => {
+                    grant.await.unwrap_or_else(|_| Err(shutting_down()))?
+                }
+            }
+        }
+    }
+
+    /// Acquire a request's locks in the shared entry. A failure fails the
+    /// transaction here, unless the request joined another execution of it,
+    /// whose transaction it then leaves to that execution's outcome, with
+    /// the locks and participants it added: its failure reaches the
+    /// transaction's originator, whose abort releases them
     pub async fn handle_lock_request(
         &mut self,
         txn_id: TxnId,
@@ -33,47 +57,11 @@ impl ManagerHandle {
         services: HashMap<String, LockGroup>,
         execution: TxnExecution,
     ) -> Result<(), EvalError> {
-        let mut acquired = LockAcquisition::default();
-        let result = self
-            .acquire_lock_group(&txn_id, &services, &mut acquired)
-            .await;
+        let result = self.acquire_lock_group(&txn_id, &services).await;
         // Its transaction may have stopped taking locks while it waited:
         // aborted, or its owner past freezing its commit recipients
-        let result = self.with(|m| {
-            let result = result.and_then(|()| m.check_locks_accepted(&txn_id));
-            m.finish_txn(&txn_id, result)
-        });
-        match result {
-            Ok(()) => {
-                self.with(|m| {
-                    m.adopt(&txn_id, acquired.reused);
-                    m.leave_txn(&txn_id, execution)
-                });
-                Ok(())
-            }
-            Err(EvalError::WaitOn(key)) => {
-                // Local contention is discovered before any remote acquisition.
-                self.with(|m| {
-                    m.rollback_locks(&txn_id, &acquired.locks);
-                    m.leave_txn(&txn_id, execution)
-                });
-                Err(EvalError::WaitOn(key))
-            }
-            Err(e) => {
-                if execution.is_nested() {
-                    self.with(|m| m.rollback_locks(&txn_id, &acquired.locks));
-                    for addr in acquired.participants {
-                        self.with(|m| m.txn_mut(&txn_id).participants.remove(&addr));
-                        self.send_abort(addr, &txn_id).await;
-                    }
-                    // Its owner may have finished meanwhile
-                    self.with(|m| m.leave_txn(&txn_id, execution));
-                } else {
-                    self.with(|m| m.fail_txn(&txn_id, execution));
-                }
-                Err(e)
-            }
-        }
+        let result = self.with(|m| result.and_then(|()| m.check_locks_accepted(&txn_id)));
+        self.finish_participant(&txn_id, result, execution)
     }
 
     /// Lock group acquisition: direct locks and transitive cascades here,
@@ -82,17 +70,14 @@ impl ManagerHandle {
         &mut self,
         tid: &TxnId,
         services: &HashMap<String, LockGroup>,
-        acquired: &mut LockAcquisition,
     ) -> Result<(), EvalError> {
-        let requests = self.with(|m| m.lock_locally(tid, services, acquired))?;
+        let requests = self.locking(|m| m.lock_locally(tid, services)).await?;
         for (addr, remote_services) in requests {
             let msg = self.with(|m| {
                 // No participant joins a transaction that no longer takes
                 // locks: its abort, or its commit, may have gone out already
                 m.check_locks_accepted(tid)?;
-                if m.txn_mut(tid).participants.insert(addr.clone()) {
-                    acquired.participants.insert(addr.clone());
-                }
+                m.txn_mut(tid).participants.insert(addr.clone());
                 Ok::<_, EvalError>(MeerkatMessage::LockRequest {
                     request_id: Manager::next_request_id(),
                     txn_id: tid.clone(),

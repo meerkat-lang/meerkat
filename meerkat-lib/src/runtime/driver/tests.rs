@@ -6,9 +6,8 @@ use crate::net::{
 };
 use crate::runtime::ast::Expr;
 use crate::runtime::limits::{FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL};
-use crate::runtime::manager::ParkedRequest;
 use crate::runtime::parser::parse_string;
-use crate::runtime::txn::{Transaction, TxnEntry, TxnId, WaitKey};
+use crate::runtime::txn::{Transaction, TxnEntry, TxnId, Want};
 use crate::runtime::Node;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -703,7 +702,7 @@ async fn commands_run_while_a_peer_lock_request_awaits_its_cascade() {
 }
 
 // Due maintenance comes before queued work: the loop sends keepalives before
-// it takes the next command. An idle node, with nothing parked, has no
+// it takes the next command. An idle node, serving no request, has no
 // maintenance due at all.
 #[tokio::test(start_paused = true)]
 async fn due_maintenance_precedes_queued_commands() {
@@ -714,20 +713,7 @@ async fn due_maintenance_precedes_queued_commands() {
         runtime.with(|m| m.maintenance_due()).is_none(),
         "nothing to keep alive"
     );
-    runtime.with(|m| {
-        let s = m.interner.insert("s");
-        let key = WaitKey::Service(m.service_net_id_for_name(s));
-        let txn_id = TxnId::new(m.node_id);
-        m.park_request_key(
-            key,
-            ParkedRequest::Lock {
-                request_id: 1,
-                reply_to: String::new(),
-                txn_id,
-                services: HashMap::new(),
-            },
-        );
-    });
+    runtime.with(|m| m.start_serving("", 1));
     let due = runtime.with(|m| m.maintenance_due());
     assert!(due.is_some_and(|at| at <= TimerInstant::now()));
     let event = runtime.state.next().await;
@@ -804,88 +790,54 @@ fn uninitialized(result: CommandResult) -> bool {
     error.contains("'s.d' has not received consistent inputs yet")
 }
 
-/// Hold service `s`'s lock under a transaction of its own, with a lookup
-/// under `waiter` parked behind it, replying to `reply_to`. Returns the
-/// holder, its execution and the waiter
-fn parked_behind_holder(
-    m: &mut Manager,
-    reply_to: String,
-    request_id: u64,
-) -> (TxnId, crate::runtime::txn::TxnExecution, TxnId) {
+/// Hold service `s`'s lock under a transaction of its own, idle as a
+/// participant awaiting its decision, returning it and a transaction older
+/// than it, which waits for that lock
+fn held_service(m: &mut Manager) -> (TxnId, TxnId) {
     let s = m.interner.insert("s");
-    let x = m.interner.insert("x");
-    let sid = m.service_net_id_for_name(s);
     let waiter = TxnId::new(m.node_id);
     let holder = TxnId::new(m.node_id);
-    let execution = m.enter_txn(&holder);
-    m.acquire_service_lock(s, &holder).unwrap();
-    m.txn_mut(&holder).service_locked.insert(sid.clone());
-    m.park_request_key(
-        WaitKey::Service(sid),
-        ParkedRequest::Lookup {
-            request_id,
-            reply_to,
-            service: s,
-            member: x,
-            tid: waiter.clone(),
-        },
-    );
-    (holder, execution, waiter)
+    let _execution = m.enter_txn(&holder);
+    m.lock(&holder, Want::Service(s)).unwrap();
+    (holder, waiter)
 }
 
-// An update releases its locks before awaiting first values. A request parked
-// on those locks is served while the update waits, without waiting for a
-// keepalive tick or another event.
+// An update releases its locks before awaiting first values. A request
+// waiting for those locks is served while the update waits, without waiting
+// for a keepalive tick or another event.
 #[tokio::test(start_paused = true)]
 async fn first_value_wait_wakes_released_lock_before_sleeping() {
     let mut runtime = runtime().await;
-    let (s, missing) = runtime.with(|m| (m.interner.insert("s"), m.interner.insert("missing")));
-    let (holder, execution, waiter) = runtime.with(|m| parked_behind_holder(m, String::new(), 42));
+    let [s, x, missing] = runtime.with(|m| ["s", "x", "missing"].map(|n| m.interner.insert(n)));
+    let (holder, waiter) = runtime.with(held_service);
+    let mut reader = runtime.fork();
+    let read_under = waiter.clone();
+    runtime.spawn(async move {
+        let _ = reader.remote_read_participant(s, x, read_under).await;
+    });
     let mut update = runtime.fork();
     let mut probe = runtime.fork();
     let served = runtime
         .serve_until(async move {
+            while !update.with(|m| m.waits_for_lock(&waiter)) {
+                tokio::task::yield_now().await;
+            }
             // As a committed update does: release its locks, then wait
             update.with(|m| {
                 m.release_all_locks(&holder);
-                m.leave_and_remove_txn(&holder, execution);
+                m.txns.remove(&holder);
             });
             let wait = update.await_first_values(vec![(s, missing)]);
             tokio::select! {
                 _ = wait => panic!("the first value of a missing def arrived"),
                 () = tokio::time::sleep(Duration::from_millis(100)) => {}
             }
-            probe.with(|m| m.txns.contains_key(&waiter))
+            probe.with(|m| m.services[&s].vars[&x].lock.is_held_by(&waiter))
         })
         .await;
     assert!(
         served,
         "the first-value wait slept without serving the request whose lock was released"
-    );
-}
-
-// A waiter woken after the shutdown deadline has already left the queue, so
-// shutdown's refusal of parked requests would miss it: it is refused as it is
-// woken, not served and not dropped.
-#[tokio::test]
-async fn waiter_woken_after_the_shutdown_deadline_is_refused() {
-    let (net, _) = listening(false).await;
-    let (mut originator, originator_addr) = listening(false).await;
-    let mut runtime = runtime_on(Some(net)).await;
-    runtime.with(|m| {
-        let (holder, execution, waiter) = parked_behind_holder(m, originator_addr.0, 43);
-        m.release_all_locks(&holder);
-        m.leave_and_remove_txn(&holder, execution);
-        m.shutdown_deadline = Some(TimerInstant::now());
-        assert!(m.take_woken().is_empty(), "started after the deadline");
-        assert!(!m.txns.contains_key(&waiter), "served after the deadline");
-    });
-    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
-        .await
-        .expect("the woken request went unanswered");
-    assert!(
-        matches!(&reply, MeerkatMessage::LookupError { request_id: 43, error } if error.contains("shutting down")),
-        "{reply:?}"
     );
 }
 
@@ -1253,29 +1205,57 @@ async fn shutdown_drains_participants_then_closes_the_network() {
     assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
-// A request still parked when shutdown gives up waiting is refused rather
-// than left to time out at its originator.
+// A running command waiting for a lock that is never released, as a
+// participant's whose originator never decides, does not keep shutdown from
+// finishing: past the commands' deadline its wait ends with an error.
 #[tokio::test]
-async fn shutdown_refuses_requests_still_parked() {
+async fn shutdown_ends_a_command_waiting_for_a_lock() {
+    let mut runtime = runtime().await;
+    let [s, x] = runtime.with(|m| ["s", "x"].map(|n| m.interner.insert(n)));
+    let holder = TxnId {
+        timestamp: u128::MAX,
+        node_id: 1,
+        iteration: 0,
+    };
+    runtime.with(|m| {
+        let _execution = m.enter_txn(&holder);
+        m.lock(&holder, Want::Write(s, x, false)).unwrap();
+    });
+    let handle = runtime.handle();
+    let read = Command::Statements {
+        service: s,
+        statements: vec![ActionStmt::Expr(Expr::Variable { name: x })],
+    };
+    let reply = handle.submit(1, read).unwrap();
+    handle.stop().unwrap();
+    tokio::time::pause();
+    let mut run = Box::pin(runtime.run());
+    while futures::poll!(run.as_mut()).is_pending() {
+        tokio::time::advance(REPLY_TIMEOUT).await;
+    }
+    tokio::time::resume();
+    assert!(reply.await.unwrap().is_err());
+}
+
+// A request still waiting for its lock when shutdown gives up waiting is
+// refused rather than left to time out at its originator.
+#[tokio::test]
+async fn shutdown_refuses_requests_still_waiting() {
     let (net, _) = listening(false).await;
     let (mut originator, originator_addr) = listening(false).await;
     let mut runtime = runtime_on(Some(net)).await;
-    runtime.with(|m| {
-        let s = m.interner.insert("s");
-        let x = m.interner.insert("x");
-        m.park_request(
-            s,
-            x,
-            ParkedRequest::Lookup {
-                request_id: 77,
-                reply_to: originator_addr.0,
-                service: s,
-                member: x,
-                tid: TxnId::new(999),
-            },
-        );
-    });
-    runtime.handle().stop().unwrap();
+    let (_, waiter) = runtime.with(held_service);
+    let handle = runtime.handle();
+    handle
+        .deliver(message(MeerkatMessage::LookupRequest {
+            request_id: 77,
+            service: "s".into(),
+            member: "x".into(),
+            reply_to: originator_addr.0,
+            txn_id: Some(waiter),
+        }))
+        .unwrap();
+    handle.stop().unwrap();
     tokio::time::pause();
     let mut run = Box::pin(runtime.run());
     assert!(futures::poll!(run.as_mut()).is_pending());
@@ -1291,35 +1271,24 @@ async fn shutdown_refuses_requests_still_parked() {
         }
     })
     .await
-    .expect("the parked request went unanswered");
+    .expect("the waiting request went unanswered");
     assert!(matches!(
         reply,
         MeerkatMessage::LookupError { request_id: 77, .. }
     ));
 }
 
-// Shutdown drains what peers are owed but starts nothing new. A parked
-// request keeps the drain open; a fresh lookup arriving then is refused
-// instead of served.
+// Shutdown drains what peers are owed but starts nothing new. A participant
+// awaiting its decision keeps the drain open; a fresh lookup arriving then is
+// refused instead of served.
 #[tokio::test]
 async fn shutdown_refuses_new_work_while_draining() {
     let (net, _) = listening(false).await;
     let (mut originator, originator_addr) = listening(false).await;
     let mut runtime = runtime_on(Some(net)).await;
     let write = runtime.with(|m| {
-        let s = m.interner.insert("s");
+        held_service(m);
         let x = m.interner.insert("x");
-        m.park_request(
-            s,
-            x,
-            ParkedRequest::Lookup {
-                request_id: 77,
-                reply_to: String::new(),
-                service: s,
-                member: x,
-                tid: TxnId::new(999),
-            },
-        );
         crate::net::codec::encode_action_stmt(
             &ActionStmt::Assign {
                 name: x,

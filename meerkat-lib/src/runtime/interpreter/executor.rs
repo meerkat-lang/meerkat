@@ -59,8 +59,11 @@ pub async fn execute(
     match stmt {
         ActionStmt::Assign { name, expr } => {
             let value = eval(expr, env, &mut ctx).await?;
-            ctx.handle
-                .with(|m| m.assign(service_name, *name, value, tid))?;
+            let key = ctx
+                .handle
+                .locking(|m| m.begin_write(service_name, *name, tid))
+                .await?;
+            ctx.handle.with(|m| m.assign(key, value, tid));
             Ok(ExecuteEffect::None)
         }
         ActionStmt::Do(expr) => {
@@ -126,14 +129,16 @@ pub async fn execute(
         }
         ActionStmt::Insert { row, table_name } => {
             let row_val = eval(row, env, &mut ctx).await?;
+            ctx.handle
+                .locking(|m| m.begin_write(service_name, *table_name, tid))
+                .await?;
             ctx.handle.with(|m| {
                 let names = m
                     .table_field_names(service_name, *table_name)
                     .unwrap_or_default();
                 let record = row_to_record(row_val, &names)?;
                 m.append_table_row(
-                    service_name,
-                    *table_name,
+                    (service_name, *table_name),
                     Value::Record { fields: record },
                     tid,
                 )
@@ -225,7 +230,6 @@ mod tests {
                 | EvalError::NotImplemented
                 | EvalError::RunningTransaction(_)
                 | EvalError::WaitDieAbort(_)
-                | EvalError::WaitOn(_)
                 | EvalError::RuntimeError(_)
                 | EvalError::InputNotReady(_) => {
                     panic!("Expected EvalError::AssertionError")

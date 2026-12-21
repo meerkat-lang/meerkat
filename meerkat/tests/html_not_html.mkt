@@ -1,0 +1,3 @@
+service bad {
+    pub def html = 1;
+}

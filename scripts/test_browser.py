@@ -9,7 +9,22 @@ Exercises the full browser workflow described in docs/web-client.md:
   4. Run `meerkat/tests/poke_s1.mkt` against the server's TCP address to
      increment `s1.x`.
   5. Wait for `#render` to re-render with `z = 4` via reactive push over the
-     open WebSocket connection, with no uncaught browser errors.
+     open WebSocket connection, with no uncaught browser errors. The client
+     renders values the runtime pushes; nothing polls (#154).
+  6. Open `client_button.mkt` in a second page and click its button: the
+     click runs `s1.inc_x` on the server, and both pages re-render.
+  7. Click twice in one JavaScript turn, so the second click is submitted
+     while the first click's request to the server is still pending. Both
+     actions commit, and once all three clicks have finished (the client's
+     `data-clicks-*` counts), none failed.
+  8. Load the button page again from its Load button: the new load takes
+     over the page (`data-load`), stopping the first, and a click still runs
+     its action once.
+  9. Load `html_not_html.mkt`, whose `html` is not HTML, into the same page:
+     the button page's view and controls are cleared, and the status screen
+     shows why nothing renders, rather than spinning.
+ 10. Open `html_local_shadows_import.mkt`, which declares `s1` and imports
+     it: the local service renders, as a native node prefers its own.
 
 Prerequisites:
     cargo build --locked -p meerkat
@@ -46,6 +61,9 @@ DEFAULT_MEERKAT_BIN = (
 )
 DEFAULT_WWW_DIR = REPO_ROOT / "meerkat-wasm" / "www"
 S1_MKT = REPO_ROOT / "meerkat" / "tests" / "s1.mkt"
+CLIENT_BUTTON_MKT = "client_button.mkt"
+HTML_NOT_HTML_MKT = "html_not_html.mkt"
+LOCAL_SHADOWS_IMPORT_MKT = "html_local_shadows_import.mkt"
 POKE_S1_MKT = REPO_ROOT / "meerkat" / "tests" / "poke_s1.mkt"
 
 SERVER_READY_LINE = "Server running, press Ctrl+C to stop..."
@@ -317,7 +335,7 @@ def run_browser_test(
     """Run the end-to-end headless browser test against a live Meerkat server.
 
     Returns:
-        True if initial render and reactive update both succeeded cleanly,
+        True if the initial render, the pushed update and both clicks succeeded cleanly,
         False otherwise (after printing full diagnostics).
     """
     if not meerkat_bin.is_file():
@@ -373,16 +391,20 @@ def run_browser_test(
                     launch_kwargs["channel"] = resolved_channel
                 browser = None
                 page = None
+                button_page = None
+
+                def observe(p) -> None:
+                    p.on("console", lambda msg: console_logs.append(f"[{msg.type}] {msg.text}"))
+                    p.on("pageerror", lambda err: page_errors.append(str(err)))
+                    p.on(
+                        "requestfailed",
+                        lambda req: failed_requests.append(f"{req.method} {req.url}: {req.failure}"),
+                    )
 
                 try:
                     browser = p.chromium.launch(**launch_kwargs)
                     page = browser.new_page()
-                    page.on("console", lambda msg: console_logs.append(f"[{msg.type}] {msg.text}"))
-                    page.on("pageerror", lambda err: page_errors.append(str(err)))
-                    page.on(
-                        "requestfailed",
-                        lambda req: failed_requests.append(f"{req.method} {req.url}: {req.failure}"),
-                    )
+                    observe(page)
 
                     page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
                     render = page.locator("#render")
@@ -425,6 +447,95 @@ def run_browser_test(
                         raise AssertionError(
                             f"Uncaught browser error(s) during reactive update: {page_errors}"
                         )
+
+                    # 4. A click runs its handler's action on the server:
+                    #    s1.x=2 -> z=6, pushed to both pages.
+                    button_page = browser.new_page()
+                    observe(button_page)
+                    button_page.goto(
+                        build_client_url(httpd.base_url, server.ws_addr, CLIENT_BUTTON_MKT),
+                        wait_until="domcontentloaded",
+                        timeout=timeout_ms,
+                    )
+                    button_render = button_page.locator("#render")
+                    expect(button_render).to_contain_text("z = 4", timeout=timeout_ms)
+                    button = button_page.locator("#render button")
+                    button.click(timeout=timeout_ms)
+                    expect(button_render).to_contain_text("z = 6", timeout=timeout_ms)
+                    expect(render).to_have_text("z = 6", timeout=timeout_ms)
+
+                    # 5. Two clicks in one JavaScript turn: the second is
+                    #    submitted before the first's request to the server
+                    #    can be answered. Both commit: s1.x=4 -> z=10.
+                    button.evaluate("b => { b.click(); b.click(); }")
+                    expect(button_render).to_contain_text("z = 10", timeout=timeout_ms)
+                    expect(render).to_have_text("z = 10", timeout=timeout_ms)
+                    # A pushed value can arrive before its action's commit
+                    # is acknowledged: wait for every click to finish
+                    body = button_page.locator("body")
+                    expect(body).to_have_attribute("data-clicks-submitted", "3")
+                    expect(body).to_have_attribute(
+                        "data-clicks-finished", "3", timeout=timeout_ms
+                    )
+                    failed = body.get_attribute("data-clicks-failed")
+                    if failed != "0":
+                        button_out = button_page.locator("#out").text_content()
+                        raise AssertionError(f"{failed} click(s) failed: {button_out}")
+                    if page_errors:
+                        raise AssertionError(f"Uncaught browser error(s) during clicks: {page_errors}")
+
+                    # 6. Loading again replaces the first load, which stops:
+                    #    one click is one action, s1.x=5 -> z=12
+                    expect(body).to_have_attribute("data-load", "1")
+                    button_page.evaluate("() => document.getElementById('go').click()")
+                    expect(body).to_have_attribute("data-load", "2", timeout=timeout_ms)
+                    expect(button_render).to_contain_text("z = 10", timeout=timeout_ms)
+                    button.click(timeout=timeout_ms)
+                    expect(button_render).to_contain_text("z = 12", timeout=timeout_ms)
+                    expect(render).to_have_text("z = 12", timeout=timeout_ms)
+                    expect(body).to_have_attribute(
+                        "data-clicks-finished", "4", timeout=timeout_ms
+                    )
+                    failed = body.get_attribute("data-clicks-failed")
+                    if failed != "0":
+                        button_out = button_page.locator("#out").text_content()
+                        raise AssertionError(f"{failed} click(s) failed after reload: {button_out}")
+
+                    # 7. Loading a file whose html is not HTML into the same
+                    #    page: the earlier view and its controls go, and the
+                    #    status screen says why nothing renders
+                    button_page.evaluate(
+                        """path => {
+                            document.getElementById('path').value = path;
+                            document.getElementById('go').click();
+                        }""",
+                        HTML_NOT_HTML_MKT,
+                    )
+                    expect(body).to_have_attribute("data-load", "3", timeout=timeout_ms)
+                    expect(button_page.locator("#status-text")).to_contain_text(
+                        "html is not HTML", timeout=timeout_ms
+                    )
+                    expect(button_page.locator("#status")).to_be_visible()
+                    expect(button_page.locator("#status .spinner")).to_have_count(0)
+                    expect(button_page.locator("#render button")).to_have_count(0)
+                    if "html is not HTML" not in (button_page.locator("#out").text_content() or ""):
+                        raise AssertionError("the summary overwrote the render diagnostic in #out")
+
+                    # 8. A service the file declares is served by the
+                    #    browser even if the file also imports that name
+                    local_page = browser.new_page()
+                    observe(local_page)
+                    local_page.goto(
+                        build_client_url(httpd.base_url, server.ws_addr, LOCAL_SHADOWS_IMPORT_MKT),
+                        wait_until="domcontentloaded",
+                        timeout=timeout_ms,
+                    )
+                    expect(local_page.locator("#render")).to_have_text(
+                        "LOCAL UI", timeout=timeout_ms
+                    )
+                    if "import s1 ignored" not in (local_page.locator("#out").text_content() or ""):
+                        raise AssertionError("the summary does not say the import was ignored")
+                    local_page.close()
                 except Exception as exc:
                     if page is not None:
                         try:
@@ -435,6 +546,13 @@ def run_browser_test(
                             out_text = page.locator("#out").inner_text(timeout=1000)
                         except Exception:
                             out_text = None
+                    if button_page is not None:
+                        for name in ("render", "out"):
+                            try:
+                                text = button_page.locator(f"#{name}").inner_text(timeout=1000)
+                            except Exception:
+                                text = "(unavailable)"
+                            out_text = f"{out_text}\n--- {CLIENT_BUTTON_MKT} #{name} ---\n{text}"
                     print(
                         format_diagnostics(
                             reason=str(exc),
@@ -455,7 +573,7 @@ def run_browser_test(
 
     elapsed = time.monotonic() - start
     print(
-        f"test browser_initial_render_and_reactive_update ... ok "
+        f"test browser_render_push_and_clicks ... ok "
         f"({elapsed:.2f}s, channel={resolved_channel or 'chromium'})"
     )
     return True

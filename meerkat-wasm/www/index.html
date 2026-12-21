@@ -240,7 +240,9 @@
           }
         });
 
-        if (renderEl) {
+        // An empty render (a new load clearing the last one) is not a
+        // render: leave the status screen to report what happens next
+        if (renderEl && renderEl.childNodes.length > 0) {
           renderEl.classList.add('loaded');
           statusEl.style.display = "none";
         }
@@ -280,8 +282,9 @@
       const path = document.getElementById("path").value;
 
       try {
-        const src = await load_service(addr, path);
-        out.textContent = src;
+        // load_service writes its summary to #out itself, before the
+        // first render, so a render diagnostic is not overwritten here
+        await load_service(addr, path);
       } catch (e) {
         out.textContent = "error: " + e;
         if (hasUrlParams) {

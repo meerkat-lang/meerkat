@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Commands for embedding and frontends, using this runtime's interner. No
 /// command borrows the Manager. An `Action` runs as soon as it arrives, beside
@@ -177,6 +177,52 @@ fn reject(operation: Operation) {
     let _ = operation.reply.send(Err(stopped()));
 }
 
+/// What an observer is sent: its expression's new value, or why it could
+/// not be evaluated. See `Runtime::observe`
+pub type Observed = Result<Value, String>;
+
+/// What `Runtime::observe` sends. Only the newest value is kept: one that
+/// arrives before the last is read replaces it, so a slow reader holds one
+/// value, not a backlog, and reads the latest state
+pub struct Observations(watch::Receiver<Observed>);
+
+impl Observations {
+    /// The newest value not yet read: first the value when observing began,
+    /// then the latest change since the last call, waiting for one. `None`
+    /// once the runtime has shut down and every value has been read
+    pub async fn next(&mut self) -> Option<Observed> {
+        self.0.changed().await.ok()?;
+        Some(self.0.borrow_and_update().clone())
+    }
+}
+
+/// An expression an embedder observes. Its channel holds what it was last
+/// sent
+struct Observer {
+    expr: Expr,
+    sink: watch::Sender<Observed>,
+}
+
+impl Observer {
+    /// Send the expression's value if it changed, as watches do. Returns
+    /// whether the receiver is still there; a dropped one is not evaluated
+    fn check(&mut self, manager: &Manager) -> bool {
+        if self.sink.is_closed() {
+            return false;
+        }
+        let now = eval_now(&self.expr, &[], manager, Symbol::empty(), Snapshot::Local)
+            .map_err(|e| e.to_string());
+        self.sink.send_if_modified(|last| {
+            let changed = *last != now;
+            if changed {
+                *last = now;
+            }
+            changed
+        });
+        true
+    }
+}
+
 /// An expression a session watches, with the last value or error it was shown
 struct Watch {
     label: String,
@@ -301,6 +347,7 @@ struct State {
     /// For tasks' events
     events: mpsc::UnboundedSender<Event>,
     sessions: HashMap<u64, Session>,
+    observers: Vec<Observer>,
     import_urls: HashMap<String, String>,
     /// Tasks not yet finished: local commands and work for peers
     tasks: usize,
@@ -347,6 +394,7 @@ impl Runtime {
                 },
                 events: tx,
                 sessions: HashMap::new(),
+                observers: Vec::new(),
                 import_urls: HashMap::new(),
                 tasks: 0,
                 commands: 0,
@@ -403,11 +451,61 @@ impl Runtime {
         outputs
     }
 
+    /// Send each change in the value of `expr` to the returned receiver,
+    /// starting with its current value: its value, or why it could not be
+    /// evaluated, such as a def with no value yet. Like a session's watches,
+    /// it reads only stored local values, without locks or RPCs, and is
+    /// checked after each event the runtime handles, so a change arrives as
+    /// soon as the commit or delivery that makes it, with no polling.
+    ///
+    /// What it is sent is the value as of each check, not every value in
+    /// between: a frontend wants the latest state, not a history, and a
+    /// value not yet read is replaced by a newer one (`Observations`). Changes
+    /// that tasks commit before the loop next runs arrive as one, and a value
+    /// that changes and changes back may send nothing. To see each
+    /// statement's change, use a session's `Watch`, which its commands report
+    /// at their statement boundaries.
+    ///
+    /// Consistency: reading a def gives its stored value, the last one its
+    /// reactive evaluation committed, and that evaluation is glitch-free: it
+    /// waits until its inputs' clocks agree. So observing one def shows only
+    /// consistent values. Nothing more is promised for an expression that
+    /// reads several members, or for several observers combined: like a
+    /// watch, they read stored values as they are, and between a commit's
+    /// local install and its propagation a var's new value can sit beside a
+    /// def not yet recomputed from it (`s.x` already 2, `s.twice` still 2,
+    /// not 4). For a view that must be consistent, such as a frontend's
+    /// page, declare it as one def that reads everything it shows and
+    /// observe that def. The guarantee comes from the def's evaluation, not
+    /// from when observers are checked or how their values are delivered.
+    ///
+    /// An expression that reads a remote service is refused, as for a watch:
+    /// observe a local def that reads it instead. Shutdown closes the
+    /// receiver along with session outputs; dropping it stops the checks
+    pub fn observe(&mut self, expr: Expr) -> Result<Observations, EvalError> {
+        let first = self
+            .state
+            .handle
+            .with(|m| eval_now(&expr, &[], m, Symbol::empty(), Snapshot::Local));
+        let first = match first {
+            Err(EvalError::RuntimeError(msg)) if msg == REMOTE_WATCH_UNSUPPORTED => {
+                return Err(EvalError::RuntimeError(msg));
+            }
+            first => first.map_err(|e| e.to_string()),
+        };
+        let (sink, mut observed) = watch::channel(first);
+        // The first value is news to the reader too
+        observed.mark_changed();
+        self.state.observers.push(Observer { expr, sink });
+        Ok(Observations(observed))
+    }
+
     /// Serve until a stop command, then shut down. The shutdown starts no
     /// command: each one still queued, or arriving, is rejected. Commands
     /// already running finish first, with the requests they need served, for
     /// up to `REPLY_TIMEOUT`: past it, their waits for replies and locks end
-    /// with an error, as later ones do at once. Then session outputs close, and work owed to peers drains for up to
+    /// with an error, as later ones do at once. Then session outputs and
+    /// observers close, and work owed to peers drains for up to
     /// `REPLY_TIMEOUT`: their requests running, participant transactions
     /// awaiting their originators' decisions, requests waiting for their
     /// locks, and held code updates. A request that would start new work
@@ -784,12 +882,15 @@ impl State {
         self.handle.with(|m| state.watch(expr, m))
     }
 
+    /// Check the sessions' watches and the observers
     fn check_watches(&mut self) {
         let sessions = &mut self.sessions;
+        let observers = &mut self.observers;
         self.handle.with(|m| {
             for state in sessions.values_mut() {
                 state.check_watches(m);
             }
+            observers.retain_mut(|observer| observer.check(m));
         });
     }
 
@@ -832,6 +933,7 @@ impl State {
             self.handle(event);
         }
         self.sessions.clear();
+        self.observers.clear();
         let deadline = TimerInstant::now() + REPLY_TIMEOUT;
         self.handle.with(|m| m.shutdown_deadline = Some(deadline));
         while self.tasks > 0 || self.handle.with(|m| m.owes_peers()) {

@@ -5,6 +5,7 @@ use crate::net::{
     NodeType,
 };
 use crate::runtime::ast::Expr;
+use crate::runtime::html::Html;
 use crate::runtime::limits::{FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL};
 use crate::runtime::parser::parse_string;
 use crate::runtime::txn::{Transaction, TxnEntry, TxnId, Want};
@@ -1635,6 +1636,243 @@ async fn watch_reports_local_def_recomputed_by_peer_action() {
         .await
         .expect("the peer's action changed no watch");
     assert_eq!(shown, Some(Output::Line("[watch] s.twice: 0 => 2".into())));
+}
+
+fn int(n: i32) -> Observed {
+    Ok(Value::Int { val: n })
+}
+
+// An observer is sent the current value, then each change as the commit that
+// makes it is handled, with nothing polling: an action's, a peer's, and a
+// recompute's. An unchanged value sends nothing; shutdown closes it.
+#[tokio::test]
+async fn observer_receives_each_change_until_shutdown() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let mut runtime = Runtime::new(Manager::default());
+            execute(
+                &mut runtime,
+                0,
+                Command::Input("service s { var x = 0; pub def twice = x * 2; }".into()),
+            )
+            .await
+            .unwrap();
+            let s = symbol(&mut runtime, "s");
+            let x = symbol(&mut runtime, "x");
+            let twice = symbol(&mut runtime, "twice");
+            let mut observed = runtime
+                .observe(Expr::ServiceAccess {
+                    service: s,
+                    member: twice,
+                })
+                .unwrap();
+            assert_eq!(observed.next().now_or_never(), Some(Some(int(0))));
+            let handle = runtime.handle();
+            let driver = tokio::task::spawn_local(runtime.run());
+            let assign = |n| Command::Action {
+                service: s,
+                statements: vec![ActionStmt::Assign {
+                    name: x,
+                    expr: literal(n),
+                }],
+                env: vec![],
+            };
+            handle.submit(1, assign(3)).unwrap().await.unwrap().unwrap();
+            assert_eq!(observed.next().await, Some(int(6)));
+            // The same value again sends nothing; the next change does. The
+            // channel keeps only the newest value, so look before the next
+            // change could replace a spurious one
+            handle.submit(1, assign(3)).unwrap().await.unwrap().unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(observed.next().now_or_never(), None);
+            handle.submit(1, assign(4)).unwrap().await.unwrap().unwrap();
+            assert_eq!(observed.next().await, Some(int(8)));
+            handle.stop().unwrap();
+            driver.await.unwrap();
+            assert_eq!(observed.next().await, None);
+        })
+        .await;
+}
+
+// A peer's action changes what is observed, as for a watch (#125)
+#[tokio::test]
+async fn observer_receives_a_change_a_peer_makes() {
+    let mut runtime = Runtime::new(Manager::default());
+    execute(
+        &mut runtime,
+        0,
+        Command::Input("service s { var x = 0; pub def twice = x * 2; }".into()),
+    )
+    .await
+    .unwrap();
+    let s = symbol(&mut runtime, "s");
+    let twice = symbol(&mut runtime, "twice");
+    let mut observed = runtime
+        .observe(Expr::ServiceAccess {
+            service: s,
+            member: twice,
+        })
+        .unwrap();
+    assert_eq!(observed.next().now_or_never(), Some(Some(int(0))));
+    let stmt = runtime.with(|m| {
+        crate::net::codec::encode_action_stmt(
+            &ActionStmt::Assign {
+                name: m.interner.insert("x"),
+                expr: literal(1),
+            },
+            &m.interner,
+        )
+        .unwrap()
+    });
+    runtime
+        .handle()
+        .deliver(message(MeerkatMessage::ActionRequest {
+            request_id: 1,
+            service: "s".into(),
+            stmts: vec![stmt],
+            env: vec![],
+            reply_to: String::new(),
+            txn_id: None,
+        }))
+        .unwrap();
+    let seen = tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(observed.next()))
+        .await
+        .expect("the peer's action sent the observer nothing");
+    assert_eq!(seen, Some(int(2)));
+}
+
+// An expression that cannot be evaluated yet is sent its error, then its value
+// once it has one. Reading a remote service is refused, as for a watch, and a
+// dropped receiver stops being checked.
+#[tokio::test]
+async fn observer_reports_errors_refuses_remote_reads_and_stops_when_dropped() {
+    let mut runtime = Runtime::new(Manager::default()).with_import_urls(HashMap::from([(
+        "remote".into(),
+        "/ip4/127.0.0.1/tcp/1/remote".into(),
+    )]));
+    let s = symbol(&mut runtime, "s");
+    let x = symbol(&mut runtime, "x");
+    let read_x = Expr::ServiceAccess {
+        service: s,
+        member: x,
+    };
+    let mut observed = runtime.observe(read_x.clone()).unwrap();
+    assert!(matches!(observed.next().now_or_never(), Some(Some(Err(_)))));
+    execute(
+        &mut runtime,
+        0,
+        Command::Input("service s { var x = 5; }".into()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(observed.next().now_or_never(), Some(Some(int(5))));
+    // Nothing newer: the reader waits
+    assert_eq!(observed.next().now_or_never(), None);
+    // Values not yet read are replaced by newer ones: the reader sees only
+    // the latest
+    for n in [6, 7, 8] {
+        let assign = Command::Action {
+            service: s,
+            statements: vec![ActionStmt::Assign {
+                name: x,
+                expr: literal(n),
+            }],
+            env: vec![],
+        };
+        execute(&mut runtime, 1, assign).await.unwrap();
+    }
+    assert_eq!(observed.next().now_or_never(), Some(Some(int(8))));
+
+    execute(&mut runtime, 0, Command::Input("import remote".into()))
+        .await
+        .unwrap();
+    let remote = symbol(&mut runtime, "remote");
+    let refused = runtime.observe(Expr::ServiceAccess {
+        service: remote,
+        member: x,
+    });
+    assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
+    assert_eq!(runtime.state.observers.len(), 1);
+
+    // A dropped receiver is not evaluated again: an observer whose
+    // expression is now an error would otherwise be evaluated to find that
+    drop(observed);
+    runtime.state.observers[0].expr = Expr::Variable {
+        name: symbol(&mut runtime, "unbound"),
+    };
+    let last = runtime.state.observers[0].sink.borrow().clone();
+    assert!(!runtime.state.observers[0].check(&Manager::default()));
+    assert_eq!(
+        *runtime.state.observers[0].sink.borrow(),
+        last,
+        "evaluated after drop"
+    );
+    runtime.state.check_watches();
+    assert!(runtime.state.observers.is_empty());
+}
+
+// Observing one def shows only values its glitch-free evaluation committed:
+// while a var is ahead of the defs computed from it, the def keeps its last
+// consistent value, though an observer of the var alone sees it move. A
+// frontend renders one def for this reason (see `Runtime::observe`)
+#[tokio::test]
+async fn observing_a_def_sees_only_its_consistent_values() {
+    let mut runtime = Runtime::new(Manager::default());
+    execute(
+        &mut runtime,
+        0,
+        Command::Input(
+            "service s { var x = 1; pub def twice = x * 2; pub def html = (<p>{x}:{twice}</p>); }"
+                .into(),
+        ),
+    )
+    .await
+    .unwrap();
+    let [s, x, html] = ["s", "x", "html"].map(|name| symbol(&mut runtime, name));
+    let page = |text: &str| Some(Some(Ok(Value::Html(Html::from_rendered(text.into())))));
+    let mut observed_html = runtime
+        .observe(Expr::ServiceAccess {
+            service: s,
+            member: html,
+        })
+        .unwrap();
+    let mut observed_x = runtime
+        .observe(Expr::ServiceAccess {
+            service: s,
+            member: x,
+        })
+        .unwrap();
+    assert_eq!(observed_html.next().now_or_never(), page("<p>1:2</p>"));
+    assert_eq!(observed_x.next().now_or_never(), Some(Some(int(1))));
+
+    // As between a distributed commit's local install and its propagation:
+    // x moves ahead, with a newer clock, and nothing is recomputed yet
+    runtime.with(|m| {
+        let var = m.services.get_mut(&s).unwrap().vars.get_mut(&x).unwrap();
+        var.value = Value::Int { val: 2 };
+        *var.vector_clock.entry((s, x)).or_default() += 1;
+    });
+    runtime.state.check_watches();
+    assert_eq!(observed_x.next().now_or_never(), Some(Some(int(2))));
+    assert_eq!(
+        observed_html.next().now_or_never(),
+        None,
+        "the page keeps its stored value, not one mixing x = 2 with twice = 2"
+    );
+
+    // A committed change propagates, and the page moves to a consistent value
+    let assign = Command::Action {
+        service: s,
+        statements: vec![ActionStmt::Assign {
+            name: x,
+            expr: literal(3),
+        }],
+        env: vec![],
+    };
+    execute(&mut runtime, 1, assign).await.unwrap();
+    assert_eq!(observed_html.next().now_or_never(), page("<p>3:6</p>"));
 }
 
 #[tokio::test]

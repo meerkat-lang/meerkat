@@ -301,13 +301,22 @@ async fn eval_inner(
             }
             match (op, &val1, &val2) {
                 (BinOp::Add, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
-                    Ok(Value::Int { val: v1 + v2 })
+                    let val = v1
+                        .checked_add(*v2)
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
                 }
                 (BinOp::Sub, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
-                    Ok(Value::Int { val: v1 - v2 })
+                    let val = v1
+                        .checked_sub(*v2)
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
                 }
                 (BinOp::Mul, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
-                    Ok(Value::Int { val: v1 * v2 })
+                    let val = v1
+                        .checked_mul(*v2)
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
                 }
                 (BinOp::Div, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
                     let val = v1.checked_div(*v2).ok_or_else(|| {
@@ -354,7 +363,12 @@ async fn eval_inner(
         Expr::Unop { op, expr } => {
             let val = eval_inner(expr, env, state).await?;
             match (op, val) {
-                (UnOp::Neg, Value::Int { val: v }) => Ok(Value::Int { val: -v }),
+                (UnOp::Neg, Value::Int { val: v }) => {
+                    let val = v
+                        .checked_neg()
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
+                }
                 (UnOp::Not, Value::Bool { val: v }) => Ok(Value::Bool { val: !v }),
                 _ => Err(EvalError::TypeError(
                     "Type error in unary operation".to_string(),
@@ -865,6 +879,73 @@ mod tests {
         match result {
             Err(EvalError::RuntimeError(ref s)) => assert_eq!(s, "Integer overflow"),
             other => panic!("Expected Err(EvalError::RuntimeError), got {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_int_add_sub_mul_neg_overflow_returns_runtime_error() {
+        let cases = vec![
+            (
+                Expr::Binop {
+                    op: BinOp::Add,
+                    expr1: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MAX },
+                    }),
+                    expr2: Box::new(Expr::Literal {
+                        val: Value::Int { val: 1 },
+                    }),
+                },
+                "add",
+            ),
+            (
+                Expr::Binop {
+                    op: BinOp::Sub,
+                    expr1: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MIN },
+                    }),
+                    expr2: Box::new(Expr::Literal {
+                        val: Value::Int { val: 1 },
+                    }),
+                },
+                "sub",
+            ),
+            (
+                Expr::Binop {
+                    op: BinOp::Mul,
+                    expr1: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MAX },
+                    }),
+                    expr2: Box::new(Expr::Literal {
+                        val: Value::Int { val: 2 },
+                    }),
+                },
+                "mul",
+            ),
+            (
+                Expr::Unop {
+                    op: UnOp::Neg,
+                    expr: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MIN },
+                    }),
+                },
+                "neg",
+            ),
+        ];
+        for (expr, name) in cases {
+            let manager = Manager::new(Interner::new());
+            let mut handle = ManagerHandle::new(manager);
+            let mut ctx = EvalContext {
+                handle: &mut handle,
+                service_name: Symbol::empty(),
+                txn: None,
+            };
+            let result = eval(&expr, &[], &mut ctx).await;
+            match result {
+                Err(EvalError::RuntimeError(ref s)) => {
+                    assert_eq!(s, "Integer overflow", "{name} overflow")
+                }
+                other => panic!("Expected Err(EvalError::RuntimeError), got {:?}", other),
+            }
         }
     }
 

@@ -141,6 +141,14 @@ running the cached build.
 The client renders each new value of `html` as the runtime pushes it, with
 no polling (#154).
 
+The page shows the `html` of the first service the file declares, in
+declaration order, that has an `html` member (imported services run on the
+server and are never chosen).  If no service declares `html`, the client
+watches the first service's, which renders once a code update adds it.  The
+choice is made once, at load: if the chosen `html` has no value or is not
+HTML, the client reports that on the page rather than falling back to another
+service's `html`.
+
 A page is consistent because `html` is one reactive def.  The client renders
 the value `html` last committed, and a def recomputes only once its inputs'
 clocks agree, so a page never mixes a new value with one not yet updated from

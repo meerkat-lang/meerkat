@@ -186,7 +186,7 @@ fn drop_handlers() {
 // `ActionClosure`) is submitted to the runtime as an action of its own; a DOM
 // listener is synchronous, so a task of its own awaits the outcome. A click
 // still running when a later load takes over is counted when it finishes,
-// but its failure is not written over the new load's `out`.
+// and its failure goes to the console rather than over the new load's `out`.
 fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>, load: u64) {
     use wasm_bindgen::JsCast;
     let Some(root) = document().and_then(|d| d.get_element_by_id("render")) else {
@@ -226,8 +226,13 @@ fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>, load
             };
             count_click(0);
             let failed = move |e: String| {
+                let msg = format!("action failed: {}", e);
                 if current(load) {
-                    status(&format!("action failed: {}", e));
+                    status(&msg);
+                } else {
+                    // Its load has been replaced: say so where it does not
+                    // overwrite the new load's status
+                    web_sys::console::warn_1(&format!("earlier load's {}", msg).into());
                 }
                 count_click(2);
             };

@@ -141,6 +141,17 @@ running the cached build.
 The client renders each new value of `html` as the runtime pushes it, with
 no polling (#154).
 
+A page is consistent because `html` is one reactive def.  The client renders
+the value `html` last committed, and a def recomputes only once its inputs'
+clocks agree, so a page never mixes a new value with one not yet updated from
+it; while its dependencies catch up, the previous page stays.  The client may
+skip pages in between: when several changes land before it renders, it
+renders only the latest.  This guarantee comes from `html`'s evaluation, not
+from the client.  Values observed separately (several `Runtime::observe`
+calls, or one expression reading several members) have no such guarantee and
+can mix old and new values; to combine them in one view, compute that view as
+one def.
+
 A button can run an action when clicked (#153): load `client_button.mkt`
 against `s1.mkt` and each click runs `s1.inc_x` on the server.  Only a
 no-argument action works as a handler, and an `onclick` handler binds to the

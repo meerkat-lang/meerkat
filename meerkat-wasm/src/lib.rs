@@ -15,7 +15,7 @@ use meerkat_lib::runtime::ast::{ActionStmt, Expr, Stmt, Value};
 use meerkat_lib::runtime::driver::{Command, Observations, Runtime, RuntimeHandle};
 use meerkat_lib::runtime::exec::ManagerHandle;
 use meerkat_lib::runtime::interner::{Interner, Symbol};
-use meerkat_lib::runtime::manager::Manager;
+use meerkat_lib::runtime::manager::{local_service_names, Manager};
 use meerkat_lib::runtime::parser;
 use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
@@ -27,40 +27,62 @@ fn js_err<E: std::fmt::Display>(e: E) -> JsValue {
     JsValue::from_str(&e.to_string())
 }
 
-/// Write an HTML string into the element with id `render`.
-fn render_to_dom(html: &str) {
-    if let Some(win) = web_sys::window() {
-        if let Some(doc) = win.document() {
-            if let Some(el) = doc.get_element_by_id("render") {
-                el.set_inner_html(html);
-            }
-        }
-    }
+/// What the page holds for the load that owns it
+#[derive(Default)]
+struct PageState {
+    /// The current load's number: loads count up as each takes over the
+    /// page, and an earlier load's renderer and clicks stop writing to it
+    load: u64,
+    /// The current load's runtime, stopped when a later load takes over
+    runtime: Option<RuntimeHandle>,
+    /// The current load's summary, which a render puts back in `out`
+    summary: String,
+    /// Whether `out` shows a render diagnostic in place of the summary
+    diagnosed: bool,
+    /// Clicks submitted, finished and failed, for the page and its tests:
+    /// the body's `data-clicks-*` attributes
+    clicks: [u32; 3],
+    /// #153: the current render's event closures, kept alive until the next
+    /// render or load replaces them (`set_inner_html` has discarded the DOM
+    /// nodes they were on by then), so re-renders do not leak closures
+    handlers: Vec<Closure<dyn FnMut()>>,
 }
 
 thread_local! {
-    /// The current load, counted: an earlier load's renderer stops writing
-    /// to the page once a later load succeeds
-    static LOAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// The current load's runtime, stopped when a later load succeeds
-    static RUNTIME: RefCell<Option<RuntimeHandle>> = const { RefCell::new(None) };
-    /// The current load's summary, and whether `out` shows a render
-    /// diagnostic instead, for a render to put the summary back
-    static SUMMARY: RefCell<(String, bool)> = const { RefCell::new((String::new(), false)) };
+    static PAGE: RefCell<PageState> = RefCell::new(PageState::default());
+}
+
+/// Run `f` on the page's state. It must make no DOM call and drop no
+/// closure: either could re-enter and find the state borrowed
+fn page<R>(f: impl FnOnce(&mut PageState) -> R) -> R {
+    PAGE.with(|p| f(&mut p.borrow_mut()))
+}
+
+/// Whether `load` still owns the page
+fn current(load: u64) -> bool {
+    page(|p| p.load) == load
+}
+
+fn document() -> Option<web_sys::Document> {
+    web_sys::window().and_then(|w| w.document())
+}
+
+/// Write an HTML string into the element with id `render`.
+fn render_to_dom(html: &str) {
+    if let Some(el) = document().and_then(|d| d.get_element_by_id("render")) {
+        el.set_inner_html(html);
+    }
 }
 
 fn write_out(msg: &str) {
-    if let Some(el) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.get_element_by_id("out"))
-    {
+    if let Some(el) = document().and_then(|d| d.get_element_by_id("out")) {
         el.set_text_content(Some(msg));
     }
 }
 
 /// Write a status line into the element with id `out`.
 fn status(msg: &str) {
-    SUMMARY.with(|s| s.borrow_mut().1 = false);
+    page(|p| p.diagnosed = false);
     write_out(msg);
 }
 
@@ -70,10 +92,8 @@ fn status(msg: &str) {
 /// is shown again above the last render
 fn report(msg: &str) {
     write_out(msg);
-    SUMMARY.with(|s| s.borrow_mut().1 = true);
-    let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
-        return;
-    };
+    page(|p| p.diagnosed = true);
+    let Some(doc) = document() else { return };
     if let Some(el) = doc.get_element_by_id("status-text") {
         el.set_text_content(Some(msg));
     }
@@ -88,10 +108,7 @@ fn report(msg: &str) {
 /// After a render, replace a render diagnostic in `out` with the summary.
 /// An action's failure, written since, stays
 fn recovered() {
-    let summary = SUMMARY.with(|s| {
-        let mut s = s.borrow_mut();
-        std::mem::replace(&mut s.1, false).then(|| s.0.clone())
-    });
+    let summary = page(|p| std::mem::replace(&mut p.diagnosed, false).then(|| p.summary.clone()));
     if let Some(summary) = summary {
         write_out(&summary);
     }
@@ -109,34 +126,23 @@ fn html_def(manager: &mut Manager, loaded: &[Symbol]) -> Option<Expr> {
             .get(service)
             .is_some_and(|svc| svc.vars.contains_key(&html))
     };
-    let service_name = *loaded
+    let service = *loaded
         .iter()
         .find(|service| declares(service))
         .or(loaded.first())?;
-    Some(Expr::MemberAccess {
-        service_name,
-        member_name: html,
+    Some(Expr::ServiceAccess {
+        service,
+        member: html,
     })
-}
-
-thread_local! {
-    /// Clicks submitted, finished, and failed, for the page and its tests:
-    /// recorded as the `data-clicks-*` attributes of the document's body
-    static CLICK_COUNTS: std::cell::Cell<[u32; 3]> = const { std::cell::Cell::new([0; 3]) };
 }
 
 /// Count a click as submitted (0), finished (1) or failed (2)
 fn count_click(which: usize) {
-    let counts = CLICK_COUNTS.with(|c| {
-        let mut counts = c.get();
-        counts[which] += 1;
-        c.set(counts);
-        counts
+    let counts = page(|p| {
+        p.clicks[which] += 1;
+        p.clicks
     });
-    let Some(body) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.body())
-    else {
+    let Some(body) = document().and_then(|d| d.body()) else {
         return;
     };
     for (name, n) in ["submitted", "finished", "failed"].iter().zip(counts) {
@@ -145,11 +151,11 @@ fn count_click(which: usize) {
 }
 
 /// Render each value of the `html` def the runtime sends, as it arrives,
-/// with its handlers attached. Ends when the runtime shuts down
+/// with its handlers attached. Ends when the runtime shuts down, or when a
+/// later load owns the page
 async fn render(mut html: Observations, actions: RuntimeHandle, load: u64) {
     while let Some(observed) = html.next().await {
-        if LOAD.with(|l| l.get()) != load {
-            // A later load owns the page
+        if !current(load) {
             return;
         }
         match observed {
@@ -157,7 +163,7 @@ async fn render(mut html: Observations, actions: RuntimeHandle, load: u64) {
                 render_to_dom(h.as_str());
                 // #153: set_inner_html replaced the DOM nodes, so the
                 // previous render's listeners went with them
-                attach_handlers(&actions, h.handlers().to_vec());
+                attach_handlers(&actions, h.handlers().to_vec(), load);
                 recovered();
             }
             Ok(other) => report(&format!("html is not HTML: {:?}", other)),
@@ -166,33 +172,27 @@ async fn render(mut html: Observations, actions: RuntimeHandle, load: u64) {
     }
 }
 
+/// Drop the current render's event closures, outside the state's borrow
+fn drop_handlers() {
+    drop(page(|p| std::mem::take(&mut p.handlers)));
+}
+
 // #153: attach DOM click listeners for the current html value's handlers.
 //
 // For now this special-cases the single-button counter demo: each `onclick`
 // handler is bound to the first `<button>` in the render target. General
 // element-to-handler binding needs a full tree render on the wasm side and is
-// tracked as a follow-up. On click, the handler's action value (an
+// tracked as a follow-up (#271). On click, the handler's action value (an
 // `ActionClosure`) is submitted to the runtime as an action of its own; a DOM
-// listener is synchronous, so a task of its own awaits the outcome.
-
-thread_local! {
-    // #153: keep the current render's event closures alive. attach_handlers
-    // clears this before each render, dropping the previous render's
-    // closures, so repeated re-renders do not leak closures unboundedly
-    // (set_inner_html has already discarded the DOM nodes they were on).
-    static HANDLER_CLOSURES: RefCell<Vec<Closure<dyn FnMut()>>> =
-        const { RefCell::new(Vec::new()) };
-}
-
-fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>) {
+// listener is synchronous, so a task of its own awaits the outcome. A click
+// still running when a later load takes over is counted when it finishes,
+// but its failure is not written over the new load's `out`.
+fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>, load: u64) {
     use wasm_bindgen::JsCast;
-    let Some(win) = web_sys::window() else { return };
-    let Some(doc) = win.document() else { return };
-    let Some(root) = doc.get_element_by_id("render") else {
+    let Some(root) = document().and_then(|d| d.get_element_by_id("render")) else {
         return;
     };
-    // #153: drop the previous render's closures before creating this render's.
-    HANDLER_CLOSURES.with(|c| c.borrow_mut().clear());
+    drop_handlers();
     for (event, action) in handlers {
         // #153: map an on* attribute to a DOM event name by dropping "on"
         // (onclick -> click, oninput -> input). Bind onclick to a button and
@@ -225,22 +225,23 @@ fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>) {
                 env: Vec::new(),
             };
             count_click(0);
+            let failed = move |e: String| {
+                if current(load) {
+                    status(&format!("action failed: {}", e));
+                }
+                count_click(2);
+            };
             match actions.submit(CLICKS, run) {
                 Ok(outcome) => wasm_bindgen_futures::spawn_local(async move {
-                    let failure = match outcome.await {
-                        Ok(Ok(_)) => None,
-                        Ok(Err(e)) => Some(e.to_string()),
-                        Err(_) => Some("the runtime stopped".to_string()),
-                    };
-                    if let Some(e) = failure {
-                        status(&format!("action failed: {}", e));
-                        count_click(2);
+                    match outcome.await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => failed(e.to_string()),
+                        Err(_) => failed("the runtime stopped".to_string()),
                     }
                     count_click(1);
                 }),
                 Err(e) => {
-                    status(&format!("action failed: {}", e));
-                    count_click(2);
+                    failed(e.to_string());
                     count_click(1);
                 }
             }
@@ -249,9 +250,7 @@ fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>) {
             .dyn_ref::<web_sys::EventTarget>()
             .unwrap()
             .add_event_listener_with_callback(&dom_event, closure.as_ref().unchecked_ref());
-        // #153: retain this render's closure (dropped on the next render's
-        // clear) rather than leaking it with forget().
-        HANDLER_CLOSURES.with(|c| c.borrow_mut().push(closure));
+        page(|p| p.handlers.push(closure));
     }
 }
 
@@ -286,28 +285,24 @@ pub async fn load_service(server_ws_addr: String, path: String) -> Result<String
         .await
         .map_err(js_err)?;
 
-    // This load now owns the page: an earlier one's renderer stops writing
-    // to it, and its runtime shuts down. A failed load above leaves the
-    // earlier one running
-    let load = LOAD.with(|l| {
-        l.set(l.get() + 1);
-        l.get()
+    // This load now owns the page: an earlier one's renderer and clicks stop
+    // writing to it, its runtime shuts down, and its view and listeners go,
+    // since controls left behind would submit to a stopped runtime if this
+    // load cannot render. A failed load above leaves the earlier one running
+    let actions = runtime.handle();
+    let (load, earlier) = page(|p| {
+        p.load += 1;
+        p.summary = summary.clone();
+        (p.load, p.runtime.replace(actions.clone()))
     });
-    if let Some(body) = web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.body())
-    {
+    if let Some(body) = document().and_then(|d| d.body()) {
         let _ = body.set_attribute("data-load", &load.to_string());
     }
-    let actions = runtime.handle();
-    if let Some(earlier) = RUNTIME.with(|r| r.replace(Some(actions.clone()))) {
+    if let Some(earlier) = earlier {
         let _ = earlier.stop();
-        // Its view goes with it: controls left behind would submit to a
-        // stopped runtime if this load cannot render
         render_to_dom("");
-        HANDLER_CLOSURES.with(|c| c.borrow_mut().clear());
+        drop_handlers();
     }
-    SUMMARY.with(|s| s.borrow_mut().0 = summary.clone());
     status(&summary);
 
     // The runtime sends the html def's current value at once, then each
@@ -355,13 +350,7 @@ async fn load(
     // 3. Load: imports -> remote, services -> instantiate (auto-subscribes).
     //    A service the file declares is served here, never registered as
     //    remote, as for a native node's `-i` imports
-    let local: std::collections::HashSet<Symbol> = stmts
-        .iter()
-        .filter_map(|stmt| match stmt {
-            Stmt::Service { name, .. } => Some(*name),
-            _ => None,
-        })
-        .collect();
+    let local = local_service_names(&stmts);
     let mut summary = String::new();
     let mut loaded = Vec::new();
     for stmt in stmts {

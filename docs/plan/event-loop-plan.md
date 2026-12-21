@@ -556,6 +556,9 @@ other, and the `try_borrow_mut` retries, `serve_network_events` and
   arrive as one, which suits rendering. Per rule 7 of the suspendable plan
   it may see a var's new value before propagation recomputes a def; the
   def's change follows. Sessions' watches still report each statement.
+  Observing one def is consistent because the def's own evaluation is
+  glitch-free; an expression reading several members, or several observers
+  combined, is not, so a frontend renders one def (`html`).
 - The browser observes the `html` def of the first service it loaded, in
   declaration order, that declares one (else the first service's, so a code
   update adding it renders), and renders each value it is sent, attaching
@@ -579,8 +582,10 @@ Evidence:
 
 - Driver tests: `observer_receives_each_change_until_shutdown` (an action's
   change arrives, an unchanged value sends nothing, shutdown closes the
-  receiver), `observer_receives_a_change_a_peer_makes`, and
-  `observer_reports_errors_refuses_remote_reads_and_stops_when_dropped`.
+  receiver), `observer_receives_a_change_a_peer_makes`,
+  `observer_reports_errors_refuses_remote_reads_and_stops_when_dropped`, and
+  `observing_a_def_sees_only_its_consistent_values` (a var ahead of its
+  defs moves its own observer but not the page's).
 - `scripts/test_browser.py`, run in CI, now covers the four smoke checks of
   criterion 6: loading over WebSocket; a render update pushed after another
   client's change; a click on `client_button.mkt` invoking `s1.inc_x` on the

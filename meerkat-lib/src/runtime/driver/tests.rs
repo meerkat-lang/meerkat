@@ -5,6 +5,7 @@ use crate::net::{
     NodeType,
 };
 use crate::runtime::ast::Expr;
+use crate::runtime::html::Html;
 use crate::runtime::limits::{FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL};
 use crate::runtime::parser::parse_string;
 use crate::runtime::txn::{Transaction, TxnEntry, TxnId, Want};
@@ -1660,9 +1661,9 @@ async fn observer_receives_each_change_until_shutdown() {
             let x = symbol(&mut runtime, "x");
             let twice = symbol(&mut runtime, "twice");
             let mut observed = runtime
-                .observe(Expr::MemberAccess {
-                    service_name: s,
-                    member_name: twice,
+                .observe(Expr::ServiceAccess {
+                    service: s,
+                    member: twice,
                 })
                 .unwrap();
             assert_eq!(observed.next().now_or_never(), Some(Some(int(0))));
@@ -1678,8 +1679,14 @@ async fn observer_receives_each_change_until_shutdown() {
             };
             handle.submit(1, assign(3)).unwrap().await.unwrap().unwrap();
             assert_eq!(observed.next().await, Some(int(6)));
-            // The same value again sends nothing; the next change does
+            // The same value again sends nothing; the next change does. The
+            // channel keeps only the newest value, so look before the next
+            // change could replace a spurious one
             handle.submit(1, assign(3)).unwrap().await.unwrap().unwrap();
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(observed.next().now_or_never(), None);
             handle.submit(1, assign(4)).unwrap().await.unwrap().unwrap();
             assert_eq!(observed.next().await, Some(int(8)));
             handle.stop().unwrap();
@@ -1703,9 +1710,9 @@ async fn observer_receives_a_change_a_peer_makes() {
     let s = symbol(&mut runtime, "s");
     let twice = symbol(&mut runtime, "twice");
     let mut observed = runtime
-        .observe(Expr::MemberAccess {
-            service_name: s,
-            member_name: twice,
+        .observe(Expr::ServiceAccess {
+            service: s,
+            member: twice,
         })
         .unwrap();
     assert_eq!(observed.next().now_or_never(), Some(Some(int(0))));
@@ -1747,9 +1754,9 @@ async fn observer_reports_errors_refuses_remote_reads_and_stops_when_dropped() {
     )]));
     let s = symbol(&mut runtime, "s");
     let x = symbol(&mut runtime, "x");
-    let read_x = Expr::MemberAccess {
-        service_name: s,
-        member_name: x,
+    let read_x = Expr::ServiceAccess {
+        service: s,
+        member: x,
     };
     let mut observed = runtime.observe(read_x.clone()).unwrap();
     assert!(matches!(observed.next().now_or_never(), Some(Some(Err(_)))));
@@ -1804,6 +1811,68 @@ async fn observer_reports_errors_refuses_remote_reads_and_stops_when_dropped() {
     );
     runtime.state.check_watches();
     assert!(runtime.state.observers.is_empty());
+}
+
+// Observing one def shows only values its glitch-free evaluation committed:
+// while a var is ahead of the defs computed from it, the def keeps its last
+// consistent value, though an observer of the var alone sees it move. A
+// frontend renders one def for this reason (see `Runtime::observe`)
+#[tokio::test]
+async fn observing_a_def_sees_only_its_consistent_values() {
+    let mut runtime = Runtime::new(Manager::default());
+    execute(
+        &mut runtime,
+        0,
+        Command::Input(
+            "service s { var x = 1; pub def twice = x * 2; pub def html = (<p>{x}:{twice}</p>); }"
+                .into(),
+        ),
+    )
+    .await
+    .unwrap();
+    let [s, x, html] = ["s", "x", "html"].map(|name| symbol(&mut runtime, name));
+    let page = |text: &str| Some(Some(Ok(Value::Html(Html::from_rendered(text.into())))));
+    let mut observed_html = runtime
+        .observe(Expr::ServiceAccess {
+            service: s,
+            member: html,
+        })
+        .unwrap();
+    let mut observed_x = runtime
+        .observe(Expr::ServiceAccess {
+            service: s,
+            member: x,
+        })
+        .unwrap();
+    assert_eq!(observed_html.next().now_or_never(), page("<p>1:2</p>"));
+    assert_eq!(observed_x.next().now_or_never(), Some(Some(int(1))));
+
+    // As between a distributed commit's local install and its propagation:
+    // x moves ahead, with a newer clock, and nothing is recomputed yet
+    runtime.with(|m| {
+        let var = m.services.get_mut(&s).unwrap().vars.get_mut(&x).unwrap();
+        var.value = Value::Int { val: 2 };
+        *var.vector_clock.entry((s, x)).or_default() += 1;
+    });
+    runtime.state.check_watches();
+    assert_eq!(observed_x.next().now_or_never(), Some(Some(int(2))));
+    assert_eq!(
+        observed_html.next().now_or_never(),
+        None,
+        "the page keeps its stored value, not one mixing x = 2 with twice = 2"
+    );
+
+    // A committed change propagates, and the page moves to a consistent value
+    let assign = Command::Action {
+        service: s,
+        statements: vec![ActionStmt::Assign {
+            name: x,
+            expr: literal(3),
+        }],
+        env: vec![],
+    };
+    execute(&mut runtime, 1, assign).await.unwrap();
+    assert_eq!(observed_html.next().now_or_never(), page("<p>3:6</p>"));
 }
 
 #[tokio::test]

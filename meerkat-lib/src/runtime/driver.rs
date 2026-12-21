@@ -464,11 +464,22 @@ impl Runtime {
     /// that tasks commit before the loop next runs arrive as one, and a value
     /// that changes and changes back may send nothing. To see each
     /// statement's change, use a session's `Watch`, which its commands report
-    /// at their statement boundaries. Like a watch, it may also see stored
-    /// values between a commit's local install and its propagation, such as
-    /// a var's new value beside a def not yet recomputed; the def's own
-    /// change follows when propagation completes. An
-    /// expression that reads a remote service is refused, as for a watch:
+    /// at their statement boundaries.
+    ///
+    /// Consistency: reading a def gives its stored value, the last one its
+    /// reactive evaluation committed, and that evaluation is glitch-free: it
+    /// waits until its inputs' clocks agree. So observing one def shows only
+    /// consistent values. Nothing more is promised for an expression that
+    /// reads several members, or for several observers combined: like a
+    /// watch, they read stored values as they are, and between a commit's
+    /// local install and its propagation a var's new value can sit beside a
+    /// def not yet recomputed from it (`s.x` already 2, `s.twice` still 2,
+    /// not 4). For a view that must be consistent, such as a frontend's
+    /// page, declare it as one def that reads everything it shows and
+    /// observe that def. The guarantee comes from the def's evaluation, not
+    /// from when observers are checked or how their values are delivered.
+    ///
+    /// An expression that reads a remote service is refused, as for a watch:
     /// observe a local def that reads it instead. Shutdown closes the
     /// receiver along with session outputs; dropping it stops the checks
     pub fn observe(&mut self, expr: Expr) -> Result<Observations, EvalError> {

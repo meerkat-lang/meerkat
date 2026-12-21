@@ -1,0 +1,8 @@
+// A service the file declares runs in the browser, even when the file also
+// imports that name: the import is ignored, as a native node ignores an `-i`
+// import of a service it declares. Loaded by scripts/test_browser.py.
+service s1 {
+    pub def html = (<p>LOCAL UI</p>);
+}
+
+import s1

@@ -302,6 +302,10 @@ pub async fn load_service(server_ws_addr: String, path: String) -> Result<String
     let actions = runtime.handle();
     if let Some(earlier) = RUNTIME.with(|r| r.replace(Some(actions.clone()))) {
         let _ = earlier.stop();
+        // Its view goes with it: controls left behind would submit to a
+        // stopped runtime if this load cannot render
+        render_to_dom("");
+        HANDLER_CLOSURES.with(|c| c.borrow_mut().clear());
     }
     SUMMARY.with(|s| s.borrow_mut().0 = summary.clone());
     status(&summary);
@@ -349,6 +353,15 @@ async fn load(
         .map_err(meerkat_lib::runtime::interpreter::EvalError::RuntimeError)?;
 
     // 3. Load: imports -> remote, services -> instantiate (auto-subscribes).
+    //    A service the file declares is served here, never registered as
+    //    remote, as for a native node's `-i` imports
+    let local: std::collections::HashSet<Symbol> = stmts
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Service { name, .. } => Some(*name),
+            _ => None,
+        })
+        .collect();
     let mut summary = String::new();
     let mut loaded = Vec::new();
     for stmt in stmts {
@@ -357,9 +370,16 @@ async fn load(
                 path: _,
                 service_name,
             } => {
-                let name = handle.with(|m| {
+                let name = handle.with(|m| m.interner.get(service_name).to_string());
+                if local.contains(&service_name) {
+                    summary.push_str(&format!(
+                        "import {} ignored: the file declares it, so it runs here\n",
+                        name
+                    ));
+                    continue;
+                }
+                handle.with(|m| {
                     m.remote_services.insert(service_name, server_addr.clone());
-                    m.interner.get(service_name).to_string()
                 });
                 summary.push_str(&format!("import {} (remote)\n", name));
             }

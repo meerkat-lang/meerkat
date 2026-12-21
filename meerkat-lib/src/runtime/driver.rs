@@ -196,10 +196,10 @@ impl Observations {
     }
 }
 
-/// An expression an embedder observes, with what it was last sent
+/// An expression an embedder observes. Its channel holds what it was last
+/// sent
 struct Observer {
     expr: Expr,
-    last: Observed,
     sink: watch::Sender<Observed>,
 }
 
@@ -212,11 +212,14 @@ impl Observer {
         }
         let now = eval_now(&self.expr, &[], manager, Symbol::empty(), Snapshot::Local)
             .map_err(|e| e.to_string());
-        if now == self.last {
-            return true;
-        }
-        self.last = now.clone();
-        self.sink.send(now).is_ok()
+        self.sink.send_if_modified(|last| {
+            let changed = *last != now;
+            if changed {
+                *last = now;
+            }
+            changed
+        });
+        true
     }
 }
 
@@ -479,14 +482,10 @@ impl Runtime {
             }
             first => first.map_err(|e| e.to_string()),
         };
-        let (sink, mut observed) = watch::channel(first.clone());
+        let (sink, mut observed) = watch::channel(first);
         // The first value is news to the reader too
         observed.mark_changed();
-        self.state.observers.push(Observer {
-            expr,
-            last: first,
-            sink,
-        });
+        self.state.observers.push(Observer { expr, sink });
         Ok(Observations(observed))
     }
 

@@ -563,7 +563,10 @@ other, and the `try_borrow_mut` retries, `serve_network_events` and
   the status screen (shown again over an earlier render) and in `#out`,
   and a later render puts the load summary back. Loading again, from the
   page's Load button, gives the page to the new load once it succeeds: the
-  earlier load's runtime is stopped and its renderer stops writing. The
+  earlier load's runtime is stopped, its renderer stops writing, and its
+  view and listeners are cleared. A service the file declares is served by
+  the browser even if the file also imports that name, as a native node
+  ignores an `-i` import of a service it declares. The
   body's `data-load` attribute counts loads, and
   `data-clicks-{submitted,finished,failed}` count clicks. The render loop,
   its `view` handle and `meerkat-wasm`'s `gloo-timers` dependency go.
@@ -585,8 +588,10 @@ Evidence:
   JavaScript turn, so the second is submitted while the first's request is
   pending, both committing; the test waits for all three clicks to finish
   before checking none failed. It then loads the button page again and
-  checks a click still runs its action once, and loads `html_not_html.mkt`
-  and checks the diagnostic is shown. With observers left unchecked, it fails at the
+  checks a click still runs its action once, loads `html_not_html.mkt` into
+  the same page and checks the earlier controls are gone and the diagnostic
+  is shown, and loads `html_local_shadows_import.mkt` and checks its local
+  `s1` renders. Each fails without its fix. With observers left unchecked, it fails at the
   pushed update; with the page writing the summary over `#out` again, at the
   diagnostic check.
 - On 2026-12-20, on `main` at `b94f687` plus W, every check in

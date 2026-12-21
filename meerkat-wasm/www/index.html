@@ -240,7 +240,9 @@
           }
         });
 
-        if (renderEl) {
+        // An empty render (a new load clearing the last one) is not a
+        // render: leave the status screen to report what happens next
+        if (renderEl && renderEl.childNodes.length > 0) {
           renderEl.classList.add('loaded');
           statusEl.style.display = "none";
         }

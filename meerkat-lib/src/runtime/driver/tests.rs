@@ -1795,10 +1795,11 @@ async fn observer_reports_errors_refuses_remote_reads_and_stops_when_dropped() {
     runtime.state.observers[0].expr = Expr::Variable {
         name: symbol(&mut runtime, "unbound"),
     };
-    let last = runtime.state.observers[0].last.clone();
+    let last = runtime.state.observers[0].sink.borrow().clone();
     assert!(!runtime.state.observers[0].check(&Manager::default()));
     assert_eq!(
-        runtime.state.observers[0].last, last,
+        *runtime.state.observers[0].sink.borrow(),
+        last,
         "evaluated after drop"
     );
     runtime.state.check_watches();

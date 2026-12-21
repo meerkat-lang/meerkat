@@ -20,8 +20,11 @@ Exercises the full browser workflow described in docs/web-client.md:
   8. Load the button page again from its Load button: the new load takes
      over the page (`data-load`), stopping the first, and a click still runs
      its action once.
-  9. Open `html_not_html.mkt`, whose `html` is not HTML: the loading screen
+  9. Load `html_not_html.mkt`, whose `html` is not HTML, into the same page:
+     the button page's view and controls are cleared, and the status screen
      shows why nothing renders, rather than spinning.
+ 10. Open `html_local_shadows_import.mkt`, which declares `s1` and imports
+     it: the local service renders, as a native node prefers its own.
 
 Prerequisites:
     cargo build --locked -p meerkat
@@ -60,6 +63,7 @@ DEFAULT_WWW_DIR = REPO_ROOT / "meerkat-wasm" / "www"
 S1_MKT = REPO_ROOT / "meerkat" / "tests" / "s1.mkt"
 CLIENT_BUTTON_MKT = "client_button.mkt"
 HTML_NOT_HTML_MKT = "html_not_html.mkt"
+LOCAL_SHADOWS_IMPORT_MKT = "html_local_shadows_import.mkt"
 POKE_S1_MKT = REPO_ROOT / "meerkat" / "tests" / "poke_s1.mkt"
 
 SERVER_READY_LINE = "Server running, press Ctrl+C to stop..."
@@ -497,22 +501,41 @@ def run_browser_test(
                         button_out = button_page.locator("#out").text_content()
                         raise AssertionError(f"{failed} click(s) failed after reload: {button_out}")
 
-                    # 7. An html def that is not HTML is reported where the
-                    #    page shows it, not left behind the spinner
-                    bad_page = browser.new_page()
-                    observe(bad_page)
-                    bad_page.goto(
-                        build_client_url(httpd.base_url, server.ws_addr, HTML_NOT_HTML_MKT),
+                    # 7. Loading a file whose html is not HTML into the same
+                    #    page: the earlier view and its controls go, and the
+                    #    status screen says why nothing renders
+                    button_page.evaluate(
+                        """path => {
+                            document.getElementById('path').value = path;
+                            document.getElementById('go').click();
+                        }""",
+                        HTML_NOT_HTML_MKT,
+                    )
+                    expect(body).to_have_attribute("data-load", "3", timeout=timeout_ms)
+                    expect(button_page.locator("#status-text")).to_contain_text(
+                        "html is not HTML", timeout=timeout_ms
+                    )
+                    expect(button_page.locator("#status")).to_be_visible()
+                    expect(button_page.locator("#status .spinner")).to_have_count(0)
+                    expect(button_page.locator("#render button")).to_have_count(0)
+                    if "html is not HTML" not in (button_page.locator("#out").text_content() or ""):
+                        raise AssertionError("the summary overwrote the render diagnostic in #out")
+
+                    # 8. A service the file declares is served by the
+                    #    browser even if the file also imports that name
+                    local_page = browser.new_page()
+                    observe(local_page)
+                    local_page.goto(
+                        build_client_url(httpd.base_url, server.ws_addr, LOCAL_SHADOWS_IMPORT_MKT),
                         wait_until="domcontentloaded",
                         timeout=timeout_ms,
                     )
-                    expect(bad_page.locator("#status-text")).to_contain_text(
-                        "html is not HTML", timeout=timeout_ms
+                    expect(local_page.locator("#render")).to_have_text(
+                        "LOCAL UI", timeout=timeout_ms
                     )
-                    expect(bad_page.locator("#status .spinner")).to_have_count(0)
-                    if "html is not HTML" not in (bad_page.locator("#out").text_content() or ""):
-                        raise AssertionError("the summary overwrote the render diagnostic in #out")
-                    bad_page.close()
+                    if "import s1 ignored" not in (local_page.locator("#out").text_content() or ""):
+                        raise AssertionError("the summary does not say the import was ignored")
+                    local_page.close()
                 except Exception as exc:
                     if page is not None:
                         try:

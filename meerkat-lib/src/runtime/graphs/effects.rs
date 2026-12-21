@@ -153,12 +153,9 @@ impl<'a> Effects<'a> {
             })
             .collect();
         let mut decls = HashMap::new();
-        for stmt in program {
-            let Stmt::Service { name, .. } = stmt else {
-                continue;
-            };
-            for decl in services[name] {
-                decls.entry((*name, decl.name())).or_insert(decl);
+        for (&name, &service) in &services {
+            for decl in service {
+                decls.entry((name, decl.name())).or_insert(decl);
             }
         }
         Effects {

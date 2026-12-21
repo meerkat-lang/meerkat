@@ -1688,4 +1688,91 @@ mod tests {
         )
         .await;
     }
+
+    /// #86: a closure captures a parameter named like a member, rather than
+    /// reading the member when applied, even after the member changes
+    #[tokio::test]
+    async fn closure_captures_a_parameter_that_shadows_a_member() {
+        run_loaded_file(
+            "service s {
+                var m = 7;
+                pub def f = fn (m: int) => fn (x: int) => m + x;
+                pub def r = f(5)(0);
+            }
+            @test(s) {
+                assert(r == 5);
+                do action { m = 9; };
+                assert(r == 5);
+                assert(f(5)(0) == 5);
+            }",
+        )
+        .await;
+    }
+
+    /// #86: a function and an action capture a `let` named like a member
+    #[tokio::test]
+    async fn closures_capture_a_let_that_shadows_a_member() {
+        run_loaded_file(
+            "service s {
+                var m = 7;
+                var from_fn = 0;
+                var from_action = 0;
+                pub def run = action {
+                    let m = 5;
+                    let f = fn () => m;
+                    let inner = action { from_action = m; };
+                    from_fn = f();
+                    do inner;
+                };
+            }
+            @test(s) {
+                do action { m = 9; };
+                do run;
+                assert(from_fn == 5);
+                assert(from_action == 5);
+            }",
+        )
+        .await;
+    }
+
+    /// #86: a per-row action captures a `map` row variable named like a member
+    #[tokio::test]
+    async fn row_action_captures_a_row_variable_that_shadows_a_member() {
+        run_loaded_file(
+            "service s {
+                table tasks { id: int, minutes: int, };
+                var m = 100;
+                var total = 0;
+                pub def acts = map (m in tasks where true) action { total = total + m.minutes; };
+            }
+            @test(s) {
+                insert {1, 20} into tasks
+                for a in acts { do a; }
+                assert(total == 20);
+            }",
+        )
+        .await;
+    }
+
+    /// A function or action a var's initializer builds reads a member when
+    /// applied: an earlier member is no local of the initializer, so it is
+    /// not captured with its initial value
+    #[tokio::test]
+    async fn initializer_closures_read_a_member_live() {
+        run_loaded_file(
+            "service s {
+                var m = 1;
+                var out = 0;
+                var f = fn (x: int) => m + x;
+                var act = action { out = m; };
+            }
+            @test(s) {
+                do action { m = 2; };
+                assert(f(0) == 2);
+                do act;
+                assert(out == 2);
+            }",
+        )
+        .await;
+    }
 }

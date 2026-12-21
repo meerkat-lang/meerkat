@@ -64,18 +64,18 @@ impl ManagerHandle {
     ) -> Result<(), EvalError> {
         self.with(|m| m.install_creation(creation))?;
         let (service, tid) = (creation.name, creation.tid.clone());
-        let mut env = Vec::new();
+        // Initializers read the members before them as members, through the
+        // transaction: no member is a local, so no closure captures one
         for decl in decls {
-            let value = match decl {
+            match decl {
                 Decl::TableDecl { name, .. } => self.with(|m| m.add_table(creation, name)),
-                // A variable initializer keeps its declaration environment
                 Decl::VarDecl { name, val, .. } => {
                     let mut ctx = EvalContext {
                         handle: self,
                         service_name: service,
                         txn: Some(&tid),
                     };
-                    let value = eval(&val, &env, &mut ctx).await?;
+                    let value = eval(&val, &[], &mut ctx).await?;
                     self.with(|m| m.add_var(creation, name, value))
                 }
                 // A def is evaluated as a read inside a transaction computes
@@ -86,8 +86,7 @@ impl ManagerHandle {
                         .await?;
                     self.with(|m| m.add_def(creation, name, val, value, &reads))?
                 }
-            };
-            env.push(value);
+            }
         }
         // Commit only after every initializer succeeds; participant failures
         // take the same rollback path as failed initialization

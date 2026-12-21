@@ -505,3 +505,16 @@ fn test_mutual_aliases_hof_argument() {
             || err.contains("dependency cycle detected")
     );
 }
+
+/// #86: a closure captures a parameter named like a later def, so neither
+/// def reads the other: no cycle
+#[test]
+fn test_captured_local_named_like_a_member_is_no_read() {
+    let input = "
+        service s {
+            pub def k = (fn (m: int) => fn () => m)(1)();
+            pub def m = k + 1;
+        }
+    ";
+    assert_eq!(check_program(input), Ok(()));
+}

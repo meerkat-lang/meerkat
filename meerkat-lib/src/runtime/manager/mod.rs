@@ -4814,7 +4814,7 @@ mod tests {
     /// paired inputs it was given, so a recompute nested in the middle of an
     /// outer one cannot change what the outer evaluation goes on to read.
     #[tokio::test]
-    async fn test_recompute_def_restores_an_active_reactive_cache() {
+    async fn test_recompute_def_leaves_outer_evaluation_inputs_untouched() {
         let mut tc = TestContext::new();
         let decls = vec![
             Decl::VarDecl {

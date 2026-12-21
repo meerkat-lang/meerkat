@@ -1,8 +1,8 @@
 # Implementation plan: suspendable execution (#213)
 
-Status: PR 1 (#346), PR 2 (#347), PR 3 (#350), PR 4a (#352), PR 4b (#361) and
-PR 4c (#364) merged; PR 5 in review. Originally drafted 2026-12-06 after #28
-completed with slice F (#335).
+Status: complete. PR 1 (#346), PR 2 (#347), PR 3 (#350), PR 4a (#352),
+PR 4b (#361), PR 4c (#364) and PR 5 (#369) are merged. Originally drafted
+2026-12-06 after #28 completed with slice F (#335).
 
 The design is [Suspendable execution](../design/suspendable-execution.md),
 step 4. This plan records the target architecture, the order of work as seven

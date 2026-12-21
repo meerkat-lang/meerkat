@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Commands for embedding and frontends, using this runtime's interner. No
 /// command borrows the Manager. An `Action` runs as soon as it arrives, beside
@@ -181,14 +181,26 @@ fn reject(operation: Operation) {
 /// not be evaluated. See `Runtime::observe`
 pub type Observed = Result<Value, String>;
 
-/// The values an observer is sent, in order
-pub type Observations = mpsc::UnboundedReceiver<Observed>;
+/// What `Runtime::observe` sends. Only the newest value is kept: one that
+/// arrives before the last is read replaces it, so a slow reader holds one
+/// value, not a backlog, and reads the latest state
+pub struct Observations(watch::Receiver<Observed>);
+
+impl Observations {
+    /// The newest value not yet read: first the value when observing began,
+    /// then the latest change since the last call, waiting for one. `None`
+    /// once the runtime has shut down and every value has been read
+    pub async fn next(&mut self) -> Option<Observed> {
+        self.0.changed().await.ok()?;
+        Some(self.0.borrow_and_update().clone())
+    }
+}
 
 /// An expression an embedder observes, with what it was last sent
 struct Observer {
     expr: Expr,
     last: Observed,
-    sink: mpsc::UnboundedSender<Observed>,
+    sink: watch::Sender<Observed>,
 }
 
 impl Observer {
@@ -444,7 +456,8 @@ impl Runtime {
     /// soon as the commit or delivery that makes it, with no polling.
     ///
     /// What it is sent is the value as of each check, not every value in
-    /// between: a frontend wants the latest state, not a history. Changes
+    /// between: a frontend wants the latest state, not a history, and a
+    /// value not yet read is replaced by a newer one (`Observations`). Changes
     /// that tasks commit before the loop next runs arrive as one, and a value
     /// that changes and changes back may send nothing. To see each
     /// statement's change, use a session's `Watch`, which its commands report
@@ -456,7 +469,6 @@ impl Runtime {
     /// observe a local def that reads it instead. Shutdown closes the
     /// receiver along with session outputs; dropping it stops the checks
     pub fn observe(&mut self, expr: Expr) -> Result<Observations, EvalError> {
-        let (sink, observed) = mpsc::unbounded_channel();
         let first = self
             .state
             .handle
@@ -467,13 +479,15 @@ impl Runtime {
             }
             first => first.map_err(|e| e.to_string()),
         };
-        let _ = sink.send(first.clone());
+        let (sink, mut observed) = watch::channel(first.clone());
+        // The first value is news to the reader too
+        observed.mark_changed();
         self.state.observers.push(Observer {
             expr,
             last: first,
             sink,
         });
-        Ok(observed)
+        Ok(Observations(observed))
     }
 
     /// Serve until a stop command, then shut down. The shutdown starts no

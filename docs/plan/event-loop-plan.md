@@ -543,8 +543,10 @@ other, and the `try_borrow_mut` retries, `serve_network_events` and
 `dispatch_network_events` are gone. W removes the last browser loop, the
 100 ms render poll.
 
-- `Runtime::observe(expr)` returns a receiver of the expression's value,
-  sent at once and then on each change. Observers are checked where session
+- `Runtime::observe(expr)` returns `Observations` of the expression's value,
+  sent at once and then on each change. It keeps only the newest value (a
+  `tokio::sync::watch` channel), so a slow reader holds one value, not a
+  backlog. Observers are checked where session
   watches are, after every event the loop handles, including `Changed` from a
   task's commit, so a change arrives with the commit or delivery that makes
   it. Like watches they read only stored local values, refuse a remote read
@@ -558,8 +560,12 @@ other, and the `try_borrow_mut` retries, `serve_network_events` and
   declaration order, that declares one (else the first service's, so a code
   update adding it renders), and renders each value it is sent, attaching
   that value's handlers. When `html` is missing or not HTML it says so on
-  the loading screen and in `#out`. Clicks are counted in the body's
-  `data-clicks-{submitted,finished,failed}` attributes. The render loop,
+  the status screen (shown again over an earlier render) and in `#out`,
+  and a later render puts the load summary back. Loading again, from the
+  page's Load button, gives the page to the new load once it succeeds: the
+  earlier load's runtime is stopped and its renderer stops writing. The
+  body's `data-load` attribute counts loads, and
+  `data-clicks-{submitted,finished,failed}` count clicks. The render loop,
   its `view` handle and `meerkat-wasm`'s `gloo-timers` dependency go.
   `meerkat-lib` keeps `gloo-timers` for its wasm timers.
 - Handler semantics are unchanged: an `onclick` binds to the first button,
@@ -578,8 +584,9 @@ Evidence:
   server, re-rendering both open pages; and two clicks dispatched in one
   JavaScript turn, so the second is submitted while the first's request is
   pending, both committing; the test waits for all three clicks to finish
-  before checking none failed. It also loads `html_not_html.mkt` and checks
-  the diagnostic is shown. With observers left unchecked, it fails at the
+  before checking none failed. It then loads the button page again and
+  checks a click still runs its action once, and loads `html_not_html.mkt`
+  and checks the diagnostic is shown. With observers left unchecked, it fails at the
   pushed update; with the page writing the summary over `#out` again, at the
   diagnostic check.
 - On 2026-12-20, on `main` at `b94f687` plus W, every check in

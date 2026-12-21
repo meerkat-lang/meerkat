@@ -17,7 +17,10 @@ Exercises the full browser workflow described in docs/web-client.md:
      while the first click's request to the server is still pending. Both
      actions commit, and once all three clicks have finished (the client's
      `data-clicks-*` counts), none failed.
-  8. Open `html_not_html.mkt`, whose `html` is not HTML: the loading screen
+  8. Load the button page again from its Load button: the new load takes
+     over the page (`data-load`), stopping the first, and a click still runs
+     its action once.
+  9. Open `html_not_html.mkt`, whose `html` is not HTML: the loading screen
      shows why nothing renders, rather than spinning.
 
 Prerequisites:
@@ -477,7 +480,24 @@ def run_browser_test(
                     if page_errors:
                         raise AssertionError(f"Uncaught browser error(s) during clicks: {page_errors}")
 
-                    # 6. An html def that is not HTML is reported where the
+                    # 6. Loading again replaces the first load, which stops:
+                    #    one click is one action, s1.x=5 -> z=12
+                    expect(body).to_have_attribute("data-load", "1")
+                    button_page.evaluate("() => document.getElementById('go').click()")
+                    expect(body).to_have_attribute("data-load", "2", timeout=timeout_ms)
+                    expect(button_render).to_contain_text("z = 10", timeout=timeout_ms)
+                    button.click(timeout=timeout_ms)
+                    expect(button_render).to_contain_text("z = 12", timeout=timeout_ms)
+                    expect(render).to_have_text("z = 12", timeout=timeout_ms)
+                    expect(body).to_have_attribute(
+                        "data-clicks-finished", "4", timeout=timeout_ms
+                    )
+                    failed = body.get_attribute("data-clicks-failed")
+                    if failed != "0":
+                        button_out = button_page.locator("#out").text_content()
+                        raise AssertionError(f"{failed} click(s) failed after reload: {button_out}")
+
+                    # 7. An html def that is not HTML is reported where the
                     #    page shows it, not left behind the spinner
                     bad_page = browser.new_page()
                     observe(bad_page)

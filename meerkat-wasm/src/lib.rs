@@ -38,22 +38,39 @@ fn render_to_dom(html: &str) {
     }
 }
 
-/// Write a status line into the element with id `out`.
-fn status(msg: &str) {
-    if let Some(win) = web_sys::window() {
-        if let Some(doc) = win.document() {
-            if let Some(el) = doc.get_element_by_id("out") {
-                el.set_text_content(Some(msg));
-            }
-        }
+thread_local! {
+    /// The current load, counted: an earlier load's renderer stops writing
+    /// to the page once a later load succeeds
+    static LOAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The current load's runtime, stopped when a later load succeeds
+    static RUNTIME: RefCell<Option<RuntimeHandle>> = const { RefCell::new(None) };
+    /// The current load's summary, and whether `out` shows a render
+    /// diagnostic instead, for a render to put the summary back
+    static SUMMARY: RefCell<(String, bool)> = const { RefCell::new((String::new(), false)) };
+}
+
+fn write_out(msg: &str) {
+    if let Some(el) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.get_element_by_id("out"))
+    {
+        el.set_text_content(Some(msg));
     }
 }
 
-/// Report why nothing can be rendered: in `out`, and on the loading screen,
+/// Write a status line into the element with id `out`.
+fn status(msg: &str) {
+    SUMMARY.with(|s| s.borrow_mut().1 = false);
+    write_out(msg);
+}
+
+/// Report why nothing can be rendered: in `out`, and on the status screen,
 /// which is all a page loaded from URL parameters shows until a render,
-/// with its spinner stopped
+/// with its spinner stopped. On a page already rendered, the status screen
+/// is shown again above the last render
 fn report(msg: &str) {
-    status(msg);
+    write_out(msg);
+    SUMMARY.with(|s| s.borrow_mut().1 = true);
     let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
         return;
     };
@@ -62,6 +79,21 @@ fn report(msg: &str) {
     }
     if let Ok(Some(spinner)) = doc.query_selector("#status .spinner") {
         spinner.remove();
+    }
+    if let Some(el) = doc.get_element_by_id("status") {
+        let _ = el.remove_attribute("style");
+    }
+}
+
+/// After a render, replace a render diagnostic in `out` with the summary.
+/// An action's failure, written since, stays
+fn recovered() {
+    let summary = SUMMARY.with(|s| {
+        let mut s = s.borrow_mut();
+        std::mem::replace(&mut s.1, false).then(|| s.0.clone())
+    });
+    if let Some(summary) = summary {
+        write_out(&summary);
     }
 }
 
@@ -114,14 +146,19 @@ fn count_click(which: usize) {
 
 /// Render each value of the `html` def the runtime sends, as it arrives,
 /// with its handlers attached. Ends when the runtime shuts down
-async fn render(mut html: Observations, actions: RuntimeHandle) {
-    while let Some(observed) = html.recv().await {
+async fn render(mut html: Observations, actions: RuntimeHandle, load: u64) {
+    while let Some(observed) = html.next().await {
+        if LOAD.with(|l| l.get()) != load {
+            // A later load owns the page
+            return;
+        }
         match observed {
             Ok(Value::Html(h)) => {
                 render_to_dom(h.as_str());
                 // #153: set_inner_html replaced the DOM nodes, so the
                 // previous render's listeners went with them
                 attach_handlers(&actions, h.handlers().to_vec());
+                recovered();
             }
             Ok(other) => report(&format!("html is not HTML: {:?}", other)),
             Err(e) => report(&format!("html has no value: {}", e)),
@@ -248,18 +285,45 @@ pub async fn load_service(server_ws_addr: String, path: String) -> Result<String
         .serve_until(async move { load(&mut handle, &path, server_addr).await })
         .await
         .map_err(js_err)?;
+
+    // This load now owns the page: an earlier one's renderer stops writing
+    // to it, and its runtime shuts down. A failed load above leaves the
+    // earlier one running
+    let load = LOAD.with(|l| {
+        l.set(l.get() + 1);
+        l.get()
+    });
+    if let Some(body) = web_sys::window()
+        .and_then(|w| w.document())
+        .and_then(|d| d.body())
+    {
+        let _ = body.set_attribute("data-load", &load.to_string());
+    }
+    let actions = runtime.handle();
+    if let Some(earlier) = RUNTIME.with(|r| r.replace(Some(actions.clone()))) {
+        let _ = earlier.stop();
+    }
+    SUMMARY.with(|s| s.borrow_mut().0 = summary.clone());
     status(&summary);
 
     // The runtime sends the html def's current value at once, then each
     // change as the commit or delivery that makes it is handled
     let html = match runtime.with(|m| html_def(m, &loaded)) {
-        Some(def) => Some(runtime.observe(def).map_err(js_err)?),
-        None => None,
+        Some(def) => match runtime.observe(def) {
+            Ok(html) => Some(html),
+            Err(e) => {
+                report(&format!("cannot render html: {}", e));
+                None
+            }
+        },
+        None => {
+            report("nothing to render: the file declares no service");
+            None
+        }
     };
-    let actions = runtime.handle();
     wasm_bindgen_futures::spawn_local(runtime.run());
     if let Some(html) = html {
-        wasm_bindgen_futures::spawn_local(render(html, actions));
+        wasm_bindgen_futures::spawn_local(render(html, actions, load));
     }
 
     Ok(summary)

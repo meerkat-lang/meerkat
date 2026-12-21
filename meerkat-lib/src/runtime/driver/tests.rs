@@ -1665,7 +1665,7 @@ async fn observer_receives_each_change_until_shutdown() {
                     member_name: twice,
                 })
                 .unwrap();
-            assert_eq!(observed.try_recv(), Ok(int(0)));
+            assert_eq!(observed.next().now_or_never(), Some(Some(int(0))));
             let handle = runtime.handle();
             let driver = tokio::task::spawn_local(runtime.run());
             let assign = |n| Command::Action {
@@ -1677,14 +1677,14 @@ async fn observer_receives_each_change_until_shutdown() {
                 env: vec![],
             };
             handle.submit(1, assign(3)).unwrap().await.unwrap().unwrap();
-            assert_eq!(observed.recv().await, Some(int(6)));
+            assert_eq!(observed.next().await, Some(int(6)));
             // The same value again sends nothing; the next change does
             handle.submit(1, assign(3)).unwrap().await.unwrap().unwrap();
             handle.submit(1, assign(4)).unwrap().await.unwrap().unwrap();
-            assert_eq!(observed.recv().await, Some(int(8)));
+            assert_eq!(observed.next().await, Some(int(8)));
             handle.stop().unwrap();
             driver.await.unwrap();
-            assert_eq!(observed.recv().await, None);
+            assert_eq!(observed.next().await, None);
         })
         .await;
 }
@@ -1708,7 +1708,7 @@ async fn observer_receives_a_change_a_peer_makes() {
             member_name: twice,
         })
         .unwrap();
-    assert_eq!(observed.try_recv(), Ok(int(0)));
+    assert_eq!(observed.next().now_or_never(), Some(Some(int(0))));
     let stmt = runtime.with(|m| {
         crate::net::codec::encode_action_stmt(
             &ActionStmt::Assign {
@@ -1730,7 +1730,7 @@ async fn observer_receives_a_change_a_peer_makes() {
             txn_id: None,
         }))
         .unwrap();
-    let seen = tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(observed.recv()))
+    let seen = tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(observed.next()))
         .await
         .expect("the peer's action sent the observer nothing");
     assert_eq!(seen, Some(int(2)));
@@ -1752,7 +1752,7 @@ async fn observer_reports_errors_refuses_remote_reads_and_stops_when_dropped() {
         member_name: x,
     };
     let mut observed = runtime.observe(read_x.clone()).unwrap();
-    assert!(matches!(observed.try_recv(), Ok(Err(_))));
+    assert!(matches!(observed.next().now_or_never(), Some(Some(Err(_)))));
     execute(
         &mut runtime,
         0,
@@ -1760,7 +1760,23 @@ async fn observer_reports_errors_refuses_remote_reads_and_stops_when_dropped() {
     )
     .await
     .unwrap();
-    assert_eq!(observed.try_recv(), Ok(int(5)));
+    assert_eq!(observed.next().now_or_never(), Some(Some(int(5))));
+    // Nothing newer: the reader waits
+    assert_eq!(observed.next().now_or_never(), None);
+    // Values not yet read are replaced by newer ones: the reader sees only
+    // the latest
+    for n in [6, 7, 8] {
+        let assign = Command::Action {
+            service: s,
+            statements: vec![ActionStmt::Assign {
+                name: x,
+                expr: literal(n),
+            }],
+            env: vec![],
+        };
+        execute(&mut runtime, 1, assign).await.unwrap();
+    }
+    assert_eq!(observed.next().now_or_never(), Some(Some(int(8))));
 
     execute(&mut runtime, 0, Command::Input("import remote".into()))
         .await

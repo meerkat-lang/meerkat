@@ -37,6 +37,11 @@ pub enum ActionStmt {
     },
     Expr(Expr),
     Do(Expr),
+    /// `@service do expr`: `do expr` runs as an action whose home is `service`
+    DoAt {
+        service: Symbol,
+        expr: Expr,
+    },
     /// An `assert` statement to check invariants
     ///
     /// The `String` parameter captures the exact raw source
@@ -287,6 +292,24 @@ impl Expr {
             } => vec![where_clause, body],
         }
     }
+
+    /// The error for a write inside the operand of `@service do`
+    pub const LOCATED_WRITE_ERROR: &'static str =
+        "an assignment or insert cannot appear inside the operand of `@service do`";
+
+    /// Whether the expression contains an assignment or an `insert`, at any
+    /// depth: in an action literal, a function body or a loop body
+    pub fn contains_write(&self) -> bool {
+        fn writes(stmts: &[ActionStmt]) -> bool {
+            stmts.iter().any(|stmt| match stmt {
+                ActionStmt::Assign { .. } | ActionStmt::Insert { .. } => true,
+                ActionStmt::For { body, .. } => writes(body),
+                _ => false,
+            })
+        }
+        matches!(self, Expr::Action(stmts) if writes(stmts))
+            || self.children().into_iter().any(Expr::contains_write)
+    }
 }
 
 impl ActionStmt {
@@ -297,6 +320,7 @@ impl ActionStmt {
             ActionStmt::Let { expr, .. }
             | ActionStmt::Expr(expr)
             | ActionStmt::Do(expr)
+            | ActionStmt::DoAt { expr, .. }
             | ActionStmt::Assert(expr, _)
             | ActionStmt::Assign { expr, .. }
             | ActionStmt::Insert { row: expr, .. } => vec![expr],
@@ -659,6 +683,7 @@ impl Display for ActionStmt {
             }
             ActionStmt::Expr(expr) => write!(f, "{}", expr),
             ActionStmt::Do(expr) => write!(f, "do {}", expr),
+            ActionStmt::DoAt { service, expr } => write!(f, "@{:?} do {}", service, expr),
             ActionStmt::Assert(expr, _) => write!(f, "assert {}", expr),
             ActionStmt::Assign { name, expr } => write!(f, "{:?} = {}", name, expr),
             ActionStmt::Insert { row, table_name } => {

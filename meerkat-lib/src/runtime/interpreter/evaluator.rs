@@ -117,20 +117,24 @@ impl EvalState<'_> {
 
     async fn lookup(&mut self, input: (Symbol, Symbol)) -> Result<Value, EvalError> {
         match &mut self.source {
+            // A def's inputs go by the names their services have here
             EvalSource::Snapshot {
                 manager,
                 policy: Snapshot::Inputs(inputs),
-            } => inputs.get(&input).cloned().ok_or_else(|| {
-                EvalError::InputNotReady(format!(
-                    "{}.{}",
-                    manager.interner.get(input.0),
-                    manager.interner.get(input.1)
-                ))
-            }),
+            } => {
+                let input = (manager.scope_name(input.0), input.1);
+                inputs.get(&input).cloned().ok_or_else(|| {
+                    EvalError::InputNotReady(format!(
+                        "{}.{}",
+                        manager.interner.get(input.0),
+                        manager.interner.get(input.1)
+                    ))
+                })
+            }
             EvalSource::Snapshot {
                 manager,
                 policy: Snapshot::Local,
-            } => manager.lookup_stored(input.0, input.1),
+            } => manager.lookup_stored(manager.scope_name(input.0), input.1),
             EvalSource::Txn {
                 handle,
                 tid,
@@ -208,7 +212,7 @@ fn capture_env(
     manager: &Manager,
     service_name: Symbol,
 ) -> Vec<(Symbol, Value)> {
-    let service = manager.services.get(&service_name);
+    let service = manager.services.get(&manager.scope_name(service_name));
     env.iter()
         .filter(|(name, _)| {
             free_vars.contains(name)
@@ -399,7 +403,7 @@ async fn eval_inner(
             let action_expr = Expr::Action(stmts.clone());
             let free_vars = free_var(&action_expr, &HashSet::new());
             let service = state.service_name;
-            let (captured_env, service_net_id) = state.inspect(|manager| {
+            let (mut captured_env, service_net_id) = state.inspect(|manager| {
                 (
                     capture_env(env, &free_vars, manager, service),
                     // Stamp the action with its owning service's identity
@@ -408,6 +412,18 @@ async fn eval_inner(
                     manager.service_net_id_for_name(service),
                 )
             });
+            // This code may run on another node than the action's home, so the
+            // functions the action captured here are named before it leaves
+            if let EvalSource::Txn { handle, .. } = &mut state.source {
+                handle.with(|manager| {
+                    if manager.is_identity(service) {
+                        for (_, value) in &mut captured_env {
+                            manager.name_services_in_value(value, service)?;
+                        }
+                    }
+                    Ok::<_, EvalError>(())
+                })?;
+            }
             Ok(Value::ActionClosure {
                 stmts: stmts.clone(),
                 env: captured_env,

@@ -458,6 +458,16 @@ impl Resolver {
             }
             ActionStmt::Expr(expr) => self.resolve_expr(expr, env, depth + 1),
             ActionStmt::Do(expr) => self.resolve_expr(expr, env, depth + 1),
+            ActionStmt::DoAt { service, expr } => {
+                if !matches!(env.find(*service), Some(Binding::Service)) {
+                    return Err(Error::UnknownIdentifier {
+                        name: *service,
+                        expected: ExpectedSort::Service,
+                        context_name: self.current_context,
+                    });
+                }
+                self.resolve_expr(expr, env, depth + 1)
+            }
             ActionStmt::Assert(expr, _text) => self.resolve_expr(expr, env, depth + 1),
             ActionStmt::Assign { name, expr } => {
                 if env.find(*name).is_none() {

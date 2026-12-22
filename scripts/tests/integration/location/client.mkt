@@ -1,0 +1,33 @@
+import B
+import C
+
+service A {
+    var x = 7;
+    pub def f = fn (n: int) => n + x;
+    // `A.x` is 7 here, 100 in the `A` that node B hosts: `B` reads it here
+    pub def branch = action { @B do (if A.x == 7 then B.inc else B.dec); };
+    // `B` reads a write made earlier in the same transaction
+    pub def buffered = action { x = 8; @B do (if A.x == 8 then B.inc else B.dec); };
+    // A function held in a local is still `A`'s on `B`: `f(1)` is 9 by then
+    pub def function = action { let g = A.f; @B do (if g(1) == 9 then B.inc else B.dec); };
+    // `B` evaluates `C.inc`, and `C` means the service this node imported,
+    // on node C, not the `C` that node B hosts itself
+    pub def third = action { @B do C.inc; };
+    // A located `do` nested in the operand runs on `B` and means that `C` too
+    pub def nested = action { @B do action { @C do C.inc; }; };
+}
+
+@test(A) {
+    do branch;
+    assert(B.hits == 1);
+    do buffered;
+    assert(B.hits == 2);
+    do third;
+    assert(C.hits == 1);
+    @B do B.inc;
+    assert(B.hits == 3);
+    do function;
+    assert(B.hits == 4);
+    do nested;
+    assert(C.hits == 2);
+}

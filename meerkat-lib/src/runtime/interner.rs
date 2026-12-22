@@ -119,6 +119,20 @@ impl Interner {
             s.len() <= MAX_IDENTIFIER_LENGTH,
             "it exceeded the maximum identifier limit"
         );
+        self.intern(s)
+    }
+
+    /// Intern what code calls a service: its name or its identity, which can be
+    /// longer than an identifier
+    pub fn insert_service(&mut self, s: &str) -> Symbol {
+        if s.contains('/') {
+            self.intern(s)
+        } else {
+            self.insert(s)
+        }
+    }
+
+    fn intern(&mut self, s: &str) -> Symbol {
         if let Some(&id) = self.index.get(s) {
             return Symbol { id };
         }

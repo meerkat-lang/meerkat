@@ -1979,6 +1979,19 @@ async fn watch_is_nonblocking_local_and_rejects_remote_in_helpers() {
     let refused = runtime.state.watch(0, remote_in_tuple);
     assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
     assert_eq!(runtime.state.sessions[&0].watches.len(), 1);
+
+    // A function from another node names services by identity: a service
+    // hosted here is watched all the same, another node's is refused
+    let own = runtime.with(|m| {
+        let mut own = s;
+        m.name_service(&mut own).map(|()| own).unwrap()
+    });
+    let other = runtime.with(|m| m.interner.insert_service("/ip4/127.0.0.1/p2p/other/s"));
+    let access = |service| Expr::ServiceAccess { service, member: x };
+    let line = runtime.state.watch(0, access(own)).unwrap();
+    assert!(line.contains("current value: 42"), "{line}");
+    let refused = runtime.state.watch(0, access(other));
+    assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
 }
 
 /// A task that panics, perhaps inside `with`, may leave the `Manager`

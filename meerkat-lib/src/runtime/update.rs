@@ -505,6 +505,11 @@ fn format_action_stmt(stmt: &crate::runtime::ast::ActionStmt, interner: &Interne
         }
         ActionStmt::Expr(expr) => format_expr(expr, interner),
         ActionStmt::Do(expr) => format!("do {}", format_expr(expr, interner)),
+        ActionStmt::DoAt { service, expr } => format!(
+            "@{} do {}",
+            interner.get(*service),
+            format_expr(expr, interner)
+        ),
         ActionStmt::Assert(expr, _) => format!("assert {}", format_expr(expr, interner)),
         ActionStmt::Assign { name, expr } => {
             format!("{} = {}", interner.get(*name), format_expr(expr, interner))
@@ -840,6 +845,20 @@ mod tests {
             crate::runtime::parser::parse_string(&rendered, &mut interner).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn a_located_do_survives_a_source_round_trip() {
+        let mut interner = Interner::new();
+        let source = "action { @b do (if a.x == 7 then b.inc else b.dec); }";
+        let expected = parse_formatted_expression(source, &mut interner);
+        let Expr::Action(stmts) = &expected else {
+            panic!("expected an action");
+        };
+        let rendered = format_action_stmt(&stmts[0], &interner);
+        let actual =
+            parse_formatted_expression(&format!("action {{ {rendered}; }}"), &mut interner);
+        assert_eq!(actual, expected, "{rendered}");
     }
 
     #[test]

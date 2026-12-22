@@ -188,6 +188,10 @@ pub enum Token<'a> {
     SERVICE,
     #[token("@test")]
     TEST_KW,
+    /// `@name` in front of `do`: the service a statement runs at. The exact
+    /// text `@test` stays the keyword above
+    #[regex(r"@(?&identifier)", |lex| &lex.slice()[1..])]
+    AtIdent(&'a str),
     #[token("do")]
     DO_KW,
     #[token("assert")]

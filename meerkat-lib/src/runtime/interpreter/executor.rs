@@ -1,8 +1,12 @@
 use super::evaluator::{eval, EvalContext, EvalError};
-use crate::ast::{ActionStmt, Value};
+use crate::ast::{ActionStmt, Expr, Value};
+use crate::net::ServiceNetId;
 use crate::runtime::exec::ManagerHandle;
+use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::Symbol;
 use crate::runtime::txn::TxnId;
+use crate::runtime::Manager;
+use std::collections::HashSet;
 
 /// The effect produced by executing a single statement using `ExecuteEffect`
 pub enum ExecuteEffect {
@@ -66,24 +70,26 @@ pub async fn execute(
             ctx.handle.with(|m| m.assign(key, value, tid));
             Ok(ExecuteEffect::None)
         }
-        ActionStmt::Do(expr) => {
-            let val = eval(expr, env, &mut ctx).await?;
+        ActionStmt::Do(expr) | ActionStmt::DoAt { expr, .. } => {
+            let val = match stmt {
+                ActionStmt::DoAt { service, .. } => ctx
+                    .handle
+                    .with(|m| located_action(*service, expr, env, m))?,
+                _ => eval(expr, env, &mut ctx).await?,
+            };
             match val {
                 Value::ActionClosure {
                     stmts,
                     env: closure_env,
                     service_net_id,
                 } => {
-                    // `service_name_for_net_id` tells us whether the action's
+                    // `action_home` tells us whether the action's
                     // service is local (`Some` => its in-scope name) or remote
                     // (`None`)
                     // For remote, we ship to the owning node using the address
                     // embedded in the `ServiceNetId`, so it runs even if not
                     // imported into this scope
-                    match ctx
-                        .handle
-                        .with(|m| m.service_name_for_net_id(&service_net_id))
-                    {
+                    match ctx.handle.with(|m| m.action_home(&service_net_id)) {
                         Some(svc_name) => {
                             let mut exec_env = closure_env;
                             execute_seq(&stmts, &mut exec_env, ctx.handle, svc_name, tid).await?;
@@ -192,11 +198,42 @@ fn row_to_record(row: Value, names: &[Symbol]) -> Result<Vec<(Symbol, Value)>, E
     }
 }
 
+/// The action `@service do expr` runs: `do expr` with home `service`, and the
+/// locals `expr` names. Wherever `service` is, both name every service by its
+/// identity, and a member is written with its service
+fn located_action(
+    service: Symbol,
+    expr: &Expr,
+    env: &[(Symbol, Value)],
+    manager: &mut Manager,
+) -> Result<Value, EvalError> {
+    let free = free_var(expr, &HashSet::new());
+    // The latest binding of each name: a value it hides stays here
+    let mut captured: Vec<(Symbol, Value)> = Vec::new();
+    for (name, value) in env.iter().rev() {
+        if free.contains(name) && !captured.iter().any(|(other, _)| other == name) {
+            captured.push((*name, value.clone()));
+        }
+    }
+    let locals = captured.iter().map(|(name, _)| *name).collect();
+    let mut expr = expr.clone();
+    manager.name_services(&mut expr, &locals, false)?;
+    let mut home = service;
+    manager.name_service(&mut home)?;
+    for (_, value) in &mut captured {
+        manager.name_services_in_value(value, home)?;
+    }
+    Ok(Value::ActionClosure {
+        stmts: vec![ActionStmt::Do(expr)],
+        env: captured,
+        service_net_id: ServiceNetId::new(manager.interner.get(home)),
+    })
+}
+
 /// Unit tests for the executor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::Expr;
     use crate::runtime::interner::Interner;
 
     /// Verify that `EvalError::AssertionError` formats

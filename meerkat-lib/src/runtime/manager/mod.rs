@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+mod service_names;
+
 /// How many times an originator re-runs a transaction that died
 /// (`WaitDieAbort`) before giving up. A transaction older than a lock's
 /// holders waits for it instead, with its own locks held
@@ -848,6 +850,7 @@ impl Manager {
         }
         let declarations = service_declarations(ast);
         let mut effects = Effects::new(ast, published);
+        effects.node = Some(self);
         services
             .into_iter()
             .filter_map(|name| match declarations.get(&name) {
@@ -929,13 +932,35 @@ impl Manager {
     /// direct dependency graph acyclic (§2.1.4). A cycle the change closes
     /// runs through a def it rewires, and every def on it reads that one,
     /// directly or through others, so `graphs` holds the whole cycle. Err
-    /// names the first def that cannot be installed
+    /// names the first def that cannot be installed, or one that reads a service
+    /// this node neither hosts nor imports
     pub(crate) fn check_graphs(
         &self,
         graphs: &HashMap<Symbol, ServiceGraphs>,
     ) -> Result<(), EvalError> {
-        match uninstallable(graphs).into_iter().next() {
-            Some((def, why)) => Err(self.uninstallable_error(def, why)),
+        if let Some((def, why)) = uninstallable(graphs).into_iter().next() {
+            return Err(self.uninstallable_error(def, why));
+        }
+        // Nothing would tell this node of its changes. The least such input, so
+        // that the error does not depend on the order of a map
+        let unknown = graphs
+            .iter()
+            .flat_map(|(&service, graphs)| {
+                graphs.defs.iter().flat_map(move |&def| {
+                    graphs
+                        .inputs(service, def)
+                        .map(move |input| (service, def, input))
+                })
+            })
+            .filter(|&(_, _, (owner, _))| self.is_identity(owner))
+            .map(|(service, def, (owner, member))| {
+                [service, def, owner, member].map(|symbol| self.interner.get(symbol))
+            })
+            .min();
+        match unknown {
+            Some([service, def, owner, member]) => Err(EvalError::RuntimeError(format!(
+                "'{service}.{def}' would depend on '{owner}.{member}', a service this node neither hosts nor imports"
+            ))),
             None => Ok(()),
         }
     }
@@ -1514,7 +1539,7 @@ impl Manager {
         if let Some(tid) = tid {
             self.check_txn(tid)?;
         }
-        if self.remote_services.contains_key(&service) {
+        if self.remote_services.contains_key(&service) || self.is_identity(service) {
             return Ok(Read::Remote(self.send_lookup(service, member, tid)?));
         }
         self.ensure_service_visible(service, tid)?;
@@ -1559,7 +1584,7 @@ impl Manager {
         service: Symbol,
         member: Symbol,
     ) -> Result<Value, EvalError> {
-        if self.remote_services.contains_key(&service) {
+        if self.remote_services.contains_key(&service) || self.is_identity(service) {
             return Err(EvalError::RuntimeError(REMOTE_WATCH_UNSUPPORTED.into()));
         }
         self.ensure_service_visible(service, None)?;
@@ -3061,6 +3086,10 @@ impl Manager {
     /// Raises:
     ///     EvalError::ServiceNotFound: If the remote service is not registered
     pub fn remote_addr(&self, service: Symbol) -> Result<Address, EvalError> {
+        if self.is_identity(service) {
+            let identity = ServiceNetId::new(self.interner.get(service));
+            return Ok(self.other_node(&identity)?.0);
+        }
         let full_url = self.remote_services.get(&service).ok_or_else(|| {
             EvalError::ServiceNotFound(format!(
                 "Remote service '{}' not found",
@@ -3243,7 +3272,7 @@ impl Manager {
         // slug as the service name the remote node uses to find its local
         // service. This works even if the service was never imported
         // into the current scope
-        let (addr, slug) = Self::split_service_net_id(service_net_id);
+        let (addr, slug) = self.other_node(service_net_id)?;
         let request_id = Self::next_request_id();
 
         // Pre-register the participant BEFORE sending. If the request times
@@ -3396,9 +3425,13 @@ impl Manager {
                     writes,
                 }
             }
-            TxnRequest::Lookup { request_id, .. } => {
+            TxnRequest::Lookup {
+                request_id,
+                service,
+                ..
+            } => {
                 let result = result.map(|entry| entry.expect("a lookup reads a pair"));
-                self.lookup_reply(request_id, result)
+                self.lookup_reply(request_id, service, result)
             }
             TxnRequest::Lock {
                 request_id, txn_id, ..
@@ -3414,12 +3447,22 @@ impl Manager {
 
     /// The reply to a lookup: the value read with the clock and Sources of the
     /// same snapshot, or why it could not be read or encoded
+    ///
+    /// A node that asks by identity does not know the names in a function's
+    /// code, so this node names the services in it by identity too
     pub(crate) fn lookup_reply(
-        &self,
+        &mut self,
         request_id: u64,
+        service: Symbol,
         result: Result<ReadEntry, EvalError>,
     ) -> MeerkatMessage {
         result
+            .and_then(|(mut value, clock, sources)| {
+                if self.is_identity(service) {
+                    self.name_services_in_value(&mut value, service)?;
+                }
+                Ok((value, clock, sources))
+            })
             .map_err(|e| e.to_string())
             .and_then(|(value, clock, sources)| {
                 Ok(MeerkatMessage::LookupResponse {
@@ -3454,7 +3497,7 @@ impl Manager {
             self.send_oneway(Address::new(&reply_to), response);
             return None;
         }
-        let svc_sym = self.interner.insert(&service);
+        let svc_sym = self.interner.insert_service(&service);
         let mem_sym = self.interner.insert(&member);
         match txn_id {
             // Transactional read: locked until the transaction ends
@@ -3498,6 +3541,12 @@ impl Manager {
             return None;
         }
         let svc_sym = self.interner.insert(&service);
+        if !self.services.contains_key(&svc_sym) {
+            let error = format!("Service '{}' not found", service);
+            let response = action_response(request_id, Err(error));
+            self.send_oneway(Address::new(&reply_to), response);
+            return None;
+        }
         let mut local_stmts = Vec::new();
         let mut decode_failed = false;
         let mut error_msg = None;
@@ -3563,6 +3612,8 @@ impl Manager {
     /// The bare-name fallback is a defensive default for an unknown
     /// name and is not used for genuine remote services, whose
     /// identities travel embedded in their `ActionClosure`s
+    ///
+    /// An identity is its own id
     pub fn service_net_id_for_name(&self, service_name: Symbol) -> ServiceNetId {
         if let Some(service) = self.services.get(&service_name) {
             service.id.clone()
@@ -3584,6 +3635,19 @@ impl Manager {
             .iter()
             .find(|(_, s)| &s.id == service_net_id)
             .map(|(n, _)| *n)
+    }
+
+    /// The node to send a request about the service `identity` to, and the
+    /// service's name there. This node's own address is refused, as is a name
+    /// without one: the service is not here, and no answer would come
+    fn other_node(&self, identity: &ServiceNetId) -> Result<(Address, String), EvalError> {
+        let (address, name) = Self::split_service_net_id(identity);
+        if address.0.is_empty() || self.is_here(&address.0) {
+            return Err(EvalError::ServiceNotFound(format!(
+                "Service '{name}' not found"
+            )));
+        }
+        Ok((address, name))
     }
 
     /// Split a service identity into the dialable node address and the

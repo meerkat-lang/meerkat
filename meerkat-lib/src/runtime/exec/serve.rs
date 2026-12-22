@@ -68,7 +68,7 @@ impl ManagerHandle {
             } => {
                 let result = self.lookup_with_clock(member, service, None).await;
                 self.with(|m| {
-                    let response = m.lookup_reply(request_id, result);
+                    let response = m.lookup_reply(request_id, service, result);
                     m.finish_serving((reply_to, request_id), response);
                 });
             }

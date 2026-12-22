@@ -23,13 +23,15 @@ pub fn free_var(expr: &Expr, var_binded: &HashSet<Symbol>) -> HashSet<Symbol> {
 /// Add the free variables of `expr` to `free`
 fn collect_free_vars(expr: &Expr, var_binded: &HashSet<Symbol>, free: &mut HashSet<Symbol>) {
     match expr {
-        Expr::FieldAccess { var, .. } => {
-            if !var_binded.contains(var) {
-                free.insert(*var);
-            }
-        }
         Expr::ServiceAccess { .. } => {}
-        Expr::Variable { name } => {
+        // Code that was not name-resolved (#280) writes a field of a local
+        // record as `x.f` too. If `x` is a service, no environment binds it,
+        // so naming it captures nothing
+        Expr::FieldAccess { var: name, .. }
+        | Expr::MemberAccess {
+            service_name: name, ..
+        }
+        | Expr::Variable { name } => {
             if !var_binded.contains(name) {
                 free.insert(*name);
             }
@@ -91,6 +93,7 @@ fn collect_free_vars_action_stmt(
     match stmt {
         ActionStmt::Assign { expr, .. }
         | ActionStmt::Do(expr)
+        | ActionStmt::DoAt { expr, .. }
         | ActionStmt::Assert(expr, _)
         | ActionStmt::Let { expr, .. }
         | ActionStmt::Expr(expr) => {
@@ -257,6 +260,7 @@ fn cross_service_deps_in_action_stmt(
         ActionStmt::Let { expr, .. } => cross_service_deps(expr, services),
         ActionStmt::Expr(expr) => cross_service_deps(expr, services),
         ActionStmt::Do(expr) => cross_service_deps(expr, services),
+        ActionStmt::DoAt { expr, .. } => cross_service_deps(expr, services),
         ActionStmt::Assert(expr, _) => cross_service_deps(expr, services),
         ActionStmt::Assign { expr, .. } => cross_service_deps(expr, services),
         ActionStmt::Insert { row, .. } => cross_service_deps(row, services),

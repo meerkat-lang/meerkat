@@ -1,35 +1,31 @@
 service test7 {
-
-  table sample {
-    id: number, 
-    name: string, 
-    age: number, 
+    table sample {
+        id: int,
+        name: string,
+        age: int,
     };
 
-  def b = select id, name from sample where sample.id < 3;
+    def first_two = map (row in sample where row.id < 3) {
+        id: row.id,
+        name: row.name,
+    };
 
-  def sum = fn x,y => x + y;
-  def prod = fn x,y => x * y;
+    def add_row = fn (id: int, name: string, age: int) => action {
+        insert { id: id, name: name, age: age } into sample
+    };
 
-  def act = fn x => fn y => fn z => action {
-    insert {id: x, name: y, age: z } into sample
-  };
-
-  def total_sum = fold (sample.age, sum, 0);
-  def total_product = fold (sample.age, prod, 1);
+    def total_sum = fold(sample.age, fn (acc: int, age: int) => acc + age, 0);
+    def total_product = fold(sample.age, fn (acc: int, age: int) => acc * age, 1);
 }
 
 @test(test7) {
-  
-    do act(1)("Sunay")(18);
-    do act(2)("A")(20);
-    //do act(3)("B")(34);
-    //do act(4)("C")(50);
-    //do act(5)("D")(25);
-    //do act(6)("E")(23);
-
+    do add_row(1, "Sunay", 18);
+    do add_row(2, "A", 20);
     assert(total_sum == 38);
     assert(total_product == 360);
 
-    assert(b == {{1, "Sunay"}, { 2, "A"}});
+    do add_row(3, "B", 34);
+    assert(total_sum == 72);
+    assert(total_product == 12240);
+    assert(first_two == [{ id: 1, name: "Sunay" }, { id: 2, name: "A" }]);
 }

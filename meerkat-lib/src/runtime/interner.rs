@@ -122,11 +122,10 @@ impl Interner {
         self.intern(s)
     }
 
-    /// Intern the name of a service. In code that has left its node this is
-    /// the service's full identity, its node's address plus its name, which
-    /// is longer than an identifier
+    /// Intern what code calls a service: its name or its identity, which can be
+    /// longer than an identifier
     pub fn insert_service(&mut self, s: &str) -> Symbol {
-        if s.starts_with('/') {
+        if s.contains('/') {
             self.intern(s)
         } else {
             self.insert(s)

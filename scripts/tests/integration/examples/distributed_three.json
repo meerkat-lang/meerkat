@@ -1,0 +1,23 @@
+{
+  "nodes": [
+    {
+      "alias": "leaf",
+      "type": "server",
+      "file": "meerkat/tests/distributed_three/s3.mkt",
+      "port": 9520
+    },
+    {
+      "alias": "middle",
+      "type": "server",
+      "file": "meerkat/tests/distributed_three/s2.mkt",
+      "port": 9530,
+      "imports": ["leaf.s3"]
+    },
+    {
+      "alias": "client",
+      "type": "client",
+      "file": "meerkat/tests/distributed_three/s1.mkt",
+      "imports": ["middle.s2", "leaf.s3"]
+    }
+  ]
+}

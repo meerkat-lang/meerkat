@@ -1,4 +1,4 @@
-use super::{messages::*, protocol::*, types::*};
+use super::{messages::*, protocol::*, stream, types::*};
 use futures::StreamExt;
 use futures::{AsyncReadExt, AsyncWriteExt};
 use kameo::Actor;
@@ -6,11 +6,10 @@ use libp2p::core::multiaddr::Protocol;
 use libp2p::core::transport::ListenerId;
 use libp2p::Stream;
 use libp2p::{Multiaddr, PeerId};
-use libp2p_stream as stream;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::mpsc;
 use tokio::sync::oneshot::Sender;
+use tokio::sync::{mpsc, oneshot};
 
 /// The connection timeout for idle swarm connections
 #[cfg(not(target_arch = "wasm32"))]
@@ -19,24 +18,13 @@ const IDLE_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// The maximum duration to wait for a relay reservation response
 const RELAY_RESERVATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-// libp2p-stream's handler uses `Infallible` for `FromBehaviour` and `ToBehaviour`.
-// The derive generates event-routing calls that Rust 1.100 flags as unreachable.
-// Lint attributes on the struct don't cover the generated impls, so keep them
-// in this module. Remove the wrapper when the expectation becomes unfulfilled.
-// Related: https://github.com/libp2p/rust-libp2p/issues/6600.
-#[expect(unreachable_code)]
-mod behaviour {
-    use super::stream;
-
-    #[derive(libp2p::swarm::NetworkBehaviour)]
-    pub(super) struct MeerkatBehaviour {
-        pub(super) stream: stream::Behaviour,
-        pub(super) relay: libp2p::relay::Behaviour,
-        pub(super) relay_client: libp2p::relay::client::Behaviour,
-        pub(super) identify: libp2p::identify::Behaviour,
-    }
+#[derive(libp2p::swarm::NetworkBehaviour)]
+struct MeerkatBehaviour {
+    stream: stream::Behaviour,
+    relay: libp2p::relay::Behaviour,
+    relay_client: libp2p::relay::client::Behaviour,
+    identify: libp2p::identify::Behaviour,
 }
-use behaviour::{MeerkatBehaviour, MeerkatBehaviourEvent};
 
 /// State of a pending relay reservation attempt
 enum PendingRelayState {
@@ -455,8 +443,6 @@ impl NetworkActor {
         mut command_rx: mpsc::UnboundedReceiver<SwarmCommand>,
         event_tx: mpsc::UnboundedSender<NetworkEvent>,
     ) {
-        let mut control = swarm.behaviour().stream.new_control();
-        let mut incoming = control.accept(MEERKAT_PROTOCOL).unwrap();
         let mut pending_sends: HashMap<PeerId, Vec<(MessageId, MeerkatMessage)>> = HashMap::new();
         let mut pending_listen: Option<(ListenerId, Sender<Result<Address, String>>)> = None;
         let mut pending_relay: Option<PendingRelayState> = None;
@@ -489,14 +475,13 @@ impl NetworkActor {
                         SwarmCommand::Send { id, addr, msg } => {
                             Self::do_send(
                                 &mut swarm,
-                                &mut control,
                                 &mut pending_sends,
                                 &event_tx,
                                 &mut streams,
                                 id,
                                 addr,
                                 msg,
-                            ).await;
+                            );
                         }
                         SwarmCommand::Listen { addr, reply_tx } => {
                             match addr.0.parse::<Multiaddr>() {
@@ -536,8 +521,15 @@ impl NetworkActor {
                                                 }
                                             }
                                         } else {
-                                            // Not connected dial the relay
-                                            if let Err(e) = swarm.dial(relay_multiaddr.clone()) {
+                                            // Not connected: dial the relay using a fresh ephemeral port
+                                            // rather than `libp2p-tcp`'s default `PortUse::Reuse`, which
+                                            // binds outbound sockets to `0.0.0.0:<listen_port>` and can
+                                            // fail with `EADDRINUSE` on `TIME_WAIT` collisions.
+                                            let dial_opts = libp2p::swarm::dial_opts::DialOpts::unknown_peer_id()
+                                                .address(relay_multiaddr.clone())
+                                                .allocate_new_port()
+                                                .build();
+                                            if let Err(e) = swarm.dial(dial_opts) {
                                                 let _ = reply_tx.send(Err(format!("Failed to dial relay: {:?}", e)));
                                             } else {
                                                 pending_relay = Some(PendingRelayState::Dialing(
@@ -558,25 +550,18 @@ impl NetworkActor {
                     }
                 }
 
-                Some((peer, mut stream)) = incoming.next(), if closing.is_none() => {
-                    let event_tx = event_tx.clone();
-                    streams.push(Box::pin(async move {
-                        Self::handle_incoming(peer, &mut stream, event_tx).await;
-                    }));
-                }
-
                 event = swarm.next() => {
                     if let Some(event) = event {
                         Self::handle_swarm_event(
                             event,
                             &mut swarm,
-                            &mut control,
                             &mut pending_sends,
                             &event_tx,
                             &mut streams,
                             &mut pending_listen,
                             &mut pending_relay,
-                        ).await;
+                            closing.is_some(),
+                        );
                     }
                 }
 
@@ -593,24 +578,22 @@ impl NetworkActor {
 
     /// Write concurrently with swarm dispatch, with the stream owned by the loop.
     fn spawn_send(
-        control: &stream::Control,
+        swarm: &mut libp2p::Swarm<MeerkatBehaviour>,
         peer: PeerId,
         msg_id: MessageId,
         msg: MeerkatMessage,
         event_tx: &mpsc::UnboundedSender<NetworkEvent>,
         streams: &mut Streams,
     ) {
-        let mut control = control.clone();
+        let stream_rx = swarm.behaviour_mut().stream.open_stream(peer);
         let event_tx = event_tx.clone();
         streams.push(Box::pin(async move {
-            Self::send_to_peer(&mut control, peer, msg_id, msg, &event_tx).await;
+            Self::send_to_peer(stream_rx, msg_id, msg, &event_tx).await;
         }));
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn do_send(
+    fn do_send(
         swarm: &mut libp2p::Swarm<MeerkatBehaviour>,
-        control: &mut stream::Control,
         pending_sends: &mut HashMap<PeerId, Vec<(MessageId, MeerkatMessage)>>,
         event_tx: &mpsc::UnboundedSender<NetworkEvent>,
         streams: &mut Streams,
@@ -657,7 +640,7 @@ impl NetworkActor {
 
         if swarm.is_connected(&peer_id) {
             // Poll negotiation alongside swarm dispatch; never await it inline.
-            Self::spawn_send(control, peer_id, msg_id, msg, event_tx, streams);
+            Self::spawn_send(swarm, peer_id, msg_id, msg, event_tx, streams);
         } else {
             // Track if we are already dialing this `peer_id` inside `pending_sends` to prevent duplicate dials
             let is_dialing = pending_sends.contains_key(&peer_id);
@@ -670,8 +653,13 @@ impl NetworkActor {
                 // Call `swarm.dial` with explicit DialOpts to inject the `peer_id`.
                 // If the dial fails asynchronously, this guarantees the OutgoingConnectionError
                 // will include the peer_id so we can clean up `pending_sends` and emit SendFailed.
+                // Request a fresh ephemeral port (`allocate_new_port`): `DialOpts` defaults to
+                // `PortUse::Reuse`, which makes `libp2p-tcp` bind outbound sockets to
+                // `0.0.0.0:<listen_port>` and fail with `EADDRINUSE` (without falling back)
+                // whenever that port collides with a `TIME_WAIT` socket.
                 let dial_opts = libp2p::swarm::dial_opts::DialOpts::peer_id(peer_id)
                     .addresses(vec![multiaddr])
+                    .allocate_new_port()
                     .build();
                 if let Err(e) = swarm.dial(dial_opts) {
                     let _ = event_tx.send(NetworkEvent::SendFailed {
@@ -685,38 +673,44 @@ impl NetworkActor {
     }
 
     async fn send_to_peer(
-        control: &mut stream::Control,
-        peer: PeerId,
+        stream_rx: oneshot::Receiver<Result<Stream, String>>,
         msg_id: MessageId,
         msg: MeerkatMessage,
         event_tx: &mpsc::UnboundedSender<NetworkEvent>,
     ) {
-        match control.open_stream(peer, MEERKAT_PROTOCOL).await {
-            Ok(mut stream) => {
-                if let Err(e) = send_message(&mut stream, &msg).await {
-                    let _ = event_tx.send(NetworkEvent::SendFailed {
-                        msg_id,
-                        error: SendError::ProtocolError(format!("Send failed: {}", e)),
-                    });
-                }
-                let _ = stream.close().await;
-                // The receiver closes its side once it has read the message.
-                // Until then a closing swarm must keep the connection open,
-                // or the message can be lost with it.
-                use crate::runtime::manager::{sleep_until, TimerInstant};
-                let deadline = TimerInstant::now() + crate::runtime::limits::REPLY_TIMEOUT;
-                let mut byte = [0u8; 1];
-                tokio::select! {
-                    _ = stream.read(&mut byte) => {}
-                    () = sleep_until(deadline) => {}
-                }
-            }
-            Err(e) => {
+        let mut stream = match stream_rx.await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
                 let _ = event_tx.send(NetworkEvent::SendFailed {
                     msg_id,
-                    error: SendError::ProtocolError(format!("Stream open: {:?}", e)),
+                    error: SendError::ProtocolError(format!("Stream open: {}", e)),
                 });
+                return;
             }
+            Err(_) => {
+                let _ = event_tx.send(NetworkEvent::SendFailed {
+                    msg_id,
+                    error: SendError::ProtocolError("Stream open: connection closed".to_string()),
+                });
+                return;
+            }
+        };
+        if let Err(e) = send_message(&mut stream, &msg).await {
+            let _ = event_tx.send(NetworkEvent::SendFailed {
+                msg_id,
+                error: SendError::ProtocolError(format!("Send failed: {}", e)),
+            });
+        }
+        let _ = stream.close().await;
+        // The receiver closes its side once it has read the message.
+        // Until then a closing swarm must keep the connection open,
+        // or the message can be lost with it.
+        use crate::runtime::manager::{sleep_until, TimerInstant};
+        let deadline = TimerInstant::now() + crate::runtime::limits::REPLY_TIMEOUT;
+        let mut byte = [0u8; 1];
+        tokio::select! {
+            _ = stream.read(&mut byte) => {}
+            () = sleep_until(deadline) => {}
         }
     }
 
@@ -740,15 +734,15 @@ impl NetworkActor {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn handle_swarm_event(
+    fn handle_swarm_event(
         event: libp2p::swarm::SwarmEvent<MeerkatBehaviourEvent>,
         swarm: &mut libp2p::Swarm<MeerkatBehaviour>,
-        control: &mut stream::Control,
         pending_sends: &mut HashMap<PeerId, Vec<(MessageId, MeerkatMessage)>>,
         event_tx: &mpsc::UnboundedSender<NetworkEvent>,
         streams: &mut Streams,
         pending_listen: &mut Option<(ListenerId, Sender<Result<Address, String>>)>,
         pending_relay: &mut Option<PendingRelayState>,
+        closing: bool,
     ) {
         match event {
             libp2p::swarm::SwarmEvent::NewListenAddr {
@@ -841,7 +835,7 @@ impl NetworkActor {
                 // blocking the event loop on stream negotiation.
                 if let Some(messages) = pending_sends.remove(&peer_id) {
                     for (msg_id, msg) in messages {
-                        Self::spawn_send(control, peer_id, msg_id, msg, event_tx, streams);
+                        Self::spawn_send(swarm, peer_id, msg_id, msg, event_tx, streams);
                     }
                 }
             }
@@ -859,6 +853,16 @@ impl NetworkActor {
                         };
                         let _ = tx.send(Err("Relay connection closed".to_string()));
                     }
+                }
+            }
+            libp2p::swarm::SwarmEvent::Behaviour(MeerkatBehaviourEvent::Stream(
+                stream::InboundStream { peer, mut stream },
+            )) => {
+                if !closing {
+                    let event_tx = event_tx.clone();
+                    streams.push(Box::pin(async move {
+                        Self::handle_incoming(peer, &mut stream, event_tx).await;
+                    }));
                 }
             }
             libp2p::swarm::SwarmEvent::Behaviour(MeerkatBehaviourEvent::RelayClient(event)) => {
@@ -1019,7 +1023,6 @@ mod tests {
         };
         let peer = node.local_peer_id;
         let (mut swarm, _) = build_swarm(None).await.unwrap();
-        let mut control = swarm.behaviour().stream.new_control();
         swarm
             .dial(
                 addr.0
@@ -1032,11 +1035,13 @@ mod tests {
             swarm.next().await,
             Some(libp2p::swarm::SwarmEvent::ConnectionEstablished { .. })
         ) {}
+        let stalled_rx = swarm.behaviour_mut().stream.open_stream(peer);
+        let complete_rx = swarm.behaviour_mut().stream.open_stream(peer);
         let pump = tokio::spawn(async move { while swarm.next().await.is_some() {} });
-        let mut stalled = control.open_stream(peer, MEERKAT_PROTOCOL).await.unwrap();
+        let mut stalled = stalled_rx.await.unwrap().unwrap();
         stalled.write_all(&[0]).await.unwrap();
         // A full message ensures the receiver is running before we shut it down.
-        let mut complete = control.open_stream(peer, MEERKAT_PROTOCOL).await.unwrap();
+        let mut complete = complete_rx.await.unwrap().unwrap();
         send_message(
             &mut complete,
             &MeerkatMessage::Ping {
@@ -1083,5 +1088,179 @@ mod tests {
                 .await,
             NetworkReply::Failure(ref err) if err == "Event loop dropped"
         ));
+    }
+
+    /// Concurrent bursts from multiple peers to one server must not drop
+    /// inbound streams (#320, #73). With `libp2p-stream`'s zero-buffer
+    /// `mpsc::channel(0)`, simultaneous negotiations on one server overflowed
+    /// the single slot and reset streams with yamux RST.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn concurrent_inbound_streams_from_multiple_peers_are_never_dropped() {
+        const CLIENTS: usize = 4;
+        const PER_CLIENT: usize = 20;
+        const TOTAL: usize = CLIENTS * PER_CLIENT;
+
+        let mut server = NetworkActor::new(NodeType::Server).await.unwrap();
+        let NetworkReply::ListenSuccess { addr } = server
+            .handle_command(NetworkCommand::Listen {
+                addr: Address::new("/ip4/127.0.0.1/tcp/0"),
+            })
+            .await
+        else {
+            panic!("listen");
+        };
+        let target = Address::new(format!("{}/p2p/{}", addr.0, server.local_peer_id()));
+
+        let mut clients = Vec::with_capacity(CLIENTS);
+        for _ in 0..CLIENTS {
+            clients.push(NetworkActor::new(NodeType::Server).await.unwrap());
+        }
+
+        for (c, client) in clients.iter().enumerate() {
+            for m in 0..PER_CLIENT {
+                client
+                    .send_message(
+                        target.clone(),
+                        MeerkatMessage::Ping {
+                            content: format!("{c}:{m}"),
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+
+        let mut seen = std::collections::HashSet::with_capacity(TOTAL);
+        let receive = async {
+            while seen.len() < TOTAL {
+                match server.recv_event().await {
+                    Some(NetworkEvent::MessageReceived {
+                        msg: MeerkatMessage::Ping { content },
+                        ..
+                    }) => {
+                        seen.insert(content);
+                    }
+                    Some(_) => {}
+                    None => break,
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), receive)
+            .await
+            .unwrap_or_else(|_| panic!("received only {}/{TOTAL} messages", seen.len()));
+        assert_eq!(seen.len(), TOTAL);
+    }
+
+    fn tcp_port(addr: &Multiaddr) -> u16 {
+        addr.iter()
+            .find_map(|p| match p {
+                Protocol::Tcp(port) => Some(port),
+                _ => None,
+            })
+            .expect("multiaddr has tcp port")
+    }
+
+    /// Outbound dials must allocate a fresh ephemeral source port rather than
+    /// reusing the node's own listening port (`PortUse::Reuse`), which makes
+    /// `libp2p-tcp` bind to `0.0.0.0:<listen_port>` and fail with `EADDRINUSE`
+    /// on `TIME_WAIT` collisions.
+    #[tokio::test]
+    async fn outbound_dials_do_not_reuse_local_listen_port() {
+        use libp2p::core::ConnectedPoint;
+        use libp2p::swarm::SwarmEvent;
+
+        let (mut server, server_peer) = build_swarm(None).await.unwrap();
+        server
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let server_listen = loop {
+            if let Some(SwarmEvent::NewListenAddr { address, .. }) = server.next().await {
+                break address;
+            }
+        };
+        let target = Address::new(format!("{}/p2p/{server_peer}", server_listen));
+
+        // 1. Peer send path (`handle_send`)
+        let mut sender = NetworkActor::new(NodeType::Server).await.unwrap();
+        let NetworkReply::ListenSuccess { addr: sender_addr } = sender
+            .handle_command(NetworkCommand::Listen {
+                addr: Address::new("/ip4/127.0.0.1/tcp/0"),
+            })
+            .await
+        else {
+            panic!("sender listen");
+        };
+        let sender_listen_port = tcp_port(&sender_addr.0.parse().unwrap());
+        sender
+            .send_message(
+                target.clone(),
+                MeerkatMessage::Ping {
+                    content: "port-check".into(),
+                },
+            )
+            .unwrap();
+
+        let sender_source_port = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(SwarmEvent::ConnectionEstablished {
+                    peer_id,
+                    endpoint: ConnectedPoint::Listener { send_back_addr, .. },
+                    ..
+                }) = server.next().await
+                {
+                    if peer_id == sender.local_peer_id {
+                        break tcp_port(&send_back_addr);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for sender connection");
+        assert_ne!(
+            sender_source_port, sender_listen_port,
+            "handle_send reused the local listening port"
+        );
+
+        // 2. Relay dial path (`ListenViaRelay`)
+        let mut relay_client = NetworkActor::new(NodeType::Server).await.unwrap();
+        let NetworkReply::ListenSuccess {
+            addr: relay_client_addr,
+        } = relay_client
+            .handle_command(NetworkCommand::Listen {
+                addr: Address::new("/ip4/127.0.0.1/tcp/0"),
+            })
+            .await
+        else {
+            panic!("relay_client listen");
+        };
+        let relay_client_listen_port = tcp_port(&relay_client_addr.0.parse().unwrap());
+        let relay_client_peer = relay_client.local_peer_id;
+        let relay_task = tokio::spawn(async move {
+            let _ = relay_client
+                .handle_command(NetworkCommand::ListenViaRelay { relay_addr: target })
+                .await;
+        });
+
+        let relay_source_port = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(SwarmEvent::ConnectionEstablished {
+                    peer_id,
+                    endpoint: ConnectedPoint::Listener { send_back_addr, .. },
+                    ..
+                }) = server.next().await
+                {
+                    if peer_id == relay_client_peer {
+                        break tcp_port(&send_back_addr);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for relay dial connection");
+        relay_task.abort();
+        let _ = relay_task.await;
+        assert_ne!(
+            relay_source_port, relay_client_listen_port,
+            "ListenViaRelay reused the local listening port"
+        );
     }
 }

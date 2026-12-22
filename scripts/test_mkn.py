@@ -553,6 +553,9 @@ def integration_tests():
         ("diamond_topology",          make_mkn_test(f"{IDIR}/imports/diamond/diamond.json")),
         ("dense_mesh",                make_mkn_test(f"{IDIR}/imports/dense_mesh/dense_mesh.json")),
         ("action_cross_node",         make_mkn_test(f"{IDIR}/imports/action/action.json")),
+        ("distributed_example_two",   make_mkn_test(f"{IDIR}/examples/distributed_two.json")),
+        ("distributed_example_three", make_mkn_test(f"{IDIR}/examples/distributed_three.json")),
+        ("table_example",             make_mkn_test(f"{IDIR}/examples/table.json")),
         ("file_imports",              make_mkn_test(f"{IDIR}/imports/file_imports/file_imports.json")),
         ("mixed_imports",             make_mkn_test(f"{IDIR}/imports/mixed_imports/mixed_imports.json")),
         ("server_file_imports",       make_mkn_test(f"{IDIR}/imports/server_file_imports/server_file_imports.json")),
@@ -568,8 +571,8 @@ def integration_tests():
         ("cascade_lock_wait",         make_mkn_test(f"{IDIR}/lock_group/wait.json")),
         # --- location of execution (#20) ---
         # `@service do` across three nodes: the operand runs at the named
-        # service with the caller's values, and names a third service by its
-        # identity although the target hosts another service of that name.
+        # service, reads the caller's members from the caller, and names a
+        # third service by identity although the target hosts one of that name.
         ("located_do",                make_mkn_test(f"{IDIR}/location/location.json")),
         # --- transport integration tests ---
         # Every node dials its imports over WebSocket, as browser clients

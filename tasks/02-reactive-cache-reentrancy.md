@@ -1,5 +1,13 @@
 # 02 — Restore the outer reactive cache after a nested recompute
 
+> **Status (2026-12-20):** done, then superseded. The vector-clock work
+> (#217) removed `Manager::reactive_cache`: a checked evaluation now reads
+> from a fixed, private map of paired inputs, so a nested recompute cannot
+> disturb it, and #213's PR 2 (#347) made that evaluation synchronous. The test below survives as
+> `test_recompute_def_leaves_outer_evaluation_inputs_untouched` in
+> `manager/mod.rs`. The rest of this task is kept as the record of the bug
+> and the original fix.
+
 **Depends on:** nothing.
 **Reference:** `cli-test-fixes`, `Manager::recompute_def` in
 `meerkat-lib/src/runtime/manager/mod.rs` (~line 830), and the unit test

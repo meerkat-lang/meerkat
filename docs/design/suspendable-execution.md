@@ -447,22 +447,26 @@ to the new.
   waits until the reply timeout.  Serving lookups during the wait in step 3
   would not help: with compute-on-read a lookup can call out to another node,
   nesting one wait inside another, the deadlock step 3 avoids for `Commit`.
+  Done: #213 PR 5.
 - The hand-back of a nested lock request's reservations to the running
   execution that owns its transaction (`running.rs`, #300).  A nested request
-  adds to the transaction in the table directly.
+  adds to the transaction in the table directly.  Done: #213 PR 3, and the
+  rollback of a failed nested request's acquisitions in #213 PR 5.
 - #209's replay machinery: the rollback of buffers on a park, the records of
   completed composed actions, and the checks that a replay matches them, along
-  with their tests.  Task 12's additions to it go too.
+  with their tests.  Task 12's additions to it go too.  Done: #213 PR 5.
 - Task 09's re-dispatch of parked requests, which becomes waking suspended
-  actions.
+  actions.  Done: #213 PR 5.
 - #202's backoff and retry cap for a waiting originator, kept through step 3.
   A waiting originator suspends with its locks held, as a participant does.
-  The die retry stays: that is wait-die itself.
+  The die retry stays: that is wait-die itself.  Done: #213 PR 5.
 - `send_and_await_reply` serving incoming requests while it waits, from
   step 3.  The loop itself runs during the wait now, so it serves them.
+  Done: #213 PR 4c.
 - A local update's wait for its first values on the caller's stack, which
   keeps the `Manager` borrowed and serves the dispatcher in place after
   commit, kept through step 3.  A suspended command waits for them instead.
+  Done: #213 PR 4c.
 
 The itemised checklists, with the names of functions, constants and tests, are
 on #28 for step 3 and on #213 for step 4.  Code that is scaffolding for a later
@@ -482,10 +486,14 @@ comments on `MAX_WAIT_DIE_RETRIES` already do.
   step 4 whether libp2p's work competes with interpretation enough to need
   the `LocalSet` on a thread of its own.
 - **Abort of a suspended action.**  What the action is told, and how its
-  partial state is discarded.
+  partial state is discarded.  Resolved in #213 PR 4c and PR 5: an abort
+  wakes its reply and lock waits with an error, and releases the
+  transaction's locks and buffered writes.
 - **Results that arrive later.**  Once a REPL command or a GUI action can
   finish after other input has been handled, the interface needs a way to
   report its result asynchronously.
 - **Fairness of wakeups.**  Waking oldest first matches wait-die; it should be
-  checked that nothing else undoes that.  A single channel at least handles
+  checked that nothing else undoes that.  #213 PR 5 grants each released
+  lock to its waiters oldest first; a stream of younger readers can still
+  keep an older writer waiting, which is #345.  A single channel at least handles
   events in arrival order, with no random choice between sources.

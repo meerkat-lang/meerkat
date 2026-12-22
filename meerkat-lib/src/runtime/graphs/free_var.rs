@@ -23,13 +23,15 @@ pub fn free_var(expr: &Expr, var_binded: &HashSet<Symbol>) -> HashSet<Symbol> {
 /// Add the free variables of `expr` to `free`
 fn collect_free_vars(expr: &Expr, var_binded: &HashSet<Symbol>, free: &mut HashSet<Symbol>) {
     match expr {
-        Expr::FieldAccess { var, .. } => {
-            if !var_binded.contains(var) {
-                free.insert(*var);
-            }
-        }
         Expr::ServiceAccess { .. } => {}
-        Expr::Variable { name } => {
+        // Code that was not name-resolved (#280) writes a field of a local
+        // record as `x.f` too. If `x` is a service, no environment binds it,
+        // so naming it captures nothing
+        Expr::FieldAccess { var: name, .. }
+        | Expr::MemberAccess {
+            service_name: name, ..
+        }
+        | Expr::Variable { name } => {
             if !var_binded.contains(name) {
                 free.insert(*name);
             }

@@ -39,6 +39,7 @@ use crate::ast::{Decl, Expr, Stmt, Value};
 use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::limits::{MAX_ANALYSIS_DEPTH, MAX_ANALYSIS_ROUNDS};
 use crate::runtime::tt::Param;
+use crate::runtime::Manager;
 use petgraph::graphmap::DiGraphMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -131,6 +132,9 @@ pub(crate) struct Effects<'a> {
     /// version they hold), the values local members hold, and the functions
     /// a write would store
     published: HashMap<Member, Vec<&'a Value>>,
+    /// The node whose functions `published` are, for the names of the services
+    /// they name by identity
+    pub(crate) node: Option<&'a Manager>,
     /// Each lambda met, at the index that is its `Function`. Lambdas are the
     /// same function when they are the same code with the same captured locals
     lambdas: Vec<Lambda<'a>>,
@@ -451,6 +455,11 @@ impl<'a> Effects<'a> {
         })
     }
 
+    /// The name here of a service that code names by identity
+    fn scope_name(&self, service: Symbol) -> Symbol {
+        self.node.map_or(service, |node| node.scope_name(service))
+    }
+
     fn literal(&mut self, val: &'a Value) -> Result<Functions, DepthLimit> {
         match val {
             Value::Closure {
@@ -460,6 +469,7 @@ impl<'a> Effects<'a> {
                 service_name,
                 ..
             } => {
+                let service = self.scope_name(*service_name);
                 self.descend()?;
                 let result = env
                     .iter()
@@ -467,7 +477,7 @@ impl<'a> Effects<'a> {
                     .collect::<Result<_, _>>()
                     .map(|env| {
                         BTreeSet::from([self.function(Lambda {
-                            service: *service_name,
+                            service,
                             params,
                             body,
                             env,
@@ -583,6 +593,7 @@ impl<'a> Effects<'a> {
 
     /// Record a read of `member`, and return the functions it may hold
     fn read(&mut self, member: Member, reads: &mut Reads) -> Result<Functions, DepthLimit> {
+        let member = (self.scope_name(member.0), member.1);
         reads.direct.insert(member);
         let decl = self.decl(member);
         let initializing =

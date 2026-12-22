@@ -58,10 +58,9 @@ repos:
         files: ^(rust-toolchain\.toml|Cargo\.toml|Cargo\.lock|meerkat-lib/Cargo\.toml|meerkat-lib/.*\.(rs|lalrpop))$
         pass_filenames: false
 
-      # TODO: Re-enable `multiple_message` test after Issue 73 resolved
       - id: cargo-test
         name: cargo test
-        entry: cargo test --locked --workspace --all-features -- --skip multiple_message
+        entry: cargo test --locked --workspace --all-features
         language: system
         files: ^(rust-toolchain\.toml|Cargo\.toml|Cargo\.lock|meerkat(|-lib)/Cargo\.toml|.*\.(rs|lalrpop))$
         pass_filenames: false

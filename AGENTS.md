@@ -13,7 +13,7 @@ only when the issue's stated verification evidence supports it.
 
 ## Testing
 
-CI (`.github/workflows/ci.yml`) and the pre-commit hooks cover the same Rust checks: formatting, `cargo clippy` with `-D warnings`, the wasm32 `cargo check`, and `cargo test --workspace` skipping `multiple_message`. CI checks formatting with `cargo fmt --all -- --check`; the pre-commit hook runs `cargo fmt --all --` and may rewrite files. CI also runs a `meerkat -- --help` smoke test; see both config files for exact flags.
+CI (`.github/workflows/ci.yml`) and the pre-commit hooks cover the same Rust checks: formatting, `cargo clippy` with `-D warnings`, the wasm32 `cargo check`, and `cargo test --workspace`. CI checks formatting with `cargo fmt --all -- --check`; the pre-commit hook runs `cargo fmt --all --` and may rewrite files. CI also runs a `meerkat -- --help` smoke test; see both config files for exact flags.
 
 A full regression run also includes `python3 scripts/test_mkn.py`, the
 multi-node network tests. CI runs it after the smoke test; the pre-commit hooks
@@ -28,6 +28,11 @@ server started by hand, makes a test's server fail with "cannot listen on ...:
 Address already in use (is another node still running on this port?)". Find and
 stop it with `ps -C meerkat -o pid,args`. Stop any server you start by hand
 when you're done with it.
+
+CI also runs a parallel `Browser` job (`python3 scripts/test_browser.py`) that
+builds `meerkat-wasm` with `wasm-pack`, starts a live server on OS-assigned
+ports, and verifies initial rendering and reactive WebSocket updates in
+headless Chromium via Playwright (#243).
 
 ## Rust Toolchain
 
@@ -45,11 +50,7 @@ These fail intermittently for reasons unrelated to most changes. If one fails,
 check its issue before investigating. When the issue closes, remove its line
 here.
 
-- `cascade_lock_wait` (in `scripts/test_mkn.py`): fails about once in 30–40
-  runs with "Timeout waiting for lock response from Node A". #244.
-- `diamond_topology` (in `scripts/test_mkn.py`): server B occasionally exits
-  at startup with "Timeout waiting for remote lookup of 'D.get_active'" or
-  "Timeout waiting for commit acknowledgement". #313.
+(None currently.)
 
 List all known flaky tests with `gh issue list --label flaky`.
 

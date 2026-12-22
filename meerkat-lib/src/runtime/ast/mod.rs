@@ -293,42 +293,6 @@ impl Expr {
         }
     }
 
-    /// `children`, mutably
-    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
-        match self {
-            Expr::Literal { .. }
-            | Expr::Variable { .. }
-            | Expr::MemberAccess { .. }
-            | Expr::FieldAccess { .. }
-            | Expr::ServiceAccess { .. } => Vec::new(),
-            Expr::KeyVal { value: expr, .. }
-            | Expr::Unop { expr, .. }
-            | Expr::Func { body: expr, .. } => vec![expr],
-            Expr::Binop { expr1, expr2, .. }
-            | Expr::Range {
-                start: expr1,
-                end: expr2,
-            }
-            | Expr::Fold {
-                operation: expr1,
-                identity: expr2,
-                ..
-            }
-            | Expr::Map {
-                where_clause: expr1,
-                body: expr2,
-                ..
-            } => vec![expr1, expr2],
-            Expr::If { cond, expr1, expr2 } => vec![cond, expr1, expr2],
-            Expr::Call { func, args } => std::iter::once(func.as_mut()).chain(args).collect(),
-            Expr::Tuple { val } | Expr::List(val) | Expr::Table { records: val, .. } => {
-                val.iter_mut().collect()
-            }
-            Expr::Html(template) => template.embedded_exprs_mut().collect(),
-            Expr::Action(stmts) => stmts.iter_mut().flat_map(ActionStmt::exprs_mut).collect(),
-        }
-    }
-
     /// The error for a write inside the operand of `@service do`
     pub const LOCATED_WRITE_ERROR: &'static str =
         "an assignment or insert cannot appear inside the operand of `@service do`";
@@ -362,22 +326,6 @@ impl ActionStmt {
             | ActionStmt::Insert { row: expr, .. } => vec![expr],
             ActionStmt::For { iterable, body, .. } => std::iter::once(iterable)
                 .chain(body.iter().flat_map(ActionStmt::exprs))
-                .collect(),
-        }
-    }
-
-    /// `exprs`, mutably
-    pub fn exprs_mut(&mut self) -> Vec<&mut Expr> {
-        match self {
-            ActionStmt::Let { expr, .. }
-            | ActionStmt::Expr(expr)
-            | ActionStmt::Do(expr)
-            | ActionStmt::DoAt { expr, .. }
-            | ActionStmt::Assert(expr, _)
-            | ActionStmt::Assign { expr, .. }
-            | ActionStmt::Insert { row: expr, .. } => vec![expr],
-            ActionStmt::For { iterable, body, .. } => std::iter::once(iterable)
-                .chain(body.iter_mut().flat_map(ActionStmt::exprs_mut))
                 .collect(),
         }
     }

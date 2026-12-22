@@ -15,7 +15,7 @@
       "alias": "B",
       "type": "server",
       "file": "scripts/tests/integration/location/B.mkt",
-      "port": 9520
+      "port": 9512
     },
     {
       "alias": "located_do_client",

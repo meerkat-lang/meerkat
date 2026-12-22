@@ -1,0 +1,7 @@
+// D8: a reactive view of the board on another machine. Run with --watch.
+import board
+
+service desk {
+    pub def backlog_min = board.backlog_min;
+    pub def long_night = board.backlog_min > 40;
+}

@@ -1,9 +1,12 @@
 use super::evaluator::{eval, EvalContext, EvalError};
-use super::located::located_action;
-use crate::ast::{ActionStmt, Value};
+use crate::ast::{ActionStmt, Expr, Value};
+use crate::net::ServiceNetId;
+use crate::runtime::exec::ManagerHandle;
+use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::Symbol;
 use crate::runtime::txn::TxnId;
 use crate::runtime::Manager;
+use std::collections::HashSet;
 
 /// The effect produced by executing a single statement using `ExecuteEffect`
 pub enum ExecuteEffect {
@@ -28,13 +31,13 @@ pub enum ExecuteEffect {
 pub async fn execute_seq(
     stmts: &[ActionStmt],
     env: &mut Vec<(Symbol, Value)>,
-    manager: &mut Manager,
+    handle: &mut ManagerHandle,
     service_name: Symbol,
     tid: &TxnId,
 ) -> Result<(), EvalError> {
     for stmt in stmts {
         if let ExecuteEffect::Binding(name, val) =
-            execute(stmt, env, manager, service_name, tid).await?
+            execute(stmt, env, handle, service_name, tid).await?
         {
             env.push((name, val));
         }
@@ -48,26 +51,31 @@ pub async fn execute_seq(
 pub async fn execute(
     stmt: &ActionStmt,
     env: &[(Symbol, Value)],
-    manager: &mut Manager,
+    handle: &mut ManagerHandle,
     service_name: Symbol,
     tid: &TxnId,
 ) -> Result<ExecuteEffect, EvalError> {
     let mut ctx = EvalContext {
-        manager,
+        handle,
         service_name,
         txn: Some(tid),
     };
     match stmt {
         ActionStmt::Assign { name, expr } => {
             let value = eval(expr, env, &mut ctx).await?;
-            ctx.manager.assign(service_name, *name, value, tid)?;
+            let key = ctx
+                .handle
+                .locking(|m| m.begin_write(service_name, *name, tid))
+                .await?;
+            ctx.handle.with(|m| m.assign(key, value, tid));
             Ok(ExecuteEffect::None)
         }
         ActionStmt::Do(expr) | ActionStmt::DoAt { expr, .. } => {
-            let val = if let ActionStmt::DoAt { service, .. } = stmt {
-                located_action(*service, expr, env, ctx.manager, tid).await?
-            } else {
-                eval(expr, env, &mut ctx).await?
+            let val = match stmt {
+                ActionStmt::DoAt { service, .. } => ctx
+                    .handle
+                    .with(|m| located_action(*service, expr, env, m))?,
+                _ => eval(expr, env, &mut ctx).await?,
             };
             match val {
                 Value::ActionClosure {
@@ -75,22 +83,22 @@ pub async fn execute(
                     env: closure_env,
                     service_net_id,
                 } => {
-                    // `service_name_for_net_id` tells us whether the action's
+                    // `action_home` tells us whether the action's
                     // service is local (`Some` => its in-scope name) or remote
                     // (`None`)
                     // For remote, we ship to the owning node using the address
                     // embedded in the `ServiceNetId`, so it runs even if not
                     // imported into this scope
-                    match ctx.manager.service_name_for_net_id(&service_net_id) {
+                    match ctx.handle.with(|m| m.action_home(&service_net_id)) {
                         Some(svc_name) => {
                             let mut exec_env = closure_env;
-                            execute_seq(&stmts, &mut exec_env, ctx.manager, svc_name, tid).await?;
+                            execute_seq(&stmts, &mut exec_env, ctx.handle, svc_name, tid).await?;
                         }
                         None => {
                             // Ship to its owning node under the shared
                             // transaction; the remote node executes
                             // and holds until our `commit` or `abort`
-                            ctx.manager
+                            ctx.handle
                                 .remote_action(&service_net_id, stmts, closure_env, Some(tid))
                                 .await?;
                         }
@@ -127,17 +135,20 @@ pub async fn execute(
         }
         ActionStmt::Insert { row, table_name } => {
             let row_val = eval(row, env, &mut ctx).await?;
-            let names = ctx
-                .manager
-                .table_field_names(service_name, *table_name)
-                .unwrap_or_default();
-            let record = row_to_record(row_val, &names)?;
-            ctx.manager.append_table_row(
-                service_name,
-                *table_name,
-                Value::Record { fields: record },
-                tid,
-            )?;
+            ctx.handle
+                .locking(|m| m.begin_write(service_name, *table_name, tid))
+                .await?;
+            ctx.handle.with(|m| {
+                let names = m
+                    .table_field_names(service_name, *table_name)
+                    .unwrap_or_default();
+                let record = row_to_record(row_val, &names)?;
+                m.append_table_row(
+                    (service_name, *table_name),
+                    Value::Record { fields: record },
+                    tid,
+                )
+            })?;
             Ok(ExecuteEffect::None)
         }
         ActionStmt::For {
@@ -162,7 +173,7 @@ pub async fn execute(
             for elem in elements {
                 loop_env.truncate(base_len);
                 loop_env.push((*var, elem));
-                execute_seq(body, &mut loop_env, ctx.manager, service_name, tid).await?;
+                execute_seq(body, &mut loop_env, ctx.handle, service_name, tid).await?;
             }
             Ok(ExecuteEffect::None)
         }
@@ -187,11 +198,42 @@ fn row_to_record(row: Value, names: &[Symbol]) -> Result<Vec<(Symbol, Value)>, E
     }
 }
 
+/// The action `@service do expr` runs: `do expr` with home `service`, and the
+/// locals `expr` names. Wherever `service` is, both name every service by its
+/// identity, and a member is written with its service
+fn located_action(
+    service: Symbol,
+    expr: &Expr,
+    env: &[(Symbol, Value)],
+    manager: &mut Manager,
+) -> Result<Value, EvalError> {
+    let free = free_var(expr, &HashSet::new());
+    // The latest binding of each name: a value it hides stays here
+    let mut captured: Vec<(Symbol, Value)> = Vec::new();
+    for (name, value) in env.iter().rev() {
+        if free.contains(name) && !captured.iter().any(|(other, _)| other == name) {
+            captured.push((*name, value.clone()));
+        }
+    }
+    let locals = captured.iter().map(|(name, _)| *name).collect();
+    let mut expr = expr.clone();
+    manager.name_services(&mut expr, &locals, false)?;
+    let mut home = service;
+    manager.name_service(&mut home)?;
+    for (_, value) in &mut captured {
+        manager.name_services_in_value(value, home)?;
+    }
+    Ok(Value::ActionClosure {
+        stmts: vec![ActionStmt::Do(expr)],
+        env: captured,
+        service_net_id: ServiceNetId::new(manager.interner.get(home)),
+    })
+}
+
 /// Unit tests for the executor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::Expr;
     use crate::runtime::interner::Interner;
 
     /// Verify that `EvalError::AssertionError` formats
@@ -201,7 +243,7 @@ mod tests {
         let err = EvalError::AssertionError("x == 5".to_string());
         assert_eq!(err.to_string(), "Assertion failed: x == 5");
 
-        let mut manager = Manager::new(Interner::new());
+        let mut handle = ManagerHandle::new(crate::runtime::Manager::new(Interner::new()));
         let stmt = ActionStmt::Assert(
             Expr::Literal {
                 val: Value::Bool { val: false },
@@ -209,7 +251,7 @@ mod tests {
             "x == 5".to_string(),
         );
 
-        let res = manager.execute_action(Symbol::empty(), &[stmt]).await;
+        let res = handle.execute_action(Symbol::empty(), &[stmt]).await;
 
         match res {
             Ok(_) => panic!("Expected assertion to fail"),
@@ -225,7 +267,6 @@ mod tests {
                 | EvalError::NotImplemented
                 | EvalError::RunningTransaction(_)
                 | EvalError::WaitDieAbort(_)
-                | EvalError::WaitOn(_)
                 | EvalError::RuntimeError(_)
                 | EvalError::InputNotReady(_) => {
                     panic!("Expected EvalError::AssertionError")

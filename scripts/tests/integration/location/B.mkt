@@ -3,6 +3,13 @@
 // the client sends here must reach that one.
 import C
 
+// B also hosts its own service `A`. Code the client sends here names the
+// client's `A`, and must not read this one
+service A {
+    var x = 100;
+    pub def f = fn (n: int) => n + x;
+}
+
 service B {
     var x = 5;
     var hits = 0;

@@ -11,4 +11,5 @@ service s1 {
 @test(s1) {
     do update_both;
     assert(x == 1);
+    assert(s2.w_val == 15);
 }

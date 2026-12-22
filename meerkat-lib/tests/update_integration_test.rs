@@ -55,7 +55,7 @@ async fn setup_test_node() -> TestNode {
 /// first values of what it introduces
 async fn update_service_code(node: &mut TestNode, code: &str) -> Result<(), EvalError> {
     let ast = node.with(|m| parse_string(code, &mut m.interner).unwrap());
-    node.poll_update(&mut Transaction::new(ast)).await
+    node.poll_update(Transaction::new(ast)).await
 }
 
 /// Verify Step 1: Malformed update syntax is rejected during parsing
@@ -341,8 +341,7 @@ async fn test_update_new_field_conflict_service_lock_rejection() {
 
     let s1_sym = node.sym("s1");
     let holder_txn = TxnId::new(999);
-    node.with(|m| m.acquire_service_lock(s1_sym, &holder_txn))
-        .unwrap();
+    node.with(|m| m.services.get_mut(&s1_sym).unwrap().service_lock = Some(holder_txn));
 
     let update_code = "
         update s1 {
@@ -414,8 +413,8 @@ async fn test_atomic_block_multiple_services_update() {
     assert_eq!(ast.len(), 1);
 
     if let Stmt::Atomic { updates } = &ast[0] {
-        let mut txn = Transaction::new(updates.clone());
-        let poll_res = node.poll_update(&mut txn).await;
+        let txn = Transaction::new(updates.clone());
+        let poll_res = node.poll_update(txn).await;
         assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
     } else {
         panic!("expected Stmt::Atomic");
@@ -702,8 +701,8 @@ async fn test_update_def_to_var_ignores_update_from_stale_subscription() {
 async fn test_update_empty_statements_no_panic() {
     let interner = Interner::new();
     let mut node = TestNode::from_manager(Manager::new(interner));
-    let mut txn = Transaction::new(Vec::new());
-    let poll_res = node.poll_update(&mut txn).await;
+    let txn = Transaction::new(Vec::new());
+    let poll_res = node.poll_update(txn).await;
     assert!(
         poll_res.is_ok(),
         "Empty transaction poll should succeed as no-op"
@@ -782,8 +781,8 @@ async fn setup_gate_test_node() -> (TestNode, NetworkActor, Address) {
     node.interner = interner;
     node.unified_ast = ast;
     node.static_checks().unwrap();
-    let manager = node
-        .on_manager_startup(
+    let runtime = node
+        .on_runtime_startup(
             true,
             Some(network),
             HashMap::from([("remote".to_string(), format!("{}/remote", address.0))]),
@@ -791,7 +790,7 @@ async fn setup_gate_test_node() -> (TestNode, NetworkActor, Address) {
         )
         .await
         .unwrap();
-    (TestNode::from_manager(manager), peer, address)
+    (TestNode::from_runtime(runtime), peer, address)
 }
 
 fn subscribe(node: &mut TestNode, address: &Address) {
@@ -1225,7 +1224,9 @@ async fn test_update_being_applied_counts_toward_the_peer_limit() {
         send(&mut peer, &Address::new(reply_to), committed).await;
         outcome
     };
-    let serve = m.wait_until(|m| m.services[&local].defs.contains_key(&held));
+    // The update installs its defs before it commits its participant, so
+    // serve until its transaction ends
+    let serve = m.wait_until(|m| m.services[&local].defs.contains_key(&held) && m.txns.is_empty());
     let exchange = async { tokio::join!(participant, serve) };
     let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), exchange)
         .await

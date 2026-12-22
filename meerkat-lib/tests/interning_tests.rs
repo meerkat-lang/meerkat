@@ -56,25 +56,6 @@ fn test_transaction_maps_indexing() {
     assert_eq!(txn.written.get(&key), Some(&write_value));
 }
 
-/// Verify manager wait queue indexing behavior
-///
-/// Verifies key insertion into the manager wait queue using
-/// `ServiceNetId` and `Symbol`
-#[test]
-fn test_manager_wait_queue_indexing() {
-    let mut interner = Interner::new();
-    let service_id = ServiceNetId::new("/ip4/127.0.0.1/tcp/9000/p2p/some_id/my_service");
-    let symbol = interner.insert("my_variable");
-
-    let mut wait_queue =
-        HashMap::<(ServiceNetId, Symbol), Vec<meerkat_lib::runtime::manager::ParkedRequest>>::new();
-    let key = (service_id, symbol);
-
-    assert!(!wait_queue.contains_key(&key));
-    wait_queue.insert(key.clone(), Vec::new());
-    assert!(wait_queue.contains_key(&key));
-}
-
 /// Verify new `Interner` initialization
 ///
 /// Ensures that a newly initialized `Interner` has the empty string

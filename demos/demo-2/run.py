@@ -7,7 +7,7 @@ Usage:
 Purpose:
     Orchestrates the Smart Grid Web Dashboard demo (Demo 2).
     1. Cleanly terminates any stale background listeners on ports 8000, 9240, 9241.
-    2. Rebuilds WASM package if needed.
+    2. Rebuilds WASM package if needed, and builds meerkat before the servers start.
     3. Spawns local HTTP server on port 8000.
     4. Launches backend Meerkat server network (server.mkt).
     5. Polls socket until dashboard WebSocket port 9241 is accepting connections.
@@ -152,6 +152,18 @@ def wait_for_port(host: str, port: int, timeout: float = 40.0) -> bool:
             time.sleep(0.5)
     return False
 
+def build_meerkat():
+    """Build the meerkat binary so mkn.py's `cargo run` does not compile it
+    while the dashboard's startup timeout is running (issue #351).
+
+    Exits the program if the build fails.
+    """
+    print("[demo-2] Building meerkat...")
+    res = subprocess.run(["cargo", "build", "-p", "meerkat"])
+    if res.returncode != 0:
+        print("[demo-2] Error: meerkat build failed.")
+        sys.exit(1)
+
 def main():
     atexit.register(cleanup)
     signal.signal(signal.SIGINT, lambda sig, frame: sys.exit(0))
@@ -170,6 +182,10 @@ def main():
         if res.returncode != 0:
             print("[demo-2] Error: WASM build failed.")
             sys.exit(1)
+
+    # 2b. Build meerkat before mkn.py starts its nodes, so the first `cargo run`
+    # does not compile inside the startup timeout.
+    build_meerkat()
 
     # 3. Start HTTP server on port 8000
     print("[demo-2] Starting web server at http://localhost:8000...")

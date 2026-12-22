@@ -1,0 +1,9 @@
+{
+  "nodes": [
+    {
+      "alias": "table_example",
+      "type": "client",
+      "file": "meerkat/tests/test7.meerkat"
+    }
+  ]
+}

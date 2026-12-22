@@ -1207,3 +1207,30 @@ async fn test_def_initialized_with_its_reads_propagates_as_its_branch_flips() {
         );
     }
 }
+
+/// A field of any expression can be read, in resolved services and in
+/// unresolved `@test` statements. A def that reads one follows it after the
+/// commit.
+#[tokio::test]
+async fn chained_field_access_reads_through_services_and_locals() {
+    let (mut m, blocks) = setup(
+        "service a {
+             var r = {f: 1, s: {g: 5}};
+             pub def mk = fn (n: int) => {f: n};
+             pub def set = action { r = {f: 2, s: {g: 6}}; };
+             pub def own = r.s.g;
+         }
+         service b { pub def y = a.r.f + a.r.s.g; pub def z = a.mk(3).f; }
+         @test(b) {
+             assert(y == 6); assert(z == 3); assert(a.own == 5);
+             do a.set;
+             assert(y == 8); assert((a.r).f == 2); assert(a.own == 6);
+             let a = {r: {f: 9}};
+             assert(a.r.f == 9);
+         }",
+    )
+    .await;
+    let [b, y] = m.syms(["b", "y"]);
+    m.execute_test_block(b, &blocks[0].1).await.unwrap();
+    assert_eq!(m.lookup(y, b, None).await.unwrap(), Value::Int { val: 8 });
+}

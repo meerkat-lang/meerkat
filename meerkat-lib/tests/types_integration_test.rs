@@ -992,3 +992,20 @@ fn test_test_block_type_checks_imported_member() {
     ";
     assert!(check_program(input).is_err());
 }
+
+/// Verify that a dot reads a field of any record, and only of one that has it
+#[test]
+fn test_integration_chained_field_access() {
+    let check = |expr: &str| {
+        check_program(&format!(
+            "service a {{ var r = {{f: {{g: 1}}}}; }} service b {{ def y: int = {expr}; }}"
+        ))
+    };
+    assert_eq!(check("a.r.f.g"), Ok(()));
+    let error = |e: &str| Err(format!("type check error: {e}"));
+    assert_eq!(check("a.r.h"), error("unbound variable: 'h'."));
+    assert_eq!(
+        check("a.r.f.g.h"),
+        error("type mismatch: expected {}, found int.")
+    );
+}

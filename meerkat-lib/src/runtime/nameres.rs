@@ -604,7 +604,8 @@ impl Resolver {
             Expr::MemberAccess { .. } => {
                 unreachable!("member access is rewritten before this match")
             }
-            Expr::FieldAccess { .. } | Expr::ServiceAccess { .. } => Ok(()),
+            Expr::FieldAccess { record, .. } => self.resolve_expr(record, env, depth + 1),
+            Expr::ServiceAccess { .. } => Ok(()),
             Expr::Table { schema: _, records } => {
                 for r in records {
                     self.resolve_expr(r, env, depth + 1)?;
@@ -678,12 +679,12 @@ impl Resolver {
                     });
                 }
                 Ok(Expr::FieldAccess {
-                    var: receiver,
+                    record: Box::new(Expr::Variable { name: receiver }),
                     field: member,
                 })
             }
             Some(Binding::Value) => Ok(Expr::FieldAccess {
-                var: receiver,
+                record: Box::new(Expr::Variable { name: receiver }),
                 field: member,
             }),
             Some(Binding::Service) => self.service_access(receiver, member),

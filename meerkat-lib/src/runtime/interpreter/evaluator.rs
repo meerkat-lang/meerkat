@@ -415,9 +415,8 @@ async fn eval_inner(
             })
         }
 
-        &Expr::FieldAccess { var, field } => {
-            let recv = lookup_name(var, env, state).await?;
-            record_field(&recv, field)
+        Expr::FieldAccess { record, field } => {
+            record_field(&eval_inner(record, env, state).await?, *field)
         }
         &Expr::ServiceAccess { service, member } => state.lookup((service, member)).await,
         // Unresolved `x.f`. Remains only for the update and REPL paths.
@@ -1229,7 +1228,7 @@ mod tests {
             // FieldAccess on a service member record
             assert_not_ready(
                 &Expr::FieldAccess {
-                    var: rec,
+                    record: Box::new(Expr::Variable { name: rec }),
                     field: col,
                 },
                 &empty,
@@ -1341,7 +1340,7 @@ mod tests {
                         val: Value::Bool { val: true },
                     }),
                     body: Box::new(Expr::FieldAccess {
-                        var: row,
+                        record: Box::new(Expr::Variable { name: row }),
                         field: col,
                     }),
                 },
@@ -1355,13 +1354,13 @@ mod tests {
                     where_clause: Box::new(Expr::Binop {
                         op: BinOp::Eq,
                         expr1: Box::new(Expr::FieldAccess {
-                            var: row,
+                            record: Box::new(Expr::Variable { name: row }),
                             field: col,
                         }),
                         expr2: Box::new(Expr::Variable { name: missing }),
                     }),
                     body: Box::new(Expr::FieldAccess {
-                        var: row,
+                        record: Box::new(Expr::Variable { name: row }),
                         field: col,
                     }),
                 },

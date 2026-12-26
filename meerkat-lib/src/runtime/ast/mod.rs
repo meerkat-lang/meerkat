@@ -442,7 +442,8 @@ fn format_param(param: &Param, interner: Option<&Interner>) -> String {
 }
 
 impl Value {
-    /// Format this value with human-readable record field names from `interner`.
+    /// Format this value with human-readable record field names, closure parameter names, and
+    /// closure environment keys from `interner`.
     pub fn display<'a>(&'a self, interner: &'a Interner) -> ValueDisplay<'a> {
         ValueDisplay {
             value: self,

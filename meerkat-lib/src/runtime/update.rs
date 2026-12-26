@@ -554,7 +554,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             | Value::ActionClosure { .. }
             | Value::List { .. }
             | Value::Record { .. }
-            | Value::Range { .. } => val.to_string(),
+            | Value::Range { .. } => val.display(interner).to_string(),
         },
         Expr::Html(_) => "<html>".to_string(),
         Expr::Tuple { val } => {
@@ -589,7 +589,10 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             body,
             return_ty,
         } => {
-            let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+            let params_str: Vec<String> = params
+                .iter()
+                .map(|param| param.format_with_interner(interner))
+                .collect();
             if let Some(ref ty) = return_ty {
                 format!(
                     "fn({}) -> {}[{}]",
@@ -599,7 +602,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
                 )
             } else {
                 format!(
-                    "fn({})[{}]",
+                    "fn({}) => {}",
                     params_str.join(","),
                     format_expr(body, interner)
                 )
@@ -878,6 +881,40 @@ mod tests {
             let expression = parse_formatted_expression(source, &mut interner);
             assert_eq!(format_expr(&expression, &interner), source);
         }
+    }
+
+    #[test]
+    fn function_source_round_trips_parameter_names_from_the_interner() {
+        let mut interner = Interner::new();
+        let expression = parse_formatted_expression("fn(input: int) => input", &mut interner);
+        let formatted = format_expr(&expression, &interner);
+
+        assert_eq!(formatted, "fn(input: int) => input");
+        assert_eq!(
+            parse_formatted_expression(&formatted, &mut interner),
+            expression
+        );
+    }
+
+    #[test]
+    fn closure_literal_source_uses_parameter_names_from_the_interner() {
+        let mut interner = Interner::new();
+        let param_name = interner.insert("input");
+        let service_name = interner.insert("fixture");
+        let closure = Value::Closure {
+            params: vec![crate::runtime::tt::Param {
+                name: param_name,
+                ty: Some(crate::runtime::tt::Type::Int),
+            }],
+            body: Box::new(Expr::Variable { name: param_name }),
+            env: Vec::new(),
+            service_name,
+            return_ty: None,
+        };
+
+        assert!(
+            format_expr(&Expr::Literal { val: closure }, &interner).starts_with("fn(input: int)")
+        );
     }
 
     #[test]

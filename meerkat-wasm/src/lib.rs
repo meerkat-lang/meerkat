@@ -348,9 +348,12 @@ async fn load(
         .await?;
 
     // 2. Parse, and resolve names, as static checks do: imports are services.
+    //    Only the imports and services run here, so only they are resolved:
+    //    a test of an imported service, say, is no reason to refuse the page
     let stmts = handle
         .with(|m| {
             let mut stmts = parser::parse_string(&source, &mut m.interner)?;
+            stmts.retain(|stmt| matches!(stmt, Stmt::Import { .. } | Stmt::Service { .. }));
             nameres::resolve(&mut stmts).map_err(|e| e.message(&m.interner))?;
             Ok(stmts)
         })

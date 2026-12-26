@@ -6,9 +6,12 @@
 // `scripts/test_browser.py` does this in headless Chromium. Binding handlers
 // to particular elements on a page with several is #271. `double` reads a
 // record field inside a function, which runs only if the browser resolves
-// names in the file it loads (#280).
+// names in the file it loads (#280). The browser runs no tests, so the test of
+// the imported `s1`, which it cannot resolve, must not stop the page loading.
 
 import s1
+
+@test(s1) { assert(true); }
 
 service counter_ui {
     var scale = {factor: 2};

@@ -142,6 +142,29 @@ impl Value {
         matches!(self, Value::Closure { .. })
     }
 
+    /// Whether the code the value holds, in closures it is or contains, is
+    /// resolved (`Expr::is_resolved`)
+    pub fn is_resolved(&self) -> bool {
+        let captured = |env: &[(Symbol, Value)]| env.iter().all(|(_, v)| v.is_resolved());
+        match self {
+            Value::Closure { body, env, .. } => body.is_resolved() && captured(env),
+            Value::ActionClosure { stmts, env, .. } => {
+                stmts
+                    .iter()
+                    .flat_map(ActionStmt::exprs)
+                    .all(Expr::is_resolved)
+                    && captured(env)
+            }
+            Value::List { vals } => vals.iter().all(Value::is_resolved),
+            Value::Record { fields } => captured(fields),
+            Value::Int { .. }
+            | Value::Bool { .. }
+            | Value::String { .. }
+            | Value::Html(_)
+            | Value::Range { .. } => true,
+        }
+    }
+
     pub fn to_list_elements(&self) -> Option<Vec<Value>> {
         match self {
             Value::List { vals } => Some(vals.clone()),
@@ -285,6 +308,16 @@ impl Expr {
             Expr::Map {
                 where_clause, body, ..
             } => vec![where_clause, body],
+        }
+    }
+
+    /// Whether name resolution has rewritten every `x.f` in it, including in
+    /// the closures of its literals: no `MemberAccess` is left
+    pub fn is_resolved(&self) -> bool {
+        match self {
+            Expr::MemberAccess { .. } => false,
+            Expr::Literal { val } => val.is_resolved(),
+            _ => self.children().into_iter().all(Expr::is_resolved),
         }
     }
 }

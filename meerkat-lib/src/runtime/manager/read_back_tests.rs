@@ -5,7 +5,7 @@ use crate::net::network_layer::NetworkLayer;
 use crate::net::{ClockEntry, NetworkCommand, NetworkReply};
 use crate::runtime::driver::Runtime;
 use crate::runtime::exec::ManagerHandle;
-use crate::runtime::testing::{listening, TestNode};
+use crate::runtime::testing::{self, listening, parse_resolved, TestNode};
 use crate::runtime::txn::VarLock;
 use crate::runtime::{parser::parse_string, Node};
 use futures::future::join_all;
@@ -426,22 +426,9 @@ async fn node_importing(source: &str, remote: &str, address: &Address) -> (TestN
     (node, own)
 }
 
-fn parse_action(node: &mut TestNode, body: &str) -> Vec<ActionStmt> {
-    let source = format!("service tmp {{ pub def a = action {{ {body} }}; }}");
-    let ast = node
-        .with(|m| parse_string(&source, &mut m.interner))
-        .unwrap();
-    let Stmt::Service { decls, .. } = &ast[0] else {
-        unreachable!()
-    };
-    let Decl::DefDecl {
-        val: Expr::Action(stmts),
-        ..
-    } = &decls[0]
-    else {
-        unreachable!()
-    };
-    stmts.clone()
+fn parse_action(node: &mut TestNode, service: &str, body: &str) -> Vec<ActionStmt> {
+    node.with(|m| testing::parse_action(m, service, body))
+        .unwrap()
 }
 
 /// With compute-on-read, reading a peer's def over a member of the reader is
@@ -458,7 +445,7 @@ async fn def_over_the_reader_is_served_as_a_read_back() {
     )
     .await;
     a.import("e", &b_address);
-    let stmts = parse_action(&mut a, "x = 5; assert(e.d == 6);");
+    let stmts = parse_action(&mut a, "a", "x = 5; assert(e.d == 6);");
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
     settle_txns(vec![&mut a, &mut b]).await;
     let [a_svc, x] = a.syms(["a", "x"]);
@@ -469,7 +456,7 @@ async fn def_over_the_reader_is_served_as_a_read_back() {
             VarLock::Unlocked
         ));
     });
-    let write = parse_action(&mut a, "x = 1;");
+    let write = parse_action(&mut a, "a", "x = 1;");
     run_with(&mut a, "a", &write, [&mut b]).await.unwrap();
 }
 
@@ -485,11 +472,15 @@ async fn read_back_memo_is_forgotten_when_the_action_returns() {
         &b_address,
     )
     .await;
-    let back = remote_do(&a_address, "a", parse_action(&mut a, "assert(d == 0);"));
+    let back = remote_do(
+        &a_address,
+        "a",
+        parse_action(&mut a, "a", "assert(d == 0);"),
+    );
     let mut body = vec![back];
-    body.extend(parse_action(&mut a, "y = 1;"));
+    body.extend(parse_action(&mut a, "b", "y = 1;"));
     let mut stmts = vec![remote_do(&b_address, "b", body)];
-    stmts.extend(parse_action(&mut a, "assert(d == 1);"));
+    stmts.extend(parse_action(&mut a, "a", "assert(d == 1);"));
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
 }
 
@@ -504,13 +495,17 @@ async fn repeated_read_back_sees_an_intervening_write() {
         &b_address,
     )
     .await;
-    let first = remote_do(&a_address, "a", parse_action(&mut a, "assert(d == 0);"));
+    let first = remote_do(
+        &a_address,
+        "a",
+        parse_action(&mut a, "a", "assert(d == 0);"),
+    );
     let mut body = vec![first];
-    body.extend(parse_action(&mut a, "y = 1;"));
+    body.extend(parse_action(&mut a, "b", "y = 1;"));
     body.push(remote_do(
         &a_address,
         "a",
-        parse_action(&mut a, "assert(d == 1);"),
+        parse_action(&mut a, "a", "assert(d == 1);"),
     ));
     let stmts = vec![remote_do(&b_address, "b", body)];
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
@@ -531,7 +526,7 @@ async fn cross_node_def_cycle_is_reported() {
     )
     .await;
     a.import("b", &b_address);
-    let stmts = parse_action(&mut a, "f = fn (n: int) => b.y; assert(x == 0);");
+    let stmts = parse_action(&mut a, "a", "f = fn (n: int) => b.y; assert(x == 0);");
     let error = run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap_err();
     assert!(error.to_string().contains("Cyclic definition"), "{error}");
     settle_txns(vec![&mut a, &mut b]).await;
@@ -547,12 +542,12 @@ async fn remote_def_reflects_the_transaction_and_carries_its_history() {
     let (mut b, b_address) =
         TestNode::listening("service e { var u = 0; pub def d = u + 1; }").await;
     let e = b.sym("e");
-    let write = parse_action(&mut b, "u = 4;");
+    let write = parse_action(&mut b, "e", "u = 4;");
     b.execute_action(e, &write).await.unwrap();
     a.import("e", &b_address);
     let [a_svc, x, e, u] = a.syms(["a", "x", "e", "u"]);
 
-    let stmts = parse_action(&mut a, "x = e.d + 1;");
+    let stmts = parse_action(&mut a, "a", "x = e.d + 1;");
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
     a.with(|a| {
         let state = &a.services[&a_svc].vars[&x];
@@ -560,8 +555,12 @@ async fn remote_def_reflects_the_transaction_and_carries_its_history() {
         assert_eq!(state.vector_clock.get(&(e, u)), Some(&1));
     });
 
-    let mut stmts = vec![remote_do(&b_address, "e", parse_action(&mut a, "u = 9;"))];
-    stmts.extend(parse_action(&mut a, "x = e.d;"));
+    let mut stmts = vec![remote_do(
+        &b_address,
+        "e",
+        parse_action(&mut a, "e", "u = 9;"),
+    )];
+    stmts.extend(parse_action(&mut a, "a", "x = e.d;"));
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
     assert_eq!(a.stored_value(a_svc, x), Value::Int { val: 10 });
 }
@@ -577,12 +576,12 @@ async fn remote_def_brings_only_what_it_read_into_the_stamp() {
     .await;
     let e = b.sym("e");
     for body in ["x = 3;", "y = 2;"] {
-        let write = parse_action(&mut b, body);
+        let write = parse_action(&mut b, "e", body);
         b.execute_action(e, &write).await.unwrap();
     }
     let (mut a, _) = TestNode::listening("service a { var x = 0; }").await;
     a.import("e", &b_address);
-    let stmts = parse_action(&mut a, "x = e.d;");
+    let stmts = parse_action(&mut a, "a", "x = e.d;");
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
     let [a_svc, x, e, y] = a.syms(["a", "x", "e", "y"]);
     a.with(|a| {
@@ -670,7 +669,7 @@ async fn delivery_during_initialization_does_not_fail_its_batch() {
     };
     let source = "service n { var flag = true; var x = 0; pub def a = if flag then x else mid.y;
                   pub def seed = a; pub def b = r.r + a + mid.y; }";
-    let ast = m.with(|m| parse_string(source, &mut m.interner)).unwrap();
+    let ast = m.with(|m| parse_resolved(m, source)).unwrap();
     let Stmt::Service { name: n, decls } = ast[0].clone() else {
         unreachable!()
     };
@@ -701,9 +700,17 @@ async fn composed_action_refreshes_memoised_defs() {
         &b_address,
     )
     .await;
-    let mut stmts = parse_action(&mut a, "let z0 = z; keep = 3;");
-    stmts.push(remote_do(&b_address, "e", parse_action(&mut a, "u = 9;")));
-    stmts.extend(parse_action(&mut a, "x = z * 100 + z0; assert(keep == 3);"));
+    let mut stmts = parse_action(&mut a, "a", "let z0 = z; keep = 3;");
+    stmts.push(remote_do(
+        &b_address,
+        "e",
+        parse_action(&mut a, "e", "u = 9;"),
+    ));
+    stmts.extend(parse_action(
+        &mut a,
+        "a",
+        "x = z * 100 + z0; assert(keep == 3);",
+    ));
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
     let [a_svc, x] = a.syms(["a", "x"]);
     assert_eq!(a.stored_value(a_svc, x), Value::Int { val: 1203 });
@@ -721,10 +728,10 @@ async fn nested_composed_write_refreshes_a_memoised_def() {
         &c_address,
     )
     .await;
-    let write_rc = remote_do(&c_address, "rc", parse_action(&mut a, "r = 7;"));
-    let mut stmts = parse_action(&mut a, "let w0 = w;");
+    let write_rc = remote_do(&c_address, "rc", parse_action(&mut a, "rc", "r = 7;"));
+    let mut stmts = parse_action(&mut a, "a", "let w0 = w;");
     stmts.push(remote_do(&b_address, "mid", vec![write_rc]));
-    stmts.extend(parse_action(&mut a, "x = w * 10 + w0;"));
+    stmts.extend(parse_action(&mut a, "a", "x = w * 10 + w0;"));
     run_with(&mut a, "a", &stmts, [&mut b, &mut c])
         .await
         .unwrap();
@@ -746,9 +753,13 @@ async fn participant_forgets_memoised_defs_when_the_transaction_returns() {
     .await;
     let (mut a, _) = TestNode::listening("service a { var x = 0; }").await;
     a.import("b", &b_address);
-    let mut stmts = parse_action(&mut a, "let y0 = b.y;");
-    stmts.push(remote_do(&c_address, "c", parse_action(&mut a, "w = 5;")));
-    stmts.extend(parse_action(&mut a, "x = b.y * 10 + y0;"));
+    let mut stmts = parse_action(&mut a, "a", "let y0 = b.y;");
+    stmts.push(remote_do(
+        &c_address,
+        "c",
+        parse_action(&mut a, "c", "w = 5;"),
+    ));
+    stmts.extend(parse_action(&mut a, "a", "x = b.y * 10 + y0;"));
     run_with(&mut a, "a", &stmts, [&mut b, &mut c])
         .await
         .unwrap();
@@ -2003,7 +2014,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                 let imported = parse_string("service r { var x = 0; }", &mut m.interner).unwrap();
                 m.unified_ast.extend(imported);
                 let updates = parse_string("update s { var x = r.x; }", &mut m.interner).unwrap();
-                let init = parse_string("service fresh { var x = r.x; }", &mut m.interner).unwrap();
+                let init = parse_resolved(m, "service fresh { var x = r.x; }").unwrap();
                 if matches!(entry, Entry::Replacement) && !matches!(outcome, Outcome::Success) {
                     m.services.get_mut(&s).unwrap().listeners.insert(
                         x,
@@ -2880,9 +2891,7 @@ async fn create_c_during_updates(
     (updates, at_commit): (&[&str], bool),
 ) -> (Result<(), EvalError>, Vec<MeerkatMessage>) {
     let c = node.sym("c");
-    let program = node
-        .with(|m| parse_string(source, &mut m.interner))
-        .unwrap();
+    let program = node.with(|m| parse_resolved(m, source)).unwrap();
     let Some(Stmt::Service { decls, .. }) = program.into_iter().next() else {
         unreachable!()
     };
@@ -3107,7 +3116,7 @@ async fn service_restored_after_a_failed_replacement_is_recomputed() {
     .await;
     let [c, d] = node.syms(["c", "d"]);
     let program = node
-        .with(|m| parse_string("service c { var z = r.v; pub def d = 0; }", &mut m.interner))
+        .with(|m| parse_resolved(m, "service c { var z = r.v; pub def d = 0; }"))
         .unwrap();
     let Some(Stmt::Service { decls, .. }) = program.into_iter().next() else {
         unreachable!()
@@ -4147,7 +4156,7 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
     let [s, x] = manager.syms(["s", "x"]);
     manager.import("r", &peer_addr);
     let update = manager.with(|m| {
-        let mut declared = parse_string("service r { pub def y = s.x; }", &mut m.interner).unwrap();
+        let mut declared = parse_resolved(m, "service r { pub def y = s.x; }").unwrap();
         declared.append(&mut m.unified_ast);
         m.unified_ast = declared;
         parse_string("update r { pub def y = 1; }", &mut m.interner).unwrap()

@@ -16,8 +16,7 @@ use meerkat_lib::net::{
     Address, MeerkatMessage, NetworkActor, NetworkCommand, NetworkEvent, ServiceNetId,
 };
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Stmt, Value};
-use meerkat_lib::runtime::parser::parse_string;
-use meerkat_lib::runtime::testing::{listening, TestNode};
+use meerkat_lib::runtime::testing::{listening, parse_resolved, TestNode};
 use meerkat_lib::runtime::txn::{BufferedWrite, Transaction, TxnEntry, TxnId, VClock, VarLock};
 use meerkat_lib::runtime::{Manager, Symbol};
 use std::cell::Cell;
@@ -272,7 +271,7 @@ async fn failed_read_only_commit_keeps_the_previous_binding_and_history() {
     let (mut rc_net, rc_addr) = listening().await;
     let mut m = middle_node(&mut rc_net, &rc_addr).await;
     let [mid, t] = m.syms(["mid", "t"]);
-    let program = m.with(|m| parse_string("let t = rc.gc;", &mut m.interner).unwrap());
+    let program = m.with(|m| parse_resolved(m, "let t = rc.gc;").unwrap());
     let [Stmt::ActionStmt(binding)] = program.as_slice() else {
         panic!("expected one let statement");
     };

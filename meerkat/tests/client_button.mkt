@@ -4,11 +4,15 @@
 // Clicking the button runs s1.inc_x on the server, which increments x,
 // recomputes s1.y, and pushes an update back so that z re-renders.
 // `scripts/test_browser.py` does this in headless Chromium. Binding handlers
-// to particular elements on a page with several is #271.
+// to particular elements on a page with several is #271. `double` reads a
+// record field inside a function, which runs only if the browser resolves
+// names in the file it loads (#280).
 
 import s1
 
 service counter_ui {
-    pub def z = s1.y * 2;
+    var scale = {factor: 2};
+    pub def double = fn (n: int) => n * scale.factor;
+    pub def z = double(s1.y);
     pub def html = (<div><p>z = {z}</p><button onclick={s1.inc_x}>increment</button></div>);
 }

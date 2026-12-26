@@ -52,28 +52,7 @@ impl StaticError {
     /// The failure as the user sees it, with the interned names resolved
     pub(crate) fn message(&self, interner: &Interner) -> String {
         match self {
-            StaticError::Names(nameres::Error::UnknownIdentifier {
-                name,
-                expected,
-                context_name,
-            }) => match context_name {
-                Some(ctx) => format!(
-                    "Unknown identifier '{}' (expected {}) in service '{}'",
-                    interner.get(*name),
-                    expected,
-                    interner.get(*ctx)
-                ),
-                None => format!(
-                    "Unknown identifier '{}' (expected {})",
-                    interner.get(*name),
-                    expected
-                ),
-            },
-            StaticError::Names(nameres::Error::ForwardReference(name)) => format!(
-                "Invalid forward reference to uninitialized value '{}'",
-                interner.get(*name)
-            ),
-            StaticError::Names(e @ nameres::Error::DepthLimit) => e.to_string(),
+            StaticError::Names(e) => e.message(interner),
             StaticError::Types(tt::check::Error::RecursiveTypeInference { service, member }) => {
                 format!(
                     "type check error: dependency cycle detected at service '{}', member '{}'.",
@@ -129,13 +108,14 @@ impl StaticError {
 ///
 /// `services` holds the resolved service declarations from before any update.
 /// Startup runs the updates itself, so the declarations it executes must not
-/// already contain them. `checked` holds the resolved tests; those that belong
-/// to the import prefix come first, and `imported_tests` skips them.
-fn with_resolved_services_and_tests(
+/// already contain them. `checked` holds the resolved top-level statements
+/// (tests, watches and actions); those that belong to the import prefix come
+/// first, and `imported` skips them.
+fn with_resolved_statements(
     local: &[Stmt],
     services: &[Stmt],
     checked: &[Stmt],
-    imported_tests: usize,
+    imported: usize,
 ) -> Vec<Stmt> {
     let mut services_by_name = HashMap::new();
     for stmt in services {
@@ -143,13 +123,10 @@ fn with_resolved_services_and_tests(
             services_by_name.insert(*name, stmt.clone());
         }
     }
-    let mut tests = Vec::new();
-    for stmt in checked {
-        if let Stmt::Test { .. } = stmt {
-            tests.push(stmt.clone());
-        }
-    }
-    let mut tests = tests.into_iter().skip(imported_tests);
+    let mut top_level = checked
+        .iter()
+        .filter(|stmt| is_top_level(stmt))
+        .skip(imported);
     local
         .iter()
         .map(|stmt| match stmt {
@@ -157,10 +134,19 @@ fn with_resolved_services_and_tests(
                 .get(name)
                 .expect("resolved service")
                 .clone(),
-            Stmt::Test { .. } => tests.next().expect("resolved test"),
+            _ if is_top_level(stmt) => top_level.next().expect("resolved statement").clone(),
             _ => stmt.clone(),
         })
         .collect()
+}
+
+/// Whether `stmt` is a test, watch or action: what static checks resolve
+/// against the program after its updates
+fn is_top_level(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::Test { .. } | Stmt::Watch { .. } | Stmt::ActionStmt(_)
+    )
 }
 
 /// Copy the resolved pre-update services back into `unified_ast`.
@@ -508,9 +494,10 @@ impl Node {
     /// locally declared. With no `update` or `atomic`, it is the tail of
     /// `unified_ast` after `static_checks`. With them, that tail no longer
     /// lines up. The services are the resolved declarations from before any
-    /// update, because startup runs the updates itself. The tests are resolved
-    /// against the program after the updates. The update statements keep their
-    /// original positions, as parsed.
+    /// update, because startup runs the updates itself. The tests, watches and
+    /// actions are resolved against the program after the updates. The update
+    /// statements keep their original positions, as parsed; the code update
+    /// that runs each resolves it.
     pub fn resolved_local_program(&self) -> Vec<Stmt> {
         match &self.resolved_local {
             Some(prog) => prog.clone(),
@@ -778,18 +765,18 @@ impl Node {
             check_program(&mut final_ast).map_err(|e| self.format_static_error(e))?;
         // Validate future updates without installing their declarations.
         // The runtime transaction installs each update only after evaluation.
-        // Services come from the pre-update copy; tests come from `final_ast`,
-        // which is resolved against the program after the updates. The update
-        // statements stay where they are.
-        let imported_tests = self.unified_ast[..self.imported_len]
+        // Services come from the pre-update copy; tests, watches and actions
+        // come from `final_ast`, which is resolved against the program after
+        // the updates. The update statements stay where they are.
+        let imported = self.unified_ast[..self.imported_len]
             .iter()
-            .filter(|stmt| matches!(stmt, Stmt::Test { .. }))
+            .filter(|stmt| is_top_level(stmt))
             .count();
-        self.resolved_local = Some(with_resolved_services_and_tests(
+        self.resolved_local = Some(with_resolved_statements(
             &self.unified_ast[self.imported_len..],
             &base_services,
             &final_ast,
-            imported_tests,
+            imported,
         ));
 
         Ok(())
@@ -972,9 +959,9 @@ mod tests {
             decls: vec![Decl::DefDecl {
                 name: y,
                 ty: None,
-                val: Expr::MemberAccess {
-                    service_name: dep,
-                    member_name: x,
+                val: Expr::ServiceAccess {
+                    service: dep,
+                    member: x,
                 },
                 is_pub: false,
             }],
@@ -995,6 +982,29 @@ mod tests {
             );
             assert!(manager.services.contains_key(&app));
         });
+    }
+
+    /// With an update in the file, watches and actions are still the resolved
+    /// statements, each its own: the import's top-level statement comes first
+    /// in the checked program and is skipped.
+    #[tokio::test]
+    async fn local_program_with_updates_runs_resolved_watches_and_actions() {
+        let (mut node, local) = started_with_import(
+            "service h { var r = {a: 1}; } let i = h.r.a;",
+            "service s { var r = {a: 2}; }
+             update s { var y = 3; }
+             watch s.y;
+             let k = s.r.a;",
+        )
+        .await;
+        let [s, r, a, y] = node.syms(["s", "r", "a", "y"]);
+        let read = |service, member| Expr::ServiceAccess { service, member };
+        assert!(matches!(&local[..], [
+            Stmt::Service { .. },
+            Stmt::Update { .. },
+            Stmt::Watch { expr },
+            Stmt::ActionStmt(ActionStmt::Let { expr: Expr::FieldAccess { record, field }, .. }),
+        ] if *expr == read(s, y) && **record == read(s, r) && *field == a));
     }
 
     /// An update initializer runs against the service as it stands at that

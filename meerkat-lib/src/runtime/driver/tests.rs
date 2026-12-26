@@ -8,6 +8,7 @@ use crate::runtime::ast::Expr;
 use crate::runtime::html::Html;
 use crate::runtime::limits::{FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL};
 use crate::runtime::parser::parse_string;
+use crate::runtime::testing::parse_resolved;
 use crate::runtime::txn::{Transaction, TxnEntry, TxnId, Want};
 use crate::runtime::Node;
 use std::collections::HashSet;
@@ -537,7 +538,7 @@ async fn dropping_pending_declaration_reply_does_not_cancel_initialization() {
         let r = m.interner.insert("r");
         m.remote_services
             .insert(r, Address::new(format!("{}/r", address.0)));
-        let declaration = parse_string("service fresh { var x = r.x; }", &mut m.interner)
+        let declaration = parse_resolved(m, "service fresh { var x = r.x; }")
             .unwrap()
             .remove(0);
         let service = m.interner.insert("fresh");
@@ -1544,7 +1545,8 @@ async fn direct_remote_watch_is_rejected_before_lookup() {
     let refused = runtime.state.watch(0, call);
     assert!(matches!(refused, Err(EvalError::RuntimeError(m)) if m.contains("#317")));
     assert!(runtime.state.sessions[&0].watches.is_empty());
-    // A lexical record with the same name is not a remote service read.
+    // A lexical record with the same name is not a remote service read: name
+    // resolution makes `remote.x` a field of it.
     runtime.state.sessions.get_mut(&0).unwrap().env.push((
         remote,
         Value::Record {
@@ -1555,9 +1557,9 @@ async fn direct_remote_watch_is_rejected_before_lookup() {
         .state
         .watch(
             0,
-            Expr::MemberAccess {
-                service_name: remote,
-                member_name: x,
+            Expr::FieldAccess {
+                record: Box::new(Expr::Variable { name: remote }),
+                field: x,
             }
         )
         .unwrap()
@@ -2196,4 +2198,95 @@ async fn stop_refuses_queued_and_later_commands_at_once() {
     .await
     .expect("the stop left them waiting");
     assert!(refused.0.is_err() && refused.1.is_err(), "{refused:?}");
+}
+
+/// Runs `input` in a fresh REPL session and returns its lines and errors
+async fn repl(input: &str) -> (Vec<String>, Vec<String>) {
+    let mut runtime = Runtime::new(Manager::default());
+    let mut outputs = runtime.attach(0);
+    execute(&mut runtime, 0, Command::Input(input.into()))
+        .await
+        .unwrap();
+    let (mut lines, mut errors) = (Vec::new(), Vec::new());
+    while let Ok(output) = outputs.try_recv() {
+        match output {
+            Output::Line(line) => lines.push(line),
+            Output::Error(error) => errors.push(error),
+            Output::Prompt { .. } => {}
+        }
+    }
+    (lines, errors)
+}
+
+// The REPL runs what name resolution produced (#280): a record member read
+// inside an action, a closure or a test block is a field access
+#[tokio::test]
+async fn repl_resolves_record_reads_in_actions_closures_and_tests() {
+    let (lines, errors) = repl(concat!(
+        "service s { var r = {a: 1, b: 2}; var total = 0; ",
+        "pub def act = action { total = total + r.a; }; }\n",
+        "@test(s) { do act; assert(total == 1); }\n",
+        "let p = {a: 3}; let f = fn () => p.a; f();\n",
+    ))
+    .await;
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(lines, ["Service 's' loaded.", "@test(s) passed.", "3"]);
+}
+
+// A session binding shadows a service in the session's statements, but not
+// in a service, which initializes without the session's bindings
+#[tokio::test]
+async fn repl_resolves_services_without_session_bindings() {
+    let (lines, errors) = repl(concat!(
+        "service s { var x = 1; } let s = {x: 2}; s.x;\n",
+        "service t { var y = s.x; } t.y;\n",
+    ))
+    .await;
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(
+        lines,
+        ["Service 's' loaded.", "2", "Service 't' loaded.", "1"]
+    );
+}
+
+// An unresolved name fails only its own statement
+#[tokio::test]
+async fn repl_reports_unknown_names_and_keeps_bindings() {
+    let (lines, errors) = repl("let p = 1; q; p + 1;").await;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("Unknown identifier 'q'"), "{errors:?}");
+    assert_eq!(lines, ["2"]);
+}
+
+// `import <file>` resolves the file before creating its services
+#[tokio::test]
+async fn repl_import_resolves_the_file() {
+    struct Removed(String);
+    impl Drop for Removed {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let name = format!("repl_import_{}", std::process::id());
+    let file = Removed(format!("{name}.mkt"));
+    std::fs::write(
+        &file.0,
+        format!(
+            "service {name} {{ var r = {{a: 4}}; var total = 0; \
+             pub def act = action {{ total = total + r.a; }}; }}"
+        ),
+    )
+    .unwrap();
+    let (lines, errors) = repl(&format!(
+        "import {name}\n@test({name}) {{ do act; assert(total == 4); }}\n"
+    ))
+    .await;
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(
+        lines,
+        [
+            format!("Imported service(s): {name}."),
+            format!("@test({name}) passed.")
+        ]
+    );
 }

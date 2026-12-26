@@ -6,20 +6,78 @@
 //! timeout does, leaves its task running, as dropping a command's result
 //! does.
 
-use crate::ast::{ActionStmt, Decl, Expr, Value};
+use crate::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use crate::net::LockGroup;
 use crate::net::{Address, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType};
 use crate::runtime::driver::{Runtime, RuntimeHandle};
 use crate::runtime::exec::ManagerHandle;
+use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::{eval, EvalContext, EvalError};
+use crate::runtime::manager::local_service_names;
 use crate::runtime::parser::parse_string;
 use crate::runtime::txn::{ReadEntry, TxnId, VClock};
 use crate::runtime::update::Transaction;
 use crate::runtime::{Manager, Node};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::time::Duration;
+
+/// `source` parsed and resolved against what `manager` runs or reaches, as
+/// REPL input is: for code a test hands the runtime directly
+pub fn parse_resolved(manager: &mut Manager, source: &str) -> Result<Vec<Stmt>, String> {
+    let mut stmts = parse_string(source, &mut manager.interner)?;
+    manager.resolve(&mut stmts, &[])?;
+    Ok(stmts)
+}
+
+/// The statements of `action { <body> }`, resolved in `service`, which runs
+/// them. Their bare names are bound as locals, as an earlier part of the
+/// same statements may bind one with `let`. With `service` declared here,
+/// they are resolved as an action an update of it declares would be; without,
+/// it runs on another node, and only their dotted names, services, resolve
+/// against what `manager` runs or reaches
+pub fn parse_action(
+    manager: &mut Manager,
+    service: &str,
+    body: &str,
+) -> Result<Vec<ActionStmt>, String> {
+    let source = format!("update {service} {{ pub def a = action {{ {body} }}; }}");
+    let mut update = parse_string(&source, &mut manager.interner)?;
+    let action = |update: Vec<Stmt>| match update.into_iter().next() {
+        Some(Stmt::Update { decls, .. }) => match decls.into_iter().next() {
+            Some(Decl::DefDecl {
+                val: Expr::Action(stmts),
+                ..
+            }) => stmts,
+            _ => unreachable!("an action"),
+        },
+        _ => unreachable!("an update"),
+    };
+    let stmts = action(update.clone());
+    let mut names = free_var(&Expr::Action(stmts.clone()), &HashSet::new());
+    names.extend(stmts.iter().filter_map(|stmt| match stmt {
+        ActionStmt::Assign { name, .. } => Some(*name),
+        _ => None,
+    }));
+    let locals: Vec<_> = names
+        .into_iter()
+        .map(|name| (name, Value::Int { val: 0 }))
+        .collect();
+    if local_service_names(manager.unified_ast()).contains(&manager.interner.insert(service)) {
+        manager.resolve(&mut update, &locals)?;
+        return Ok(action(update));
+    }
+    let mut stmts: Vec<_> = stmts.into_iter().map(Stmt::ActionStmt).collect();
+    manager.resolve(&mut stmts, &locals)?;
+    Ok(stmts
+        .into_iter()
+        .map(|stmt| match stmt {
+            Stmt::ActionStmt(stmt) => stmt,
+            _ => unreachable!("resolution keeps statements"),
+        })
+        .collect())
+}
 
 pub struct TestNode {
     runtime: Runtime,

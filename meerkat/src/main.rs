@@ -862,6 +862,7 @@ mod tests {
     use super::*;
     use meerkat_lib::net::MessageId;
     use meerkat_lib::runtime::interner::Interner;
+    use meerkat_lib::runtime::nameres;
     use meerkat_lib::runtime::txn::TxnId;
 
     #[cfg(debug_assertions)]
@@ -1000,13 +1001,12 @@ mod tests {
     #[tokio::test]
     async fn advertised_services_omits_remotely_served_services() {
         let mut interner = Interner::new();
-        let full = parser::parse_string(
+        let full = parsed(
             "service dep { var x = 1; } service app { var y = 2; }",
+            &[],
             &mut interner,
-        )
-        .expect("fixture parses");
-        let prog = parser::parse_string("service app { var y = 2; }", &mut interner)
-            .expect("fixture parses");
+        );
+        let prog = parsed("service app { var y = 2; }", &full, &mut interner);
         let app = interner.insert("app");
 
         let mut remotes = HashMap::new();
@@ -1019,6 +1019,13 @@ mod tests {
             vec![app],
             "a service the peer serves must not be advertised at this node"
         );
+    }
+
+    /// `source` parsed and resolved against `scope`, as static checks leave it
+    fn parsed(source: &str, scope: &[Stmt], interner: &mut Interner) -> Vec<Stmt> {
+        let mut stmts = parser::parse_string(source, interner).expect("fixture parses");
+        nameres::resolve_in(scope, [], &mut stmts).expect("fixture resolves");
+        stmts
     }
 
     /// Start `prog` as a server does, without a network
@@ -1040,15 +1047,13 @@ mod tests {
     /// program-plus-imports AST, the imports this node runs, and the root
     /// program on its own.
     fn server_asts(interner: &mut Interner) -> (Vec<Stmt>, Vec<Stmt>, Vec<Stmt>) {
-        let full = parser::parse_string(
+        let full = parsed(
             "service dep { var x = 1; } service app { def y = dep.x + 1; }",
+            &[],
             interner,
-        )
-        .expect("fixture parses");
-        let imports =
-            parser::parse_string("service dep { var x = 1; }", interner).expect("fixture parses");
-        let prog = parser::parse_string("service app { def y = dep.x + 1; }", interner)
-            .expect("fixture parses");
+        );
+        let imports = parsed("service dep { var x = 1; }", &[], interner);
+        let prog = parsed("service app { def y = dep.x + 1; }", &full, interner);
         (full, imports, prog)
     }
 
@@ -1102,18 +1107,13 @@ mod tests {
     #[tokio::test]
     async fn server_startup_runs_the_programs_startup_updates() {
         let mut interner = Interner::new();
-        let full = parser::parse_string(
-            "service dep { var x = 1; } service app { def y = dep.x + 1; } update app { pub def z = y + 1; }",
-            &mut interner,
-        )
-        .expect("fixture parses");
-        let imports = parser::parse_string("service dep { var x = 1; }", &mut interner)
-            .expect("fixture parses");
-        let prog = parser::parse_string(
+        let full = parsed("service dep { var x = 1; } service app { def y = dep.x + 1; } update app { pub def z = y + 1; }", &[], &mut interner);
+        let imports = parsed("service dep { var x = 1; }", &[], &mut interner);
+        let prog = parsed(
             "service app { def y = dep.x + 1; } update app { pub def z = y + 1; }",
+            &full,
             &mut interner,
-        )
-        .expect("fixture parses");
+        );
         let app = interner.insert("app");
         let z = interner.insert("z");
 

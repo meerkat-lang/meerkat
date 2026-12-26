@@ -419,18 +419,10 @@ async fn eval_inner(
             record_field(&eval_inner(record, env, state).await?, *field)
         }
         &Expr::ServiceAccess { service, member } => state.lookup((service, member)).await,
-        // Unresolved `x.f`. Remains only for the update and REPL paths.
-        &Expr::MemberAccess {
-            service_name,
-            member_name,
-        } => {
-            for (var_name, var_val) in env.iter().rev() {
-                if *var_name == service_name {
-                    return record_field(var_val, member_name);
-                }
-            }
-            state.lookup((service_name, member_name)).await
-        }
+        // Every path resolves the code it runs; only a peer could send this
+        Expr::MemberAccess { .. } => Err(EvalError::RuntimeError(
+            "unresolved member access: name resolution has not run".to_string(),
+        )),
         Expr::Tuple { val } => eval_tuple(val, env, state).await,
         Expr::KeyVal { name, value } => {
             let v = eval_inner(value, env, state).await?;

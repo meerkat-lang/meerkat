@@ -6,7 +6,7 @@
 //! cross-service member accesses and @test blocks are fully resolved.
 
 use crate::runtime::ast::{ActionStmt, Decl, Expr, Field, Stmt, Value};
-use crate::runtime::interner::Symbol;
+use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::limits::MAX_SCOPE_DEPTH;
 use crate::runtime::Env;
 use std::collections::HashMap;
@@ -82,6 +82,36 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+impl Error {
+    /// The failure as the user sees it, with the interned names resolved
+    pub fn message(&self, interner: &Interner) -> String {
+        match self {
+            Error::UnknownIdentifier {
+                name,
+                expected,
+                context_name,
+            } => match context_name {
+                Some(ctx) => format!(
+                    "Unknown identifier '{}' (expected {}) in service '{}'",
+                    interner.get(*name),
+                    expected,
+                    interner.get(*ctx)
+                ),
+                None => format!(
+                    "Unknown identifier '{}' (expected {})",
+                    interner.get(*name),
+                    expected
+                ),
+            },
+            Error::ForwardReference(name) => format!(
+                "Invalid forward reference to uninitialized value '{}'",
+                interner.get(*name)
+            ),
+            Error::DepthLimit => self.to_string(),
+        }
+    }
+}
+
 /// Represents the type of binding stored in the name resolution environment
 #[derive(Debug, Clone)]
 pub enum Binding {
@@ -115,27 +145,36 @@ fn bind_member(env: &mut Env<'_, Binding>, decl: &ServiceDecl) {
 /// static analysis pass, ensuring that lexical lookup rules are
 /// enforced cleanly without rigid ordering constraints.
 pub struct Resolver {
+    /// Every member of each service, including those its updates declare.
+    /// Function and action bodies may read any of them
     local_services: HashMap<Symbol, Vec<ServiceDecl>>,
+    /// The members of each updated service as its updates are resolved, in
+    /// order: those installed, then each declaration resolved so far. Eager
+    /// initializers see only these
+    encountered: HashMap<Symbol, Vec<ServiceDecl>>,
     current_context: Option<Symbol>,
     /// Set while resolving a function or action body. A table used there may
     /// be declared later in the service; an eager use may not.
     deferred: bool,
+    /// Set while resolving an update's declarations
+    updating: bool,
+}
+
+fn service_decl(decl: &Decl) -> ServiceDecl {
+    match decl {
+        Decl::VarDecl { name, .. } | Decl::DefDecl { name, .. } => ServiceDecl {
+            name: *name,
+            table_fields: None,
+        },
+        Decl::TableDecl { name, fields } => ServiceDecl {
+            name: *name,
+            table_fields: Some(fields.clone()),
+        },
+    }
 }
 
 fn owned_decls(decls: &[Decl]) -> Vec<ServiceDecl> {
-    decls
-        .iter()
-        .map(|decl| match decl {
-            Decl::VarDecl { name, .. } | Decl::DefDecl { name, .. } => ServiceDecl {
-                name: *name,
-                table_fields: None,
-            },
-            Decl::TableDecl { name, fields } => ServiceDecl {
-                name: *name,
-                table_fields: Some(fields.clone()),
-            },
-        })
-        .collect()
+    decls.iter().map(service_decl).collect()
 }
 
 impl Default for Resolver {
@@ -152,8 +191,10 @@ impl Resolver {
     pub fn new() -> Self {
         let resolver = Self {
             local_services: HashMap::new(),
+            encountered: HashMap::new(),
             current_context: None,
             deferred: false,
+            updating: false,
         };
         debug_assert!(resolver.current_context.is_none());
         resolver
@@ -191,9 +232,20 @@ impl Resolver {
         }
     }
 
-    fn declares(&self, service: Symbol, name: Symbol) -> bool {
-        self.local_services
-            .get(&service)
+    /// The members of `service` a reference may name. An eager initializer in
+    /// an update sees only those declared before it; anything else sees them
+    /// all
+    fn visible(&self, service: Symbol) -> Option<&Vec<ServiceDecl>> {
+        (self.updating && !self.deferred)
+            .then(|| self.encountered.get(&service))
+            .flatten()
+            .or_else(|| self.local_services.get(&service))
+    }
+
+    /// Whether `name` is a member of the current service a reference may name
+    fn is_local_member(&self, name: Symbol) -> bool {
+        self.current_context
+            .and_then(|service| self.visible(service))
             .is_some_and(|decls| decls.iter().any(|decl| decl.name == name))
     }
 
@@ -211,9 +263,21 @@ impl Resolver {
         stmts: &mut [Stmt],
         env: &mut Env<'_, Binding>,
     ) -> Result<(), Error> {
-        // Pass 1: Bind top-level services and imports, and record
-        // local service declarations
-        for stmt in stmts.iter() {
+        self.declare(stmts, env);
+        // Pass 2: Resolve all statements sequentially, rewriting `x.f`
+        for stmt in stmts.iter_mut() {
+            self.resolve_stmt(stmt, env)?;
+        }
+
+        Ok(())
+    }
+
+    /// Pass 1: bind top-level services and imports, and record the members
+    /// services declare, including those their updates add. The updates of
+    /// one batch form one transaction, so a function or action body in any
+    /// of them may read a member any of them declares
+    fn declare(&mut self, stmts: &[Stmt], env: &mut Env<'_, Binding>) {
+        for stmt in stmts {
             match stmt {
                 Stmt::Service { name, decls } => {
                     env.bind(*name, Binding::Service);
@@ -222,21 +286,24 @@ impl Resolver {
                 Stmt::Import { service_name, .. } => {
                     env.bind(*service_name, Binding::Service);
                 }
+                Stmt::Update {
+                    service_name,
+                    decls,
+                } => {
+                    if let Some(members) = self.local_services.get_mut(service_name) {
+                        self.encountered
+                            .entry(*service_name)
+                            .or_insert_with(|| members.clone());
+                        members.extend(owned_decls(decls));
+                    }
+                }
+                Stmt::Atomic { updates } => self.declare(updates, env),
                 Stmt::ActionStmt(_)
-                | Stmt::Atomic { .. }
-                | Stmt::Update { .. }
                 | Stmt::Connect { .. }
                 | Stmt::Test { .. }
                 | Stmt::Watch { .. } => {}
             }
         }
-
-        // Pass 2: Resolve all statements sequentially, rewriting `x.f`
-        for stmt in stmts.iter_mut() {
-            self.resolve_stmt(stmt, env)?;
-        }
-
-        Ok(())
     }
 
     /// Resolves name bindings in a single statement
@@ -266,61 +333,38 @@ impl Resolver {
                 service_name,
                 decls,
             } => {
-                if !self.local_services.contains_key(service_name) {
+                let service_name = *service_name;
+                let Some(prior) = self.encountered.get(&service_name).cloned() else {
                     return Err(Error::UnknownIdentifier {
-                        name: *service_name,
+                        name: service_name,
                         expected: ExpectedSort::Service,
                         context_name: self.current_context,
                     });
-                }
-                let service_name = *service_name;
-                let prev_context = self.current_context;
-                self.current_context = Some(service_name);
-                let prior = self
-                    .local_services
-                    .get(&service_name)
-                    .cloned()
-                    .unwrap_or_default();
-                let new_tables: Vec<ServiceDecl> = decls
-                    .iter()
-                    .filter_map(|decl| match decl {
-                        Decl::TableDecl { name, fields } => Some(ServiceDecl {
-                            name: *name,
-                            table_fields: Some(fields.clone()),
-                        }),
-                        _ => None,
-                    })
-                    .collect();
-                if let Some(svc_decls) = self.local_services.get_mut(&service_name) {
-                    svc_decls.extend(new_tables);
-                }
+                };
+                let prev_context = self.current_context.replace(service_name);
+                let prev_updating = std::mem::replace(&mut self.updating, true);
                 let mut update_env = Env::new(Some(env));
                 for decl in &prior {
                     bind_member(&mut update_env, decl);
                 }
+                let mut res = Ok(());
                 for decl in decls.iter_mut() {
-                    match decl {
-                        Decl::VarDecl { name, val, .. } | Decl::DefDecl { name, val, .. } => {
-                            if let Err(e) = self.resolve_expr(val, &update_env, 0) {
-                                self.current_context = prev_context;
-                                return Err(e);
-                            }
-                            let name = *name;
-                            update_env.bind(name, Binding::Value);
-                            if let Some(svc_decls) = self.local_services.get_mut(&service_name) {
-                                svc_decls.push(ServiceDecl {
-                                    name,
-                                    table_fields: None,
-                                });
-                            }
-                        }
-                        Decl::TableDecl { name, fields } => {
-                            update_env.bind(*name, Binding::Row(fields.clone()));
+                    if let Decl::VarDecl { val, .. } | Decl::DefDecl { val, .. } = decl {
+                        res = self.resolve_expr(val, &update_env, 0);
+                        if res.is_err() {
+                            break;
                         }
                     }
+                    let member = service_decl(decl);
+                    bind_member(&mut update_env, &member);
+                    self.encountered
+                        .entry(service_name)
+                        .or_default()
+                        .push(member);
                 }
                 self.current_context = prev_context;
-                Ok(())
+                self.updating = prev_updating;
+                res
             }
             Stmt::Connect { path: _, addr: _ } => Ok(()),
             Stmt::Import {
@@ -460,18 +504,12 @@ impl Resolver {
             ActionStmt::Do(expr) => self.resolve_expr(expr, env, depth + 1),
             ActionStmt::Assert(expr, _text) => self.resolve_expr(expr, env, depth + 1),
             ActionStmt::Assign { name, expr } => {
-                if env.find(*name).is_none() {
-                    let is_local_member = self
-                        .current_context
-                        .is_some_and(|ctx| self.declares(ctx, *name));
-
-                    if !is_local_member {
-                        return Err(Error::UnknownIdentifier {
-                            name: *name,
-                            expected: ExpectedSort::Variable,
-                            context_name: self.current_context,
-                        });
-                    }
+                if env.find(*name).is_none() && !self.is_local_member(*name) {
+                    return Err(Error::UnknownIdentifier {
+                        name: *name,
+                        expected: ExpectedSort::Variable,
+                        context_name: self.current_context,
+                    });
                 }
                 self.resolve_expr(expr, env, depth + 1)
             }
@@ -531,15 +569,7 @@ impl Resolver {
                 Ok(())
             }
             Expr::Variable { name } => {
-                if env.find(*name).is_none() {
-                    let is_local_member = self
-                        .current_context
-                        .is_some_and(|ctx| self.declares(ctx, *name));
-
-                    if is_local_member {
-                        return Ok(());
-                    }
-
+                if env.find(*name).is_none() && !self.is_local_member(*name) {
                     return Err(Error::UnknownIdentifier {
                         name: *name,
                         expected: ExpectedSort::Variable,
@@ -697,7 +727,7 @@ impl Resolver {
     }
 
     fn service_access(&self, service: Symbol, member: Symbol) -> Result<Expr, Error> {
-        if let Some(decls) = self.local_services.get(&service) {
+        if let Some(decls) = self.visible(service) {
             if !decls.iter().any(|decl| decl.name == member) {
                 return Err(Error::UnknownIdentifier {
                     name: member,
@@ -779,9 +809,26 @@ impl Resolver {
 /// Returns:
 ///     `Result<(), Error>`: Ok if all symbols are bound correctly
 pub fn resolve(stmts: &mut [Stmt]) -> Result<(), Error> {
+    resolve_in(&[], [], stmts)
+}
+
+/// Resolve `stmts` where the services and imports of `program`, the
+/// declarations already installed, are in scope, and `bound` around them,
+/// shadowing them as lexical bindings do: a REPL statement, or the updates of
+/// one code update
+pub fn resolve_in(
+    program: &[Stmt],
+    bound: impl IntoIterator<Item = (Symbol, Binding)>,
+    stmts: &mut [Stmt],
+) -> Result<(), Error> {
     let mut resolver = Resolver::new();
     let mut root_env = Env::new(None);
-    resolver.resolve_program(stmts, &mut root_env)
+    resolver.declare(program, &mut root_env);
+    let mut env = Env::new(Some(&root_env));
+    for (name, binding) in bound {
+        env.bind(name, binding);
+    }
+    resolver.resolve_program(stmts, &mut env)
 }
 
 #[cfg(test)]

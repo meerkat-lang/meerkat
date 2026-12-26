@@ -559,10 +559,14 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         Expr::Html(_) => "<html>".to_string(),
         Expr::Tuple { val } => {
             let elems: Vec<String> = val.iter().map(|e| format_expr(e, interner)).collect();
-            format!("({})", elems.join(", "))
+            format!("{{{}}}", elems.join(", "))
         }
         Expr::KeyVal { name, value } => {
-            format!("{}: {}", interner.get(*name), format_expr(value, interner))
+            format!(
+                "{}: {}",
+                interner.get(*name),
+                format_field_value(value, interner)
+            )
         }
         Expr::Variable { name } => interner.get(*name).to_string(),
         Expr::Unop { op, expr } => {
@@ -603,7 +607,11 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         }
         Expr::Call { func, args } => {
             let arg_strs: Vec<String> = args.iter().map(|a| format_expr(a, interner)).collect();
-            format!("{}({})", format_expr(func, interner), arg_strs.join(", "))
+            format!(
+                "{}({})",
+                format_postfix_receiver(func, interner),
+                arg_strs.join(", ")
+            )
         }
         Expr::Action(stmts) => {
             let stmts_str: Vec<String> = stmts
@@ -626,18 +634,14 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         ),
         Expr::FieldAccess { record, field } => format!(
             "{}.{}",
-            format_operator_operand(record, interner),
+            format_postfix_receiver(record, interner),
             interner.get(*field)
         ),
         Expr::Table { records, .. } => {
             let records_str: Vec<String> = records
                 .iter()
                 .map(|r| match r {
-                    Expr::Tuple { val } => {
-                        let entries: Vec<String> =
-                            val.iter().map(|e| format_expr(e, interner)).collect();
-                        format!("{{{}}}", entries.join(", "))
-                    }
+                    Expr::Tuple { .. } => format_expr(r, interner),
                     other => format!("{{{}}}", format_expr(other, interner)),
                 })
                 .collect();
@@ -686,6 +690,30 @@ fn format_operator_operand(expr: &Expr, interner: &Interner) -> String {
         format!("({source})")
     } else {
         source
+    }
+}
+
+fn format_field_value(expr: &Expr, interner: &Interner) -> String {
+    // The parser currently gives `name: value` unary precedence, so a value
+    // that binds more loosely keeps its grouping until that changes:
+    // `{xs: (0..n)}` must not become `{(xs: 0)..n}`.
+    if matches!(
+        expr,
+        Expr::Range { .. } | Expr::Map { .. } | Expr::Fold { .. } | Expr::Func { .. }
+    ) {
+        format!("({})", format_expr(expr, interner))
+    } else {
+        format_operator_operand(expr, interner)
+    }
+}
+
+fn format_postfix_receiver(expr: &Expr, interner: &Interner) -> String {
+    // Calls and field access bind tighter than unary operators. Only these
+    // receivers need extra grouping; ordinary arithmetic keeps its spelling.
+    if matches!(expr, Expr::Unop { .. }) {
+        format!("({})", format_expr(expr, interner))
+    } else {
+        format_operator_operand(expr, interner)
     }
 }
 
@@ -846,7 +874,7 @@ mod tests {
     #[test]
     fn flat_operator_source_keeps_its_spelling() {
         let mut interner = Interner::new();
-        for source in ["a + b", "a - b", "a && b", "!a", "-a"] {
+        for source in ["a + b", "a - b", "a && b", "!a", "-a", "a + -b", "--a"] {
             let expression = parse_formatted_expression(source, &mut interner);
             assert_eq!(format_expr(&expression, &interner), source);
         }
@@ -863,6 +891,56 @@ mod tests {
         ] {
             let expression = parse_formatted_expression(source, &mut interner);
             assert_eq!(format_expr(&expression, &interner), source);
+        }
+    }
+
+    #[test]
+    fn records_and_field_receivers_keep_their_tree_after_source_round_trip() {
+        let mut interner = Interner::new();
+        for source in [
+            "{}",
+            "{1, 2}",
+            "{f: 1}",
+            "{f: 1, g: 2}",
+            "{f: 1}.f",
+            "{f: 1, g: 2}.f",
+            "{f: (1 + 2)}.f",
+            "{f: (if b then 1 else 2)}.f",
+            "{xs: (0..n)}.xs",
+            "{ys: (map (row in t where true) (row.a))}.ys",
+            "{r: {f: 1}}.r.f",
+            "(if true then {f: 1} else {f: 2}).f",
+            "(-a).f",
+            "(!a).f",
+            "s.r.f",
+            "f(1).g",
+        ] {
+            let expected = parse_formatted_expression(source, &mut interner);
+            let rendered = format_expr(&expected, &interner);
+            assert_eq!(
+                parse_formatted_expression(&rendered, &mut interner),
+                expected,
+                "{source} -> {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_receivers_keep_their_tree_after_source_round_trip() {
+        let mut interner = Interner::new();
+        for source in [
+            "(if b then f else g)(1)",
+            "(-f)(1)",
+            "(f + g)(1)",
+            "f(1)(2)",
+        ] {
+            let expected = parse_formatted_expression(source, &mut interner);
+            let rendered = format_expr(&expected, &interner);
+            assert_eq!(
+                parse_formatted_expression(&rendered, &mut interner),
+                expected,
+                "{source} -> {rendered}"
+            );
         }
     }
 

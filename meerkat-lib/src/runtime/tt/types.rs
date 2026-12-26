@@ -3,7 +3,7 @@
 //! This module defines the core type representation structures used during parsing,
 //! type checking, and translation of type annotations
 
-use crate::runtime::interner::Symbol;
+use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::Env;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -276,6 +276,16 @@ pub struct Param {
     pub ty: Option<Type>,
 }
 
+impl Param {
+    /// Format this parameter with its source identifier resolved by `interner`.
+    pub fn format_with_interner(&self, interner: &Interner) -> String {
+        match &self.ty {
+            Some(ty) => format!("{}: {}", interner.get(self.name), ty),
+            None => interner.get(self.name).to_string(),
+        }
+    }
+}
+
 /// Implement the `Display` trait for the `Type` type
 ///
 /// Provides a human-readable string representation of a type
@@ -319,26 +329,6 @@ impl std::fmt::Display for Type {
                 _ => write!(f, "{} list", t),
             },
             Type::UnresolvedService(s) => write!(f, "unresolved_service({:?})", s),
-        }
-    }
-}
-
-/// Implement the `Display` trait for the `Param` type
-///
-/// Provides a human-readable string representation of a parameter
-impl std::fmt::Display for Param {
-    /// Format the parameter for display
-    ///
-    /// Args:
-    ///     `f` (`&mut std::fmt::Formatter<'_>`): The formatter target
-    ///
-    /// Returns:
-    ///     `std::fmt::Result`: The result of the formatting operation
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(ty) = &self.ty {
-            write!(f, "{:?}: {}", self.name, ty)
-        } else {
-            write!(f, "{:?}", self.name)
         }
     }
 }

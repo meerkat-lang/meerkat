@@ -423,11 +423,22 @@ impl Display for Value {
 }
 
 /// Display adapter that pairs a runtime [`Value`] with an [`Interner`] so
-/// record field names (and nested closure environment keys) resolve to their
-/// source identifiers instead of `Symbol(n)`.
+/// record field names, closure parameter names, and nested closure environment
+/// keys resolve to source identifiers instead of `Symbol(n)`.
 pub struct ValueDisplay<'a> {
     value: &'a Value,
     interner: &'a Interner,
+}
+
+fn format_param(param: &Param, interner: Option<&Interner>) -> String {
+    if let Some(interner) = interner {
+        return param.format_with_interner(interner);
+    }
+
+    match &param.ty {
+        Some(ty) => format!("{:?}: {}", param.name, ty),
+        None => format!("{:?}", param.name),
+    }
 }
 
 impl Value {
@@ -466,7 +477,10 @@ fn format_value(
             return_ty,
             ..
         } => {
-            let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+            let params_str: Vec<String> = params
+                .iter()
+                .map(|param| format_param(param, interner))
+                .collect();
             let env_str = format_env_entries(env, interner);
             if let Some(ref ty) = return_ty {
                 write!(
@@ -557,7 +571,10 @@ impl Display for Expr {
                 body,
                 return_ty,
             } => {
-                let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+                let params_str: Vec<String> = params
+                    .iter()
+                    .map(|param| format_param(param, None))
+                    .collect();
                 if let Some(ref ty) = return_ty {
                     write!(f, "fn({}) -> {}[{}]", params_str.join(","), ty, body)
                 } else {
@@ -861,6 +878,31 @@ mod tests {
         assert_eq!(
             list.to_string(),
             format!("[{{{:?}: 1, {:?}: \"fix lamp\"}}]", id, title)
+        );
+    }
+
+    #[test]
+    fn value_display_resolves_closure_parameter_names() {
+        let mut interner = Interner::new();
+        let param_name = interner.insert("input");
+        let service_name = interner.insert("fixture");
+        let closure = Value::Closure {
+            params: vec![Param {
+                name: param_name,
+                ty: Some(Type::Int),
+            }],
+            body: Box::new(Expr::Variable { name: param_name }),
+            env: Vec::new(),
+            service_name,
+            return_ty: None,
+        };
+
+        assert!(
+            closure
+                .display(&interner)
+                .to_string()
+                .starts_with("fn(input: int)"),
+            "closure display should resolve parameter symbols through the interner"
         );
     }
 }

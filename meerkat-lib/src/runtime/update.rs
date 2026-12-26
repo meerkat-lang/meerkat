@@ -589,7 +589,10 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             body,
             return_ty,
         } => {
-            let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+            let params_str: Vec<String> = params
+                .iter()
+                .map(|param| param.format_with_interner(interner))
+                .collect();
             if let Some(ref ty) = return_ty {
                 format!(
                     "fn({}) -> {}[{}]",
@@ -878,6 +881,14 @@ mod tests {
             let expression = parse_formatted_expression(source, &mut interner);
             assert_eq!(format_expr(&expression, &interner), source);
         }
+    }
+
+    #[test]
+    fn function_source_uses_parameter_names_from_the_interner() {
+        let mut interner = Interner::new();
+        let expression = parse_formatted_expression("fn(input: int) => input", &mut interner);
+
+        assert_eq!(format_expr(&expression, &interner), "fn(input: int)[input]");
     }
 
     #[test]

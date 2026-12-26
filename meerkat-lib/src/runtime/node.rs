@@ -507,8 +507,10 @@ impl Node {
     /// This stays separate from `unified_ast`: it is what marks a service as
     /// locally declared. With no `update` or `atomic`, it is the tail of
     /// `unified_ast` after `static_checks`. With them, that tail no longer
-    /// lines up, so this is the resolved services and tests and the update
-    /// statements as parsed.
+    /// lines up. The services are the resolved declarations from before any
+    /// update, because startup runs the updates itself. The tests are resolved
+    /// against the program after the updates. The update statements keep their
+    /// original positions, as parsed.
     pub fn resolved_local_program(&self) -> Vec<Stmt> {
         match &self.resolved_local {
             Some(prog) => prog.clone(),
@@ -864,23 +866,17 @@ mod tests {
     use super::*;
     use crate::ast::{ActionStmt, BinOp, Decl, Expr, Value};
     use crate::runtime::parser::parse_string;
+    use crate::runtime::testing::TestNode;
     use crate::runtime::tt::Type;
-    use crate::runtime::Manager;
 
     /// Start `source` the way the CLI does: static checks, then the program
     /// those checks resolved.
-    async fn started(source: &str) -> Manager {
-        let mut node = Node::new();
-        node.unified_ast = parse_string(source, &mut node.interner).expect("source parses");
-        node.static_checks().expect("static checks");
-        let local = node.resolved_local_program();
-        node.on_manager_startup(true, None, HashMap::new(), &local)
-            .await
-            .expect("startup")
+    async fn started(source: &str) -> TestNode {
+        TestNode::new(source).await
     }
 
     /// Start `main` with `helper` as a locally resolved import.
-    async fn started_with_import(helper: &str, main: &str) -> (Manager, Vec<Stmt>) {
+    async fn started_with_import(helper: &str, main: &str) -> (TestNode, Vec<Stmt>) {
         let mut node = Node::new();
         let helper_stmts = parse_string(helper, &mut node.interner).expect("helper parses");
         let main_stmts = parse_string(main, &mut node.interner).expect("main parses");
@@ -888,19 +884,18 @@ mod tests {
         node.set_unified_ast(&main_stmts, helper_stmts);
         node.static_checks().expect("static checks");
         let local = node.resolved_local_program();
-        let manager = node
-            .on_manager_startup(true, None, HashMap::new(), &local)
+        let runtime = node
+            .on_runtime_startup(true, None, HashMap::new(), &local)
             .await
             .expect("startup");
-        (manager, local)
+        (TestNode::from_runtime(runtime), local)
     }
 
-    fn stored_int(manager: &mut Manager, service: &str, member: &str) -> i32 {
-        let service = manager.interner.insert(service);
-        let member = manager.interner.insert(member);
-        match manager.services[&service].vars[&member].value {
+    fn stored_int(node: &mut TestNode, service: &str, member: &str) -> i32 {
+        let [service, member] = node.syms([service, member]);
+        match node.stored_value(service, member) {
             Value::Int { val } => val,
-            ref other => panic!("expected an int, got {other:?}"),
+            other => panic!("expected an int, got {other:?}"),
         }
     }
 
@@ -1069,6 +1064,22 @@ mod tests {
         assert_eq!(stored_int(&mut manager, "helper", "total"), 1);
         assert_eq!(stored_int(&mut manager, "helper", "y"), 11);
         assert_eq!(stored_int(&mut manager, "helper", "x"), 5);
+        assert_eq!(stored_int(&mut manager, "app", "n"), 1);
+    }
+
+    /// An imported service is resolved before any update runs: here the
+    /// importing service's initializer calls into the import, which reads a
+    /// record, before the update in the importing file is applied.
+    #[tokio::test]
+    async fn startup_resolves_an_import_before_any_update_runs() {
+        let helper = "service helper {
+                var r = {a: 1};
+                pub def read = fn () => r.a;
+             }";
+        let main = "import helper
+             service app { var n = helper.read(); }
+             update app { var marker = 0; }";
+        let (mut manager, _) = started_with_import(helper, main).await;
         assert_eq!(stored_int(&mut manager, "app", "n"), 1);
     }
 

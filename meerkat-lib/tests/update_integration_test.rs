@@ -17,7 +17,7 @@ use meerkat_lib::runtime::{
     parser::parse_string,
     testing::{listening, TestNode},
     txn::{TxnId, VarLock},
-    update::Transaction,
+    update::{format_update_source, Transaction},
     Interner, Manager, Node, Symbol,
 };
 use std::collections::HashMap;
@@ -56,6 +56,48 @@ async fn setup_test_node() -> TestNode {
 async fn update_service_code(node: &mut TestNode, code: &str) -> Result<(), EvalError> {
     let ast = node.with(|m| parse_string(code, &mut m.interner).unwrap());
     node.poll_update(Transaction::new(ast)).await
+}
+
+#[tokio::test]
+async fn serialized_record_field_updates_preserve_their_results() {
+    for expression in [
+        "{f: 1}.f",
+        "{f: 1, g: 2}.f",
+        "{r: {f: 1}}.r.f",
+        "(if true then {f: 1} else {f: 2}).f",
+        "s.r.f",
+        "s.mk(1).f",
+    ] {
+        let initial = "service s { var r = {f: 1}; def mk = fn(n: int) => {f: n}; }";
+        let source = format!("update s {{ def result: int = {expression}; }}");
+        let mut local = TestNode::new(initial).await;
+        update_service_code(&mut local, &source).await.unwrap();
+        let [service, result] = local.syms(["s", "result"]);
+        assert_eq!(local.stored_value(service, result), Value::Int { val: 1 });
+
+        // Forwarded code updates use source text, so exercise the formatter,
+        // receiver's parser, and update transaction together.
+        let mut interner = Interner::new();
+        let original = parse_string(&source, &mut interner).unwrap();
+        let Stmt::Update {
+            service_name,
+            decls,
+        } = &original[0]
+        else {
+            panic!("expected an update");
+        };
+        let payload = format_update_source(*service_name, decls, &interner);
+        let mut receiver = TestNode::new(initial).await;
+        update_service_code(&mut receiver, &payload)
+            .await
+            .unwrap_or_else(|err| panic!("{source} -> {payload}: {err}"));
+        let [service, result] = receiver.syms(["s", "result"]);
+        assert_eq!(
+            receiver.stored_value(service, result),
+            Value::Int { val: 1 },
+            "{source} -> {payload}"
+        );
+    }
 }
 
 /// Verify Step 1: Malformed update syntax is rejected during parsing

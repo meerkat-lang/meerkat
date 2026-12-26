@@ -559,7 +559,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         Expr::Html(_) => "<html>".to_string(),
         Expr::Tuple { val } => {
             let elems: Vec<String> = val.iter().map(|e| format_expr(e, interner)).collect();
-            format!("({})", elems.join(", "))
+            format!("{{{}}}", elems.join(", "))
         }
         Expr::KeyVal { name, value } => {
             format!("{}: {}", interner.get(*name), format_expr(value, interner))
@@ -633,11 +633,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             let records_str: Vec<String> = records
                 .iter()
                 .map(|r| match r {
-                    Expr::Tuple { val } => {
-                        let entries: Vec<String> =
-                            val.iter().map(|e| format_expr(e, interner)).collect();
-                        format!("{{{}}}", entries.join(", "))
-                    }
+                    Expr::Tuple { .. } => format_expr(r, interner),
                     other => format!("{{{}}}", format_expr(other, interner)),
                 })
                 .collect();
@@ -681,8 +677,12 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
 
 fn format_operator_operand(expr: &Expr, interner: &Interner) -> String {
     let source = format_expr(expr, interner);
-    // Preserve the tree when a nested binary operation or `if` is parsed again.
-    if matches!(expr, Expr::Binop { .. } | Expr::If { .. }) {
+    // Preserve grouping for nested operators, `if`, and field receivers:
+    // `(-a).f` must not become `-a.f`.
+    if matches!(
+        expr,
+        Expr::Unop { .. } | Expr::Binop { .. } | Expr::If { .. }
+    ) {
         format!("({source})")
     } else {
         source
@@ -863,6 +863,33 @@ mod tests {
         ] {
             let expression = parse_formatted_expression(source, &mut interner);
             assert_eq!(format_expr(&expression, &interner), source);
+        }
+    }
+
+    #[test]
+    fn records_and_field_receivers_keep_their_tree_after_source_round_trip() {
+        let mut interner = Interner::new();
+        for source in [
+            "{}",
+            "{1, 2}",
+            "{f: 1}",
+            "{f: 1, g: 2}",
+            "{f: 1}.f",
+            "{f: 1, g: 2}.f",
+            "{r: {f: 1}}.r.f",
+            "(if true then {f: 1} else {f: 2}).f",
+            "(-a).f",
+            "(!a).f",
+            "s.r.f",
+            "f(1).g",
+        ] {
+            let expected = parse_formatted_expression(source, &mut interner);
+            let rendered = format_expr(&expected, &interner);
+            assert_eq!(
+                parse_formatted_expression(&rendered, &mut interner),
+                expected,
+                "{source} -> {rendered}"
+            );
         }
     }
 

@@ -1034,13 +1034,11 @@ pub fn encode_expr(expr: &Expr, interner: &Interner) -> Result<NetExpr> {
                 member_name: member_str.to_string(),
             })
         }
-        Expr::FieldAccess { var, field } => {
-            let var_str = interner.get(*var);
+        Expr::FieldAccess { record, field } => {
             let field_str = interner.get(*field);
-            validate_identifier(var_str)?;
             validate_identifier(field_str)?;
             Ok(NetExpr::FieldAccess {
-                var: var_str.to_string(),
+                record: Box::new(encode_expr(record, interner)?),
                 field: field_str.to_string(),
             })
         }
@@ -1264,11 +1262,10 @@ pub fn decode_expr(expr: NetExpr, interner: &mut Interner) -> Result<Expr> {
             start: Box::new(decode_expr(*start, interner)?),
             end: Box::new(decode_expr(*end, interner)?),
         }),
-        NetExpr::FieldAccess { var, field } => {
-            validate_identifier(&var)?;
+        NetExpr::FieldAccess { record, field } => {
             validate_identifier(&field)?;
             Ok(Expr::FieldAccess {
-                var: interner.insert(&var),
+                record: Box::new(decode_expr(*record, interner)?),
                 field: interner.insert(&field),
             })
         }
@@ -1717,7 +1714,7 @@ mod tests {
     }
 
     /// Verify round-trip encoding and decoding for Func,
-    /// Call, Action, and MemberAccess expressions
+    /// Call, Action, MemberAccess, and FieldAccess expressions
     #[test]
     fn test_expr_codec_exhaustive_2() {
         let run_expr_test = |expr: &Expr, interner_orig: &Interner| {
@@ -1779,6 +1776,17 @@ mod tests {
             val: Value::Int { val: 11 },
         })]);
         run_expr_test(&action_expr, &interner);
+
+        // 5. FieldAccess
+        let mut interner = Interner::new();
+        let service = interner.insert("srv");
+        let member = interner.insert("mem");
+        let field = interner.insert("f");
+        let field_expr = Expr::FieldAccess {
+            record: Box::new(Expr::ServiceAccess { service, member }),
+            field,
+        };
+        run_expr_test(&field_expr, &interner);
     }
 
     /// Verify round-trip encoding and decoding for Table and Fold

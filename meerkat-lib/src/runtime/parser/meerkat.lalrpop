@@ -247,7 +247,11 @@ SubExpr: Expr = {
     <expr:SubExpr> "(" <args:Args> ")" =>
         Expr::Call { func: Box::new(expr), args },
 
-    <s:Ident> "." <m:Ident> => Expr::MemberAccess { service_name: s, member_name: m },
+    // A plain name may be a service, so name resolution decides what it is.
+    <e:SubExpr> "." <m:Ident> => match e {
+        Expr::Variable { name } => Expr::MemberAccess { service_name: name, member_name: m },
+        record => Expr::FieldAccess { record: Box::new(record), field: m },
+    },
 
     "action" "{" <stmts: ActionStmts> "}" => Expr::Action(stmts),
 

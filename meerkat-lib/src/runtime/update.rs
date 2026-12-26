@@ -616,10 +616,6 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             service_name,
             member_name,
         }
-        | Expr::FieldAccess {
-            var: service_name,
-            field: member_name,
-        }
         | Expr::ServiceAccess {
             service: service_name,
             member: member_name,
@@ -627,6 +623,11 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             "{}.{}",
             interner.get(*service_name),
             interner.get(*member_name)
+        ),
+        Expr::FieldAccess { record, field } => format!(
+            "{}.{}",
+            format_operator_operand(record, interner),
+            interner.get(*field)
         ),
         Expr::Table { records, .. } => {
             let records_str: Vec<String> = records
@@ -680,8 +681,8 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
 
 fn format_operator_operand(expr: &Expr, interner: &Interner) -> String {
     let source = format_expr(expr, interner);
-    // Preserve the tree when a nested binary operation is parsed again.
-    if matches!(expr, Expr::Binop { .. }) {
+    // Preserve the tree when a nested binary operation or `if` is parsed again.
+    if matches!(expr, Expr::Binop { .. } | Expr::If { .. }) {
         format!("({source})")
     } else {
         source
@@ -846,6 +847,20 @@ mod tests {
     fn flat_operator_source_keeps_its_spelling() {
         let mut interner = Interner::new();
         for source in ["a + b", "a - b", "a && b", "!a", "-a"] {
+            let expression = parse_formatted_expression(source, &mut interner);
+            assert_eq!(format_expr(&expression, &interner), source);
+        }
+    }
+
+    #[test]
+    fn record_and_if_operands_keep_their_spelling() {
+        let mut interner = Interner::new();
+        for source in [
+            "s.r.f",
+            "f(1).g",
+            "(if c then r else s).f",
+            "(if c then a else b) + d",
+        ] {
             let expression = parse_formatted_expression(source, &mut interner);
             assert_eq!(format_expr(&expression, &interner), source);
         }

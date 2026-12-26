@@ -283,13 +283,6 @@ impl<'a> Effects<'a> {
                 service: service_name,
                 member: member_name,
             } => self.read((service_name, member_name), reads)?,
-            // A field read depends on the record. A row variable is a local.
-            Expr::FieldAccess { var, .. } => {
-                match locals.iter().rev().find(|(local, _)| local == var) {
-                    Some((_, functions)) => functions.clone(),
-                    None => self.read((service, *var), reads)?,
-                }
-            }
             Expr::Map {
                 var,
                 table_name,

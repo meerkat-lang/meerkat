@@ -176,7 +176,7 @@ pub enum NetExpr {
         end: Box<NetExpr>,
     },
     FieldAccess {
-        var: String,
+        record: Box<NetExpr>,
         field: String,
     },
     ServiceAccess {

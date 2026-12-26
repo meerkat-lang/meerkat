@@ -327,14 +327,9 @@ impl<'a> AstPrinter<'a> {
                     self.format_symbol(member_name)
                 );
             }
-            Expr::FieldAccess { var, field } => {
-                let var = *var;
-                let field = *field;
-                println!(
-                    "FieldAccess: {{ var: {}, field: {} }}",
-                    self.format_symbol(var),
-                    self.format_symbol(field)
-                );
+            Expr::FieldAccess { record, field } => {
+                println!("FieldAccess: {{ field: {} }}", self.format_symbol(*field));
+                self.print_expr(record, indent + 1);
             }
             Expr::ServiceAccess { service, member } => {
                 let service = *service;

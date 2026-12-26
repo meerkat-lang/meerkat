@@ -3082,7 +3082,8 @@ impl Manager {
 
     /// Retrieve the network address associated with a remote service symbol
     ///
-    /// Strips the trailing service slug from the registered service URL.
+    /// Strips the trailing service slug from the registered service URL, or from
+    /// `service` itself if it is an identity.
     ///
     /// Args:
     ///     service (Symbol): The remote service symbol to look up
@@ -3091,7 +3092,8 @@ impl Manager {
     ///     Result<Address, EvalError>: The target remote network address
     ///
     /// Raises:
-    ///     EvalError::ServiceNotFound: If the remote service is not registered
+    ///     EvalError::ServiceNotFound: If the remote service is not registered, or
+    ///         the identity has the address of this node
     pub fn remote_addr(&self, service: Symbol) -> Result<Address, EvalError> {
         if self.is_identity(service) {
             let identity = ServiceNetId::new(self.interner.get(service));

@@ -199,8 +199,8 @@ fn row_to_record(row: Value, names: &[Symbol]) -> Result<Vec<(Symbol, Value)>, E
 }
 
 /// The action `@service do expr` runs: `do expr` with home `service`, and the
-/// locals `expr` names. Wherever `service` is, both name every service by its
-/// identity, and a member is written with its service
+/// locals `expr` names. Wherever `service` is, `expr` and the functions among
+/// those locals name every service by its identity
 fn located_action(
     service: Symbol,
     expr: &Expr,

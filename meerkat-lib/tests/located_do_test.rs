@@ -34,6 +34,8 @@ member | @b do (if a.x == 7 T); | ok 7 1 0
 def | @b do (if a.y == 8 T); | ok 7 1 0
 member after a write | do a.bump; @b do (if a.x == 8 T); | ok 8 1 0
 def after a write | do a.bump; @b do (if a.y == 9 T); | ok 8 1 0
+branches that name other services | @b do (if a.x == 7 then c.inc else a.bump); @b do (if a.x == 0 then a.bump else c.inc); | ok 7 0 2
+member in a list and in a loop | @b do action { for n in [a.x] { do (if n == a.x T); } }; | ok 7 1 0
 local, latest binding | let n = 1; let n = 3; @b do (if n == 3 T); | ok 7 1 0
 local named like a member of both | let x = 9; @b do (if x == 9 T); | ok 7 1 0
 field of a local, service of that name | let r = {f: 1}; @b do (if r.f == 1 T); | ok 7 1 0
@@ -57,8 +59,12 @@ function in a record | let r = {g: a.f}; @b do action { let g = r.g; do (if g(1)
 function in a function | let g = fn (n: int) => n + a.x; let h = fn (n: int) => g(n); @b do (if h(1) == 8 T); | ok 7 1 0
 field of a local in a function, service of that name | let r = {f: 1}; let g = fn (n: int) => r.f + n; @b do (if g(1) == 2 T); | ok 7 1 0
 function over a table, its row named like a service | do a.fill; let g = fn (k: int) => map (r in u where r.f == k) (r.f); @b do action { for v in g(1) { do b.inc; } }; | ok 7 1 0
+function that folds a table, naming services | do a.fill; let g = fn (k: int) => fold(u.f, fn (p: int, v: int) => p + v + a.x, a.x + k); @b do (if g(0) == 15 T); | ok 7 1 0
+function that maps a table, naming services | do a.fill; let g = fn (k: int) => map (w in u where w.f + a.x == k) (w.f + a.x); @b do action { for v in g(8) { do (if v == 8 T); } }; | ok 7 1 0
+function that makes actions from a table, its row used at a third node | do a.fill; let g = fn (k: int) => map (w in u where w.f == k) (action { @c do (if w.f == 1 then c.inc else c.dec); }); @b do action { for act in g(1) { do act; } }; | ok 7 0 1
 function with a local that hides a page | let p = (<p>hi</p>); let p = 1; let g = fn (n: int) => n + p; @b do (if g(1) == 2 T); | ok 7 1 0
 function that writes its own service | let g = fn () => action { x = 42; }; @b do g(); | ok 42 0 0
+function that writes a function, naming a service | let g = fn () => action { fs = {f: (fn (n: int) => n + r.f)}; }; @b do g(); do b.put(fs.f); @b do (if b.kept(1) == 3 T); | ok 7 1 0
 function that names services | let pick = fn (k: int) => if k == 1 T; @b do pick(1); | ok 7 1 0
 function in a record member, handed on | @b do b.put(a.fs.f); do (if b.kept(1) == 8 T); | ok 7 1 0
 local named like a member of the target | let hits = 4; @b do action { assert(hits == 4); do b.inc; }; | ok 7 1 0
@@ -411,6 +417,12 @@ async fn refused_before_it_runs() {
             ("@b do nosuch.inc;", "nosuch"),
             ("@b do (if x == 7 then b.inc else b.dec);", "'x'"),
             ("@b do (if a == 1 then b.inc else b.dec);", "'a'"),
+            ("@b do action { x; };", "'x'"),
+            (
+                "@b do action { do (if x == 7 then b.inc else b.dec); let x = 7; };",
+                "'x'",
+            ),
+            ("@b do action { let p = (<p>{x}</p>); };", "'x'"),
             ("@b do action { let n = fold(u.f, b.step, 0); };", "'u'"),
             (
                 "@b do action { for v in map (r in u where true) (1) {} };",
@@ -444,6 +456,7 @@ async fn refused_before_it_runs() {
 #[tokio::test]
 async fn a_bare_name_in_the_operand_is_a_local() {
     let table = [
+        ("@nosuch do b.inc;", Some("'nosuch'")),
         ("@b do (if x == 7 T);", Some("'x'")),
         ("@b do (if rec.f.g == 3 T);", Some("'rec'")),
         (
@@ -614,7 +627,7 @@ async fn a_def_over_an_unknown_service_is_refused() {
 
 #[tokio::test]
 async fn typed_at_the_repl() {
-    let typed = "let h = fn (n: int) => n + 1; let r = {f: 1};
+    let typed = "let n = 1; let h = fn (k: int) => k + n; let r = {f: 1};
         @b do (if h(r.f) == 2 then b.inc else b.dec);
         let m = fn () => action { do b.inc; }; @b do m();";
     for apart in [false, true] {

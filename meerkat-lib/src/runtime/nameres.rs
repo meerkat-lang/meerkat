@@ -145,19 +145,24 @@ fn bind_member(env: &mut Env<'_, Binding>, decl: &ServiceDecl) {
 /// static analysis pass, ensuring that lexical lookup rules are
 /// enforced cleanly without rigid ordering constraints.
 pub struct Resolver {
-    /// Every member of each service, including those its updates declare.
-    /// Function and action bodies may read any of them
+    /// The members of each service, in order: those it declares, then each
+    /// update declaration resolved so far
     local_services: HashMap<Symbol, Vec<ServiceDecl>>,
-    /// The members of each updated service as its updates are resolved, in
-    /// order: those installed, then each declaration resolved so far. Its own
-    /// declarations see only these
-    encountered: HashMap<Symbol, Vec<ServiceDecl>>,
+    /// The members of each service the updates being resolved change, once
+    /// they all apply: what code that runs after every var initializer sees
+    transaction: HashMap<Symbol, Vec<ServiceDecl>>,
     current_context: Option<Symbol>,
     /// Set while resolving a function or action body. A table used there may
     /// be declared later in the service; an eager use may not.
     deferred: bool,
-    /// Set while resolving an update's declarations
-    updating: bool,
+    /// The kind of update declaration being resolved, if any
+    step: Option<Step>,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Var,
+    Def,
 }
 
 fn service_decl(decl: &Decl) -> ServiceDecl {
@@ -191,10 +196,10 @@ impl Resolver {
     pub fn new() -> Self {
         let resolver = Self {
             local_services: HashMap::new(),
-            encountered: HashMap::new(),
+            transaction: HashMap::new(),
             current_context: None,
             deferred: false,
-            updating: false,
+            step: None,
         };
         debug_assert!(resolver.current_context.is_none());
         resolver
@@ -205,7 +210,7 @@ impl Resolver {
     /// forward-reference fallback inside a function or action.
     fn declared_table(&self, table_name: Symbol) -> Option<Vec<Field>> {
         let svc = self.current_context?;
-        self.local_services.get(&svc)?.iter().find_map(|decl| {
+        self.visible(svc)?.iter().find_map(|decl| {
             if decl.name == table_name {
                 decl.table_fields.clone()
             } else {
@@ -232,14 +237,18 @@ impl Resolver {
         }
     }
 
-    /// The members of `service` a reference may name. Outside any function or
-    /// action body, a declaration in an update sees only the members of its
-    /// own service declared before it. Anything else sees all the transaction
-    /// declares: a def that reads another service runs at commit, after every
-    /// var initializer
+    /// The members of `service` a reference may name: those declared before
+    /// it, in source order. In an update, code that runs after every var
+    /// initializer sees all the transaction declares: a function or action
+    /// body, or a def reading another service, which is computed at commit
     fn visible(&self, service: Symbol) -> Option<&Vec<ServiceDecl>> {
-        (self.updating && !self.deferred && self.current_context == Some(service))
-            .then(|| self.encountered.get(&service))
+        let after_vars = match self.step {
+            Some(Step::Var) => self.deferred,
+            Some(Step::Def) => self.deferred || self.current_context != Some(service),
+            None => false,
+        };
+        after_vars
+            .then(|| self.transaction.get(&service))
             .flatten()
             .or_else(|| self.local_services.get(&service))
     }
@@ -266,6 +275,7 @@ impl Resolver {
         env: &mut Env<'_, Binding>,
     ) -> Result<(), Error> {
         self.declare(stmts, env);
+        self.inventory(stmts);
         // Pass 2: Resolve all statements sequentially, rewriting `x.f`
         for stmt in stmts.iter_mut() {
             self.resolve_stmt(stmt, env)?;
@@ -275,9 +285,7 @@ impl Resolver {
     }
 
     /// Pass 1: bind top-level services and imports, and record the members
-    /// services declare, including those their updates add. The updates of
-    /// one batch form one transaction, so a function or action body in any
-    /// of them may read a member any of them declares
+    /// services declare
     fn declare(&mut self, stmts: &[Stmt], env: &mut Env<'_, Binding>) {
         for stmt in stmts {
             match stmt {
@@ -288,22 +296,29 @@ impl Resolver {
                 Stmt::Import { service_name, .. } => {
                     env.bind(*service_name, Binding::Service);
                 }
+                _ => {}
+            }
+        }
+    }
+
+    /// Record the members of each service `stmts` update, once all their
+    /// updates apply. The updates of one batch form one transaction
+    fn inventory(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            match stmt {
                 Stmt::Update {
                     service_name,
                     decls,
                 } => {
-                    if let Some(members) = self.local_services.get_mut(service_name) {
-                        self.encountered
+                    if let Some(members) = self.local_services.get(service_name) {
+                        self.transaction
                             .entry(*service_name)
-                            .or_insert_with(|| members.clone());
-                        members.extend(owned_decls(decls));
+                            .or_insert_with(|| members.clone())
+                            .extend(owned_decls(decls));
                     }
                 }
-                Stmt::Atomic { updates } => self.declare(updates, env),
-                Stmt::ActionStmt(_)
-                | Stmt::Connect { .. }
-                | Stmt::Test { .. }
-                | Stmt::Watch { .. } => {}
+                Stmt::Atomic { updates } => self.inventory(updates),
+                _ => {}
             }
         }
     }
@@ -336,7 +351,7 @@ impl Resolver {
                 decls,
             } => {
                 let service_name = *service_name;
-                let Some(prior) = self.encountered.get(&service_name).cloned() else {
+                let Some(prior) = self.local_services.get(&service_name).cloned() else {
                     return Err(Error::UnknownIdentifier {
                         name: service_name,
                         expected: ExpectedSort::Service,
@@ -344,28 +359,32 @@ impl Resolver {
                     });
                 };
                 let prev_context = self.current_context.replace(service_name);
-                let prev_updating = std::mem::replace(&mut self.updating, true);
                 let mut update_env = Env::new(Some(env));
                 for decl in &prior {
                     bind_member(&mut update_env, decl);
                 }
                 let mut res = Ok(());
                 for decl in decls.iter_mut() {
+                    let step = match decl {
+                        Decl::VarDecl { .. } => Step::Var,
+                        _ => Step::Def,
+                    };
                     if let Decl::VarDecl { val, .. } | Decl::DefDecl { val, .. } = decl {
+                        self.step = Some(step);
                         res = self.resolve_expr(val, &update_env, 0);
+                        self.step = None;
                         if res.is_err() {
                             break;
                         }
                     }
                     let member = service_decl(decl);
                     bind_member(&mut update_env, &member);
-                    self.encountered
+                    self.local_services
                         .entry(service_name)
                         .or_default()
                         .push(member);
                 }
                 self.current_context = prev_context;
-                self.updating = prev_updating;
                 res
             }
             Stmt::Connect { path: _, addr: _ } => Ok(()),
@@ -2005,5 +2024,43 @@ mod tests {
         };
         assert!(matches!(expr2.as_ref(), Expr::FieldAccess { .. }));
         assert!(!graphs.cross_deps.contains_key(&xs));
+    }
+
+    fn resolves(source: &str) -> bool {
+        let mut interner = Interner::new();
+        let mut stmts = crate::runtime::parser::parse_string(source, &mut interner).unwrap();
+        resolve(&mut stmts).is_ok()
+    }
+
+    /// A service sees the members its declaration, and those of the services
+    /// it reads, have where it stands: not those a later update adds
+    #[test]
+    fn services_do_not_see_later_update_members() {
+        assert!(!resolves(
+            "service s { var x = y; } update s { var y = 2; }"
+        ));
+        assert!(!resolves(
+            "service s { var x = 1; } service t { var z = s.y; } update s { var y = 2; }"
+        ));
+        assert!(resolves(
+            "service s { var x = 1; } update s { var y = 2; } update s { var z = y; }"
+        ));
+    }
+
+    /// In a code update, a var initializer runs in source order, so reads only
+    /// members declared before it, of any service; a def reading another
+    /// service runs at commit, so reads any member the transaction declares
+    #[test]
+    fn update_steps_see_members_in_source_order() {
+        let services = "service a { var n = 0; } service b { var n = 0; }";
+        assert!(!resolves(&format!(
+            "{services} atomic {{ update a {{ var q = b.z; }} update b {{ var z = 3; }} }}"
+        )));
+        assert!(resolves(&format!(
+            "{services} atomic {{ update a {{ pub def f = b.z; }} update b {{ var z = 3; }} }}"
+        )));
+        assert!(resolves(&format!(
+            "{services} atomic {{ update b {{ var z = 3; }} update a {{ var q = b.z; }} }}"
+        )));
     }
 }

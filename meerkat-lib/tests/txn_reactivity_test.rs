@@ -955,46 +955,36 @@ async fn test_participant_read_of_a_def_locks_its_inputs() {
     });
 }
 
-/// A read inside a recompute that must wait returns `WaitOn` unchanged, so
-/// the participant parks rather than failing, and leaves nothing behind: the
-/// resumed read succeeds without a spurious cycle.
+/// A read inside a recompute that must wait for its lock waits there, with
+/// its computation suspended, and resumes once the younger holder aborts: it
+/// succeeds without a spurious cycle, reading what the abort left.
 #[tokio::test]
-async fn test_wait_inside_a_recompute_parks_and_resumes() {
+async fn test_wait_inside_a_recompute_resumes() {
     let (mut m, _) = setup("service s { var x = 0; pub def y = x + 1; }").await;
-    let [s, x] = m.syms(["s", "x"]);
-    let stmts = action(&mut m, "assert(y == 1);");
+    let s = m.sym("s");
+    let check = action(&mut m, "assert(y == 1);");
+    let write = action(&mut m, "x = 5;");
     let tid = m.with(|m| TxnId::new(m.node_id));
     let younger = TxnId {
-        timestamp: u128::MAX,
-        node_id: 1,
-        iteration: 0,
+        timestamp: tid.timestamp + 1,
+        ..tid.clone()
     };
-    m.with(|m| {
-        m.services
-            .get_mut(&s)
-            .unwrap()
-            .vars
-            .get_mut(&x)
-            .unwrap()
-            .lock = VarLock::WriteLocked(younger)
-    });
-    let err = m
-        .execute_action_participant(s, &stmts, &[], tid.clone())
-        .await
-        .unwrap_err();
-    assert!(matches!(err, EvalError::WaitOn(_)), "got: {err}");
-    m.with(|m| {
-        m.services
-            .get_mut(&s)
-            .unwrap()
-            .vars
-            .get_mut(&x)
-            .unwrap()
-            .lock = VarLock::Unlocked
-    });
-    m.execute_action_participant(s, &stmts, &[], tid)
+    m.execute_action_participant(s, &write, &[], younger.clone())
         .await
         .unwrap();
+    let result = m
+        .run(|mut h| async move {
+            let mut holder = h.fork();
+            let release = async move {
+                tokio::task::yield_now().await;
+                holder.abort_participant(&younger).await;
+            };
+            let (result, ()) =
+                tokio::join!(h.execute_action_participant(s, &check, &[], tid), release);
+            result
+        })
+        .await;
+    result.unwrap();
 }
 
 /// Initialization pairs each def, as a def computed on read is paired, with
@@ -1216,4 +1206,31 @@ async fn test_def_initialized_with_its_reads_propagates_as_its_branch_flips() {
             Value::Int { val: expected }
         );
     }
+}
+
+/// A field of any expression can be read, in resolved services and in
+/// unresolved `@test` statements. A def that reads one follows it after the
+/// commit.
+#[tokio::test]
+async fn chained_field_access_reads_through_services_and_locals() {
+    let (mut m, blocks) = setup(
+        "service a {
+             var r = {f: 1, s: {g: 5}};
+             pub def mk = fn (n: int) => {f: n};
+             pub def set = action { r = {f: 2, s: {g: 6}}; };
+             pub def own = r.s.g;
+         }
+         service b { pub def y = a.r.f + a.r.s.g; pub def z = a.mk(3).f; }
+         @test(b) {
+             assert(y == 6); assert(z == 3); assert(a.own == 5);
+             do a.set;
+             assert(y == 8); assert((a.r).f == 2); assert(a.own == 6);
+             let a = {r: {f: 9}};
+             assert(a.r.f == 9);
+         }",
+    )
+    .await;
+    let [b, y] = m.syms(["b", "y"]);
+    m.execute_test_block(b, &blocks[0].1).await.unwrap();
+    assert_eq!(m.lookup(y, b, None).await.unwrap(), Value::Int { val: 8 });
 }

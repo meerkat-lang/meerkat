@@ -4,19 +4,29 @@ use crate::net::{Address, ServiceNetId};
 use crate::runtime::ast::Value;
 use crate::runtime::interner::Symbol;
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Mutex;
 use web_time::{SystemTime, UNIX_EPOCH};
 
-/// Key identifying a resource in the lock wait queue (service or member)
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum WaitKey {
-    /// Service-level lock resource key
-    Service(ServiceNetId),
-    /// Member-level variable lock resource key
-    Member(ServiceNetId, Symbol),
+/// The one lock a waiting transaction wants, by service and member name.
+/// Granting it re-runs the acquisition
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Want {
+    Read(Symbol, Symbol),
+    /// A write lock, on a member a code update may introduce if `true`
+    Write(Symbol, Symbol, bool),
+    Service(Symbol),
+}
+
+impl Want {
+    /// The service whose lock it is, or whose member's
+    pub fn service(self) -> Symbol {
+        match self {
+            Want::Read(service, _) | Want::Write(service, _, _) | Want::Service(service) => service,
+        }
+    }
 }
 
 /// A globally unique transaction identifier represented by `TxnId`
@@ -343,41 +353,14 @@ pub struct Transaction {
     pub(crate) participant_history: VClock,
     /// The vars the participants wrote, from the same replies
     pub(crate) participant_writes: HashSet<(Symbol, Symbol)>,
-    /// Composed actions already executed under this transaction, keyed by
-    /// their position in this transaction's dispatch order
-    ///
-    /// A participant action that parks is re-run from its first statement, so
-    /// a composed action it completed is reached again. It must not be sent
-    /// again: the other node already ran it under this id and holds its writes
-    /// buffered, where this node cannot roll them back
-    ///
-    /// Scaffolding: once a parked action is suspended and resumed rather than
-    /// re-run (#213), this and `composed_seq` go away
-    pub composed_done: HashMap<u64, ComposedCall>,
-    /// Position the next composed action dispatched under this transaction
-    /// takes. A park rewinds it, so a replayed dispatch lands on the position
-    /// the first attempt recorded
-    pub composed_seq: u64,
-    /// The defs being computed on read, innermost last: a def already here is
-    /// a cycle. Kept per transaction, not on the `Manager`: while one
-    /// transaction awaits a remote read, another may compute the same def
-    pub(crate) computing: Vec<Computing>,
 }
 
-/// A def being computed on read, with the pair each member read returned
-#[derive(Debug)]
+/// The pair each member read returned, in a def an execution is computing
+/// on read. An execution keeps its own, innermost last, so another
+/// execution of the transaction never records into or pops it
+#[derive(Debug, Default)]
 pub(crate) struct Computing {
-    pub(crate) def: (Symbol, Symbol),
     pub(crate) reads: HashMap<(Symbol, Symbol), ReadEntry>,
-}
-
-/// A composed action that completed under a transaction: where it was sent,
-/// and what was sent, so a diverging replay is detected rather than suppressed
-#[derive(Debug, Clone)]
-pub struct ComposedCall {
-    pub target: ServiceNetId,
-    /// Hash of the encoded statements and environment the dispatch shipped
-    pub fingerprint: u64,
 }
 
 impl Transaction {
@@ -393,9 +376,6 @@ impl Transaction {
             participants: HashSet::new(),
             participant_history: VClock::new(),
             participant_writes: HashSet::new(),
-            composed_done: HashMap::new(),
-            composed_seq: 0,
-            computing: Vec::new(),
         }
     }
 }
@@ -410,7 +390,7 @@ pub enum TxnState {
     /// Late `Abort`s do not doom or roll back a committing transaction.
     Committing,
     /// Aborted: doomed while running, or actively forwarding aborts.
-    /// Rejects new lock requests and prevents commit or parking.
+    /// Rejects new lock requests and lock waits, and prevents commit.
     Aborted,
 }
 
@@ -423,10 +403,9 @@ pub struct TxnEntry {
     /// Number of active executions currently operating on this transaction on
     /// this node (including nested `LockRequest`s and abort forwarding).
     active_execs: Rc<Cell<usize>>,
-    /// Locks that a completed lock request found already held and reported
-    /// as granted. A request still waiting may have acquired one of them;
-    /// if it then fails, it must leave them for the transaction's owner.
-    pub(crate) adopted: HashSet<WaitKey>,
+    /// The defs being computed on read under this transaction here, by any
+    /// of its executions (`TxnEntry::compute`)
+    computing: Rc<RefCell<HashSet<(Symbol, Symbol)>>>,
     /// Set before copying the commit recipients. No lock callback may add
     /// reservations or participants after that boundary, even if its owner
     /// is still executing while it waits for commit acknowledgements.
@@ -439,7 +418,7 @@ impl TxnEntry {
             txn,
             state: TxnState::Active,
             active_execs: Rc::default(),
-            adopted: HashSet::new(),
+            computing: Rc::default(),
             participants_frozen: false,
         }
     }
@@ -465,22 +444,18 @@ impl TxnEntry {
                 && self.active_execs() > 0)
     }
 
-    /// Whether an execution is running before commit, or forwarding aborts.
-    /// Read-backs into it are rejected until #213 PR 4c.
-    pub fn is_executing(&self) -> bool {
-        self.active_execs() > 0 && self.state != TxnState::Committing
-    }
-
-    /// Whether a peer's `Abort` can discard it now: nothing executes on it
-    /// and its commit has not started.
-    pub fn can_abort(&self) -> bool {
-        self.active_execs() == 0 && self.state != TxnState::Committing
-    }
-
-    /// Whether a peer's `Commit` can apply it now: nothing executes on it
-    /// and no decision has been made.
-    pub fn can_commit(&self) -> bool {
-        self.active_execs() == 0 && self.state == TxnState::Active
+    /// Mark `def` as being computed under this transaction until the guard
+    /// returned is dropped, or `None` if it is already: reading it again is
+    /// then a cycle, even when the read comes back from another node, as a
+    /// transaction has one sequential chain of executions
+    pub(crate) fn compute(&self, def: (Symbol, Symbol)) -> Option<DefComputation> {
+        self.computing
+            .borrow_mut()
+            .insert(def)
+            .then(|| DefComputation {
+                computing: self.computing.clone(),
+                def,
+            })
     }
 
     pub(crate) fn enter(&self) -> TxnExecution {
@@ -490,6 +465,21 @@ impl TxnEntry {
             active_execs: self.active_execs.clone(),
             nested,
         }
+    }
+}
+
+/// A def being computed under a transaction (`TxnEntry::compute`), until
+/// this is dropped, on every exit including cancellation. It owns no
+/// transaction data and never borrows the manager on drop
+#[must_use = "keep the computation guard alive until the def is computed"]
+pub(crate) struct DefComputation {
+    computing: Rc<RefCell<HashSet<(Symbol, Symbol)>>>,
+    def: (Symbol, Symbol),
+}
+
+impl Drop for DefComputation {
+    fn drop(&mut self) {
+        self.computing.borrow_mut().remove(&self.def);
     }
 }
 

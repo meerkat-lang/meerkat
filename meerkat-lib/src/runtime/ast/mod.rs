@@ -213,9 +213,9 @@ pub enum Expr {
         service_name: Symbol,
         member_name: Symbol,
     },
-    /// Record field. Name resolution rewrites `x.f` into this when `x` is a local.
+    /// Record field. Name resolution rewrites `x.f` into this unless `x` is a service.
     FieldAccess {
-        var: Symbol,
+        record: Box<Expr>,
         field: Symbol,
     },
     /// Service member. Name resolution rewrites `x.f` into this when `x` is a service.
@@ -260,8 +260,8 @@ impl Expr {
             Expr::Literal { .. }
             | Expr::Variable { .. }
             | Expr::MemberAccess { .. }
-            | Expr::FieldAccess { .. }
             | Expr::ServiceAccess { .. } => Vec::new(),
+            Expr::FieldAccess { record, .. } => vec![record],
             Expr::KeyVal { value, .. } => vec![value],
             Expr::Unop { expr, .. } => vec![expr],
             Expr::Binop { expr1, expr2, .. }
@@ -586,14 +586,11 @@ impl Display for Expr {
                 service_name,
                 member_name,
             }
-            | Expr::FieldAccess {
-                var: service_name,
-                field: member_name,
-            }
             | Expr::ServiceAccess {
                 service: service_name,
                 member: member_name,
             } => write!(f, "{:?}.{:?}", service_name, member_name),
+            Expr::FieldAccess { record, field } => write!(f, "{}.{:?}", record, field),
             Expr::Table { records, .. } => {
                 write!(f, "[",)?;
                 for (i, record) in records.iter().enumerate() {

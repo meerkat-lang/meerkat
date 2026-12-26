@@ -2,8 +2,10 @@
 
 import importlib.util
 import os
+import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("demo2_run", os.path.join(_HERE, "run.py"))
@@ -69,6 +71,40 @@ class WaitForDashboardPeerIdTest(unittest.TestCase):
     def test_log_without_listen_line_times_out(self):
         self._write("dashboard_server.log", "Starting server...\n")
         self.assertIsNone(run.wait_for_dashboard_peer_id(set(), timeout=0.5))
+
+class BuildBeforeServerTest(unittest.TestCase):
+    """On a fresh clone, mkn.py's first `cargo run` would compile meerkat while
+    the dashboard's 10 s startup timeout runs (issue #351)."""
+
+    class _MknStarted(Exception):
+        pass
+
+    def test_meerkat_is_built_before_mkn_starts(self):
+        calls = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0)
+
+        def fake_popen(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            if "mkn.py" in cmd[1]:
+                raise self._MknStarted()
+            return mock.MagicMock()
+
+        with mock.patch.object(run.subprocess, "run", fake_run), \
+             mock.patch.object(run.subprocess, "Popen", fake_popen), \
+             mock.patch.object(run, "kill_port"), \
+             mock.patch.object(run.os.path, "exists", return_value=True), \
+             mock.patch.object(run.atexit, "register"), \
+             mock.patch.object(run.signal, "signal"):
+            with self.assertRaises(self._MknStarted):
+                run.main()
+
+        build = ["cargo", "build", "-p", "meerkat"]
+        self.assertIn(build, calls, "cargo build -p meerkat must run before mkn.py starts")
+        mkn_index = next(i for i, c in enumerate(calls) if "mkn.py" in c[1])
+        self.assertLess(calls.index(build), mkn_index, "cargo build -p meerkat must run before mkn.py starts")
 
 
 if __name__ == "__main__":

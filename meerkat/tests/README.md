@@ -1,16 +1,12 @@
-# Tests that work
+# Example fixtures
 
-* test0.meerkat
-* test1.meerkat
-* test_func_update.meerkat
-* All \*.mkt files
+Run the table example from the repository root:
 
-test7 does not work at present (tables were implemented in a previous version but are not working now)
+    cargo run -p meerkat -- --local -f meerkat/tests/test7.meerkat
 
-
-
-
-
+Expected: `@test(test7) passed`. The example adds rows with `insert`, filters
+and projects them with `map`, and checks the sum and product with `fold`.
+The MKN integration suite also runs it.
 # Distributed transaction tests (issue #44)
 
 These exercise transactions that compose actions across services, including
@@ -46,68 +42,29 @@ Expected: @test(s1) passed.
 
 ## Cross-node (two nodes)
 
-Each server prints a line "Service URL: <addr>/<service>" on startup. Copy the
-URL for the service you need and pass it to the client with -i.
+Run the two-node manifest from the repository root:
 
-Note: the dist_s* scenarios below do not run as written. `import s2` asks the
-serving node for `s2.mkt` -- the import path is derived from the service name
-(`Imports::resolve_import`) -- but these fixtures are named dist_s2_server.mkt,
-dist_s2_mid.mkt and dist_s3_server.mkt, so every import fails to resolve
-(`requested file not found: "s2.mkt"`). Making them runnable means naming each
-file after the service it declares, which the two files declaring `s2` cannot
-both do in one directory; the ryow_* scenarios further down follow that
-convention and do run. Until the fixtures are renamed, the equivalent coverage
-lives in `cargo test` (see Unit tests below).
+    cargo build -p meerkat
+    python3 scripts/mkn.py scripts/tests/integration/examples/distributed_two.json
 
-1. Start the s2 server (owns w and the bump action):
-
-    cargo run -- -f meerkat/tests/dist_s2_server.mkt -s -p 9100
-
-2. In another terminal, run the client. s1's action does x = x + 1; do s2.bump;
-   under one transaction:
-
-    cargo run -- -f meerkat/tests/dist_s1_client.mkt -i <s2 Service URL>
-
-   Expected: @test(s1) passed (local write committed).
-
-3. Confirm the remote write committed by reading it back in a fresh transaction:
-
-    cargo run -- -f meerkat/tests/dist_check.mkt -i <s2 Service URL>
-
-   Expected: @test(chk) passed (reads s2.w_val == 15).
-
-dist_abort.mkt is the same composition but with a failing assertion. As of PR
-#201 that assertion no longer aborts the composition: it sits at the `@test`
-level, after `do update_both`, so the composed action -- including the remote
-write to s2 -- commits before the assertion runs and fails. Nothing is left to
-abort, and s2.w stays at 15. To exercise abort and remote lock release, the
-failing assertion has to move *inside* the action, into the same transaction as
-the write.
+MKN starts the `s2` server and passes its service URL to the `s1` client.
+`s1` increments its local value and calls `s2.bump` in the same transaction.
+Expected: `@test(s1) passed` after checking both the local value (`x == 1`)
+and the committed remote value (`s2.w_val == 15`).
 
 ## Transitive (three nodes)
 
-Demonstrates s1 -> s2 -> s3, where s2's composed action itself composes s3.
-Subject to the same fixture-naming problem as the two-node scenario above.
+Run the three-node manifest after building `meerkat`:
 
-1. Start s3:
+    python3 scripts/mkn.py scripts/tests/integration/examples/distributed_three.json
 
-    cargo run -- -f meerkat/tests/dist_s3_server.mkt -s -p 9300
+MKN starts `s3`, then `s2` with an import of `s3`, and finally the `s1`
+client. Expected: `@test(s1) passed` after checking `x == 1`,
+`s2.w_val == 15`, and `s3.z_val == 107`.
 
-2. Start s2, importing s3 (use s3's printed Service URL):
-
-    cargo run -- -f meerkat/tests/dist_s2_mid.mkt -s -p 9200 -i <s3 Service URL>
-
-3. Run the top-level client, importing s2:
-
-    cargo run -- -f meerkat/tests/dist_s1_top.mkt -i <s2 Service URL>
-
-   Expected: @test(s1) passed.
-
-4. Verify both downstream writes committed:
-
-    cargo run -- -f meerkat/tests/dist_check3.mkt -i <s2 Service URL> -i <s3 Service URL>
-
-   Expected: @test(chk) passed (s2.w_val == 15 and s3.z_val == 107).
+The fixture directories keep each server file named after the service it
+exports. A remote `import s2` requests `s2.mkt`, so the two variants of `s2`
+live in separate directories. The MKN integration suite runs both manifests.
 
 ## Derived values across nodes
 

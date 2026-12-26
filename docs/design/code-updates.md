@@ -106,7 +106,10 @@ being deleted and on any members being deleted or modified.  That write-lock
 will prevent any transactions from reading or writing to the locked members.
 The type checker is run after locks are acquired but before applying the code
 update, and if there are type errors, the locks are released, the update is
-canceled, and error messages are reported to the developer.
+canceled, and error messages are reported to the developer.  It runs again
+when the update commits, against the declarations installed by then: another
+update or a new service may have committed while this one's initializers
+waited, and the update installs its own declarations into theirs.
 
 ## Errors due to code update races
 

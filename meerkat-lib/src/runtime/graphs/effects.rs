@@ -67,9 +67,6 @@ struct DepthLimit;
 /// A code point: a lambda expression of a service
 type Point = (Symbol, *const Expr);
 
-/// The service and member positions in initialization order.
-type Position = (usize, usize);
-
 type Locals = Vec<(Symbol, Functions)>;
 
 /// The members evaluating some code reads: those its own code names, and
@@ -86,9 +83,8 @@ impl Reads {
     }
 }
 
-/// A function applied to the functions each argument may be, at initialization
-/// or with all members present. Captures can differ between these contexts.
-type Application = (Function, Vec<Functions>, Option<Position>);
+/// A function applied to the functions each argument may be
+type Application = (Function, Vec<Functions>);
 
 /// An application being analyzed
 struct Applying {
@@ -118,13 +114,8 @@ pub(crate) struct Effects<'a> {
     /// stays the same. Such growth invalidates analyses using the old captures.
     summary_generation: usize,
     services: HashMap<Symbol, &'a [Decl]>,
-    /// Each member's position and declaration: the first of its name in its service
-    decls: HashMap<Member, (Position, &'a Decl)>,
-    /// A declaration's initializer sees only members before this position;
-    /// ordinary reactive evaluation sees the fully initialized services.
-    initializing: Option<Position>,
-    /// Capturing a local named like a member can differ during initialization.
-    shadowing: bool,
+    /// Each member's declaration: the first of its name in its service
+    decls: HashMap<Member, &'a Decl>,
     /// Functions members hold besides those their declarations evaluate to,
     /// analyzed with them: the versions of its code a remote owner delivered
     /// (while a new one is on its way to some readers, a member may hold any
@@ -137,20 +128,19 @@ pub(crate) struct Effects<'a> {
     functions: HashMap<(Symbol, *const Expr, Locals), Function>,
     /// Summaries preserve which names are captured: a missing capture must
     /// remain a service-member read, even when a nested lambda captured it.
-    summaries: HashMap<(Point, Vec<Symbol>, Option<Position>), Function>,
+    summaries: HashMap<(Point, Vec<Symbol>), Function>,
     /// The depth of the recursion: the expressions being visited and the
     /// applications being analyzed, each within the one before
     depth: usize,
-    /// Each member's initial or reactive functions and whether captures depend
-    /// on initialization order, or failure to analyze them within the limit.
-    values: HashMap<(Member, bool), (Result<Functions, DepthLimit>, bool)>,
+    /// Each member's functions, or failure to analyze them within the limit
+    values: HashMap<Member, Result<Functions, DepthLimit>>,
     /// Members whose value is being computed
-    computing: HashSet<(Member, bool)>,
+    computing: HashSet<Member>,
     /// Applications being analyzed, innermost last
     applying: Vec<Applying>,
-    /// The reads, result and capture sensitivity of each application whose
-    /// analysis did not reenter an application enclosing it
-    applied: HashMap<Application, (HashSet<Member>, Functions, bool)>,
+    /// The reads and result of each application whose analysis did not
+    /// reenter an application enclosing it
+    applied: HashMap<Application, (HashSet<Member>, Functions)>,
 }
 
 impl<'a> Effects<'a> {
@@ -163,14 +153,9 @@ impl<'a> Effects<'a> {
             })
             .collect();
         let mut decls = HashMap::new();
-        for (position, stmt) in program.iter().enumerate() {
-            let Stmt::Service { name, .. } = stmt else {
-                continue;
-            };
-            for (index, decl) in services[name].iter().enumerate() {
-                decls
-                    .entry((*name, decl.name()))
-                    .or_insert(((position, index), decl));
+        for (&name, &service) in &services {
+            for decl in service {
+                decls.entry((name, decl.name())).or_insert(decl);
             }
         }
         Effects {
@@ -200,7 +185,7 @@ impl<'a> Effects<'a> {
             let Decl::DefDecl { .. } = decl else {
                 continue;
             };
-            let Some((name, reads, complete)) = self.member_reads(service, decl, false) else {
+            let Some((name, reads, complete)) = self.member_reads(service, decl) else {
                 continue;
             };
             if !complete {
@@ -223,56 +208,32 @@ impl<'a> Effects<'a> {
 
     /// What evaluating the code of `decl`, a declaration of `service`, reads,
     /// and whether the analysis found all of it within the depth limit
-    fn member_reads(
-        &mut self,
-        service: Symbol,
-        decl: &'a Decl,
-        initializing: bool,
-    ) -> Option<(Symbol, Reads, bool)> {
+    fn member_reads(&mut self, service: Symbol, decl: &'a Decl) -> Option<(Symbol, Reads, bool)> {
         if matches!(decl, Decl::TableDecl { .. }) {
             return None;
         }
-        self.shadowing = false;
         let mut reads = Reads::default();
-        let complete = self
-            .member_value(service, decl, initializing, &mut reads)
-            .is_ok();
+        let complete = self.member_value(service, decl, &mut reads).is_ok();
         Some((decl.name(), reads, complete))
     }
 
     fn decl(&self, member: Member) -> Option<&'a Decl> {
-        self.decls.get(&member).map(|(_, decl)| *decl)
+        self.decls.get(&member).copied()
     }
 
-    /// A var keeps its initialized value. A def can be evaluated both during
-    /// initialization and later, when all its service's members exist.
+    /// What the code of `decl` reads and the functions it evaluates to. A
+    /// local is captured lexically, so this is the same whether the code runs
+    /// at initialization or later
     fn member_value(
         &mut self,
         service: Symbol,
         decl: &'a Decl,
-        initializing: bool,
         reads: &mut Reads,
     ) -> Result<Functions, DepthLimit> {
         let (Decl::VarDecl { val, .. } | Decl::DefDecl { val, .. }) = decl else {
             return Ok(Functions::new());
         };
-        let position = self.decls[&(service, decl.name())].0;
-        let previous = self.initializing;
-        self.initializing = initializing.then_some(position);
-        let result = self.visit(val, service, &[], reads);
-        // Usually these contexts are identical. Only a local shadowing a
-        // service member can make the initial captures differ from later ones.
-        let result = if !initializing && self.shadowing {
-            self.initializing = Some(position);
-            result.and_then(|mut functions| {
-                functions.extend(self.visit(val, service, &[], reads)?);
-                Ok(functions)
-            })
-        } else {
-            result
-        };
-        self.initializing = previous;
-        result
+        self.visit(val, service, &[], reads)
     }
 
     /// Add to `reads` what evaluating `expr` in `service` reads, and return the
@@ -322,13 +283,6 @@ impl<'a> Effects<'a> {
                 service: service_name,
                 member: member_name,
             } => self.read((service_name, member_name), reads)?,
-            // A field read depends on the record. A row variable is a local.
-            Expr::FieldAccess { var, .. } => {
-                match locals.iter().rev().find(|(local, _)| local == var) {
-                    Some((_, functions)) => functions.clone(),
-                    None => self.read((service, *var), reads)?,
-                }
-            }
             Expr::Map {
                 var,
                 table_name,
@@ -400,22 +354,13 @@ impl<'a> Effects<'a> {
                 acc
             }
             Expr::Func { params, body, .. } => {
-                // As in `eval`, a closure captures the locals free in its body,
-                // except one named like a member that already exists.
+                // As in `eval`, a closure captures the locals free in its
+                // body, even one named like a member (#86)
                 let bound = params.iter().map(|param| param.name).collect();
                 let free = free_var(body, &bound);
                 let env = locals
                     .iter()
-                    .filter(|(local, _)| {
-                        if !free.contains(local) {
-                            return false;
-                        }
-                        let Some(&(position, _)) = self.decls.get(&(service, *local)) else {
-                            return true;
-                        };
-                        self.shadowing = true;
-                        self.initializing.is_some_and(|at| position >= at)
-                    })
+                    .filter(|(local, _)| free.contains(local))
                     .cloned()
                     .collect();
                 BTreeSet::from([self.function(Lambda {
@@ -537,11 +482,7 @@ impl<'a> Effects<'a> {
         let names: Vec<_> = lambda.env.iter().map(|(name, _)| *name).collect();
         let summary = *self
             .summaries
-            .entry((
-                point,
-                names.clone(),
-                self.initializing.filter(|_| self.shadowing),
-            ))
+            .entry((point, names.clone()))
             .or_insert_with(|| {
                 self.lambdas.push(Lambda {
                     env: names.iter().map(|&name| (name, Functions::new())).collect(),
@@ -585,11 +526,7 @@ impl<'a> Effects<'a> {
     fn read(&mut self, member: Member, reads: &mut Reads) -> Result<Functions, DepthLimit> {
         reads.direct.insert(member);
         let decl = self.decl(member);
-        let initializing =
-            self.initializing.is_some() || matches!(decl, Some(Decl::VarDecl { .. }));
-        let key = (member, initializing);
-        if let Some((functions, shadowing)) = self.values.get(&key) {
-            self.shadowing |= shadowing;
+        if let Some(functions) = self.values.get(&member) {
             return functions.clone();
         }
         let mut published = Functions::new();
@@ -603,27 +540,25 @@ impl<'a> Effects<'a> {
             // function, unless its owner published what it holds
             None if published.is_empty() => return Ok(BTreeSet::from([UNKNOWN])),
             None => {
-                self.values.insert(key, (Ok(published.clone()), false));
+                self.values.insert(member, Ok(published.clone()));
                 return Ok(published);
             }
         };
-        if !self.computing.insert(key) {
+        if !self.computing.insert(member) {
             return Ok(BTreeSet::from([UNKNOWN]));
         }
         // What the member's own code reads belongs to that member, not here,
         // and what it holds does not depend on the applications enclosing this
         let applying = std::mem::take(&mut self.applying);
-        let outer_shadowing = std::mem::take(&mut self.shadowing);
         let functions = self
-            .member_value(member.0, decl, initializing, &mut Reads::default())
+            .member_value(member.0, decl, &mut Reads::default())
             .map(|mut declared| {
                 declared.append(&mut published);
                 declared
             });
         self.applying = applying;
-        self.computing.remove(&key);
-        self.values.insert(key, (functions.clone(), self.shadowing));
-        self.shadowing |= outer_shadowing;
+        self.computing.remove(&member);
+        self.values.insert(member, functions.clone());
         functions
     }
 
@@ -644,18 +579,9 @@ impl<'a> Effects<'a> {
         else {
             return Ok(BTreeSet::from([UNKNOWN]));
         };
-        let application = (function, args.to_vec(), self.initializing);
-        let cached = self.applied.get(&application).or_else(|| {
-            // Calls whose captures do not depend on initialization order keep
-            // sharing one result across all declarations, as before.
-            let shared = (function, args.to_vec(), None);
-            self.applied
-                .get(&shared)
-                .filter(|(_, _, shadowing)| !shadowing)
-        });
-        if let Some((more, result, shadowing)) = cached {
+        let application = (function, args.to_vec());
+        if let Some((more, result)) = self.applied.get(&application) {
             reads.activated.extend(more);
-            self.shadowing |= shadowing;
             return Ok(result.clone());
         }
         // A recursive application returns what the application it reenters
@@ -681,7 +607,6 @@ impl<'a> Effects<'a> {
             assumed: Functions::new(),
             reentered: false,
         });
-        let outer_shadowing = std::mem::take(&mut self.shadowing);
         let mut own = Reads::default();
         let mut rounds = 0;
         let result = loop {
@@ -721,27 +646,21 @@ impl<'a> Effects<'a> {
         };
         self.depth -= 1;
         let Applying {
-            mut application,
+            application,
             outermost,
             ..
         } = self.applying.pop().expect("pushed above");
         let own: HashSet<Member> = own.all().collect();
         reads.activated.extend(&own);
-        let shadowing = self.shadowing;
-        self.shadowing |= outer_shadowing;
         let result = result?;
         match self.applying.last_mut() {
             // Its reads lack those of the enclosing application it reentered
             Some(enclosing) if outermost < depth => {
                 enclosing.outermost = outermost.min(enclosing.outermost)
             }
+            // No summary grew in its last round: its result is current
             _ => {
-                if !shadowing {
-                    application.2 = None;
-                }
-                // No summary grew in its last round: its result is current
-                self.applied
-                    .insert(application, (own, result.clone(), shadowing));
+                self.applied.insert(application, (own, result.clone()));
             }
         }
         Ok(result)
@@ -791,8 +710,6 @@ struct Declared {
     /// The position of its service in the program, and its index in the service
     at: (usize, usize),
     def: bool,
-    /// Initial captures can differ from the ones made by later evaluations.
-    shadowing: bool,
     /// What its code reads; None for a table
     reads: Option<Reads>,
 }
@@ -817,7 +734,7 @@ pub(crate) fn check(program: &[Stmt]) -> Result<(), Error> {
         };
         for (index, decl) in decls.iter().enumerate() {
             let name = decl.name();
-            let reads = match effects.member_reads(service, decl, true) {
+            let reads = match effects.member_reads(service, decl) {
                 Some((_, _, false)) => {
                     return Err(Error::DepthLimitExceeded {
                         service,
@@ -831,30 +748,12 @@ pub(crate) fn check(program: &[Stmt]) -> Result<(), Error> {
                 member: (service, name),
                 at: (position, index),
                 def: matches!(decl, Decl::DefDecl { .. }),
-                shadowing: effects.shadowing,
                 reads,
             });
         }
     }
     if let Some(member) = forward_reference(&declared) {
         return Err(Error::ForwardReference(member));
-    }
-    for member in declared
-        .iter_mut()
-        .filter(|member| member.def && member.shadowing)
-    {
-        let decl = effects.decl(member.member).expect("collected above");
-        let Some((name, reads, complete)) = effects.member_reads(member.member.0, decl, false)
-        else {
-            continue;
-        };
-        if !complete {
-            return Err(Error::DepthLimitExceeded {
-                service: member.member.0,
-                member: name,
-            });
-        }
-        member.reads = Some(reads);
     }
     match dependency_cycle(&declared) {
         Some((service, member)) => Err(Error::Cycle { service, member }),
@@ -910,4 +809,34 @@ fn dependency_cycle(declared: &[Declared]) -> Option<Member> {
         .iter()
         .find(|d| d.def && cyclic.contains(&d.member))
         .map(|d| d.member)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{nameres::resolve, parser::parse_string};
+
+    /// #86: a closure captures a parameter named like a member, as `eval`
+    /// does, so applying it reads the parameter, not the member
+    #[test]
+    fn captured_local_named_like_a_member_is_no_read() {
+        let mut interner = Interner::new();
+        let mut program = parse_string(
+            "service s {
+                var m = 7;
+                pub def f = fn (m: int) => fn (x: int) => m + x;
+                pub def r = f(5)(0);
+            }",
+            &mut interner,
+        )
+        .unwrap();
+        resolve(&mut program).unwrap();
+        let Stmt::Service { name, decls } = &program[0] else {
+            panic!("service");
+        };
+        let graphs = Effects::new(&program, HashMap::new()).graphs(*name, decls);
+        let [m, f, r] = ["m", "f", "r"].map(|n| interner.insert(n));
+        assert!(graphs.reactive_graph.contains_edge(f, r));
+        assert!(!graphs.reactive_graph.contains_edge(m, r));
+    }
 }

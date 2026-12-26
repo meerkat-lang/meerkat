@@ -17,7 +17,7 @@ use meerkat_lib::runtime::{
     parser::parse_string,
     testing::{listening, TestNode},
     txn::{TxnId, VarLock},
-    update::Transaction,
+    update::{format_update_source, Transaction},
     Interner, Manager, Node, Symbol,
 };
 use std::collections::HashMap;
@@ -55,7 +55,65 @@ async fn setup_test_node() -> TestNode {
 /// first values of what it introduces
 async fn update_service_code(node: &mut TestNode, code: &str) -> Result<(), EvalError> {
     let ast = node.with(|m| parse_string(code, &mut m.interner).unwrap());
-    node.poll_update(&mut Transaction::new(ast)).await
+    node.poll_update(Transaction::new(ast)).await
+}
+
+#[tokio::test]
+async fn serialized_record_and_call_updates_preserve_their_results() {
+    for (expression, expected) in [
+        ("{f: 1}.f", 1),
+        ("{f: 1, g: 2}.f", 1),
+        ("{f: (1 + 2)}.f", 3),
+        ("{f: (if true then 1 else 2)}.f", 1),
+        ("if {xs: (0..3)}.xs == [0, 1, 2] then 1 else 0", 1),
+        (
+            "if {ys: (map (row in t where true) (row.a))}.ys == [] then 1 else 0",
+            1,
+        ),
+        ("{r: {f: 1}}.r.f", 1),
+        ("(if true then {f: 1} else {f: 2}).f", 1),
+        ("s.r.f", 1),
+        ("s.mk(1).f", 1),
+        ("(if true then s.f else s.g)(1)", 2),
+        ("(if false then s.f else s.g)(1)", 3),
+    ] {
+        let initial = "service s {
+            table t { a: int, b: int, };
+            var r = {f: 1}; def mk = fn(n: int) => {f: n};
+            def f = fn(n: int) => n + 1; def g = fn(n: int) => n + 2;
+        }";
+        let source = format!("update s {{ def result: int = {expression}; }}");
+        let mut local = TestNode::new(initial).await;
+        update_service_code(&mut local, &source).await.unwrap();
+        let [service, result] = local.syms(["s", "result"]);
+        assert_eq!(
+            local.stored_value(service, result),
+            Value::Int { val: expected }
+        );
+
+        // Forwarded code updates use source text, so exercise the formatter,
+        // receiver's parser, and update transaction together.
+        let mut interner = Interner::new();
+        let original = parse_string(&source, &mut interner).unwrap();
+        let Stmt::Update {
+            service_name,
+            decls,
+        } = &original[0]
+        else {
+            panic!("expected an update");
+        };
+        let payload = format_update_source(*service_name, decls, &interner);
+        let mut receiver = TestNode::new(initial).await;
+        update_service_code(&mut receiver, &payload)
+            .await
+            .unwrap_or_else(|err| panic!("{source} -> {payload}: {err}"));
+        let [service, result] = receiver.syms(["s", "result"]);
+        assert_eq!(
+            receiver.stored_value(service, result),
+            Value::Int { val: expected },
+            "{source} -> {payload}"
+        );
+    }
 }
 
 /// Verify Step 1: Malformed update syntax is rejected during parsing
@@ -341,8 +399,7 @@ async fn test_update_new_field_conflict_service_lock_rejection() {
 
     let s1_sym = node.sym("s1");
     let holder_txn = TxnId::new(999);
-    node.with(|m| m.acquire_service_lock(s1_sym, &holder_txn))
-        .unwrap();
+    node.with(|m| m.services.get_mut(&s1_sym).unwrap().service_lock = Some(holder_txn));
 
     let update_code = "
         update s1 {
@@ -414,8 +471,8 @@ async fn test_atomic_block_multiple_services_update() {
     assert_eq!(ast.len(), 1);
 
     if let Stmt::Atomic { updates } = &ast[0] {
-        let mut txn = Transaction::new(updates.clone());
-        let poll_res = node.poll_update(&mut txn).await;
+        let txn = Transaction::new(updates.clone());
+        let poll_res = node.poll_update(txn).await;
         assert!(poll_res.is_ok(), "poll error: {:?}", poll_res);
     } else {
         panic!("expected Stmt::Atomic");
@@ -702,8 +759,8 @@ async fn test_update_def_to_var_ignores_update_from_stale_subscription() {
 async fn test_update_empty_statements_no_panic() {
     let interner = Interner::new();
     let mut node = TestNode::from_manager(Manager::new(interner));
-    let mut txn = Transaction::new(Vec::new());
-    let poll_res = node.poll_update(&mut txn).await;
+    let txn = Transaction::new(Vec::new());
+    let poll_res = node.poll_update(txn).await;
     assert!(
         poll_res.is_ok(),
         "Empty transaction poll should succeed as no-op"
@@ -782,8 +839,8 @@ async fn setup_gate_test_node() -> (TestNode, NetworkActor, Address) {
     node.interner = interner;
     node.unified_ast = ast;
     node.static_checks().unwrap();
-    let manager = node
-        .on_manager_startup(
+    let runtime = node
+        .on_runtime_startup(
             true,
             Some(network),
             HashMap::from([("remote".to_string(), format!("{}/remote", address.0))]),
@@ -791,7 +848,7 @@ async fn setup_gate_test_node() -> (TestNode, NetworkActor, Address) {
         )
         .await
         .unwrap();
-    (TestNode::from_manager(manager), peer, address)
+    (TestNode::from_runtime(runtime), peer, address)
 }
 
 fn subscribe(node: &mut TestNode, address: &Address) {
@@ -1225,7 +1282,9 @@ async fn test_update_being_applied_counts_toward_the_peer_limit() {
         send(&mut peer, &Address::new(reply_to), committed).await;
         outcome
     };
-    let serve = m.wait_until(|m| m.services[&local].defs.contains_key(&held));
+    // The update installs its defs before it commits its participant, so
+    // serve until its transaction ends
+    let serve = m.wait_until(|m| m.services[&local].defs.contains_key(&held) && m.txns.is_empty());
     let exchange = async { tokio::join!(participant, serve) };
     let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), exchange)
         .await

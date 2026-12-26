@@ -5,6 +5,7 @@ pub mod messages;
 pub mod mock;
 pub mod network_layer;
 pub mod protocol;
+mod stream;
 pub mod types;
 
 pub use actor::NetworkActor;

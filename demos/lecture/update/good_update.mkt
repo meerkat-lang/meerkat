@@ -1,0 +1,19 @@
+// D6 step 2: the same type change, fixing home in the same atomic update.
+import inverter
+import home
+
+service controller {}
+
+atomic {
+    update inverter {
+        var generating: string = "grid_tied";
+    }
+    update home {
+        pub def solar = inverter.generating;
+    }
+}
+
+@test(controller) {
+    assert(inverter.generating == "grid_tied");
+    assert(home.solar == "grid_tied");
+}

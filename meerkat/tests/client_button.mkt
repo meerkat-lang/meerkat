@@ -1,12 +1,10 @@
-// #153: demonstrates triggering an action from the client.
-//
-// This file is expected to FAIL until the client-action design is
-// implemented: `onclick` is not recognised as an event attribute, and an
-// Html value cannot currently carry an action closure.
+// #153: triggering an action from the client.
 //
 // Run the server with s1.mkt, then load this file in the browser client.
-// Clicking the button should run s1.inc_x on the server, which increments x,
+// Clicking the button runs s1.inc_x on the server, which increments x,
 // recomputes s1.y, and pushes an update back so that z re-renders.
+// `scripts/test_browser.py` does this in headless Chromium. Binding handlers
+// to particular elements on a page with several is #271.
 
 import s1
 

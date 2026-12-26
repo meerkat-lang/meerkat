@@ -18,6 +18,7 @@ use crate::net::{
     codec, Address, MessageId, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType,
 };
 use crate::runtime::ast::{apply_updates_to_ast, Stmt};
+use crate::runtime::driver::Runtime;
 use crate::runtime::graphs::effects;
 use crate::runtime::imports::Imports;
 use crate::runtime::interner::Interner;
@@ -637,7 +638,8 @@ impl Node {
         }
     }
 
-    /// Consume the Node and create a runtime Manager
+    /// Consume the Node and start a runtime for it, its imports and
+    /// declarations run
     ///
     /// Args:
     ///   `local` (`bool`): Whether running in local mode
@@ -646,17 +648,17 @@ impl Node {
     ///   `local_ast` (`&[Stmt]`): Local program AST
     ///
     /// Returns:
-    ///   `Result<Manager>`: Initialized manager
+    ///   `Result<Runtime>`: The runtime, not yet running
     ///
     /// Errors:
     ///   `Error`: If service instantiation fails
-    pub async fn on_manager_startup(
+    pub async fn on_runtime_startup(
         self,
         local: bool,
         network: Option<NetworkActor>,
         remote_url_map: HashMap<String, String>,
         local_ast: &[Stmt],
-    ) -> Result<Manager> {
+    ) -> Result<Runtime> {
         let mut remote_url_map = remote_url_map;
         self.merge_discovered_remote_services(&mut remote_url_map);
 
@@ -664,30 +666,33 @@ impl Node {
         manager.local = local;
         manager.network = network;
         manager.install_unified_ast(self.unified_ast);
-
-        // Register the `-i` remotes and run every locally resolved import,
-        // before the loop below creates this program's own services: a
-        // service may read an import, and `create_service` resolves that read
-        // immediately.
-        //
-        // `local_ast`, not `self.unified_ast`, is what marks a service as
-        // locally declared. The unified AST also holds the resolved bodies of
-        // imported services, so a local set taken from it would treat every
-        // import as locally declared -- skipping its `-i` flag, and leaving it
-        // to the loop below, which never sees it.
-        manager
-            .register_and_instantiate_imports(&self.local_imports, local_ast, &remote_url_map)
-            .await
-            .map_err(|e| Error::Message(format!("Import service error: {}", e)))?;
-
-        for stmt in local_ast {
-            manager
-                .run_declaration(stmt)
-                .await
-                .map_err(Error::Message)?;
-        }
-
-        Ok(manager)
+        let mut runtime = Runtime::new(manager);
+        let mut handle = runtime.fork();
+        let imports = self.local_imports;
+        runtime
+            .serve_until(async move {
+                // Register the `-i` remotes and run every locally resolved
+                // import, before the loop below creates this program's own
+                // services: a service may read an import, and
+                // `create_service` resolves that read immediately.
+                //
+                // `local_ast`, not `self.unified_ast`, is what marks a service
+                // as locally declared. The unified AST also holds the resolved
+                // bodies of imported services, so a local set taken from it
+                // would treat every import as locally declared -- skipping its
+                // `-i` flag, and leaving it to the loop below, which never
+                // sees it.
+                handle
+                    .register_and_instantiate_imports(&imports, local_ast, &remote_url_map)
+                    .await
+                    .map_err(|e| Error::Message(format!("Import service error: {}", e)))?;
+                for stmt in local_ast {
+                    handle.run_declaration(stmt).await.map_err(Error::Message)?;
+                }
+                Ok::<_, Error>(())
+            })
+            .await?;
+        Ok(runtime)
     }
 
     /// Perform static analysis checks across the unified AST
@@ -902,12 +907,12 @@ mod tests {
     /// The third registration path must refuse a colliding `-i` flag too.
     ///
     /// `run_server` and `run_client` both go through
-    /// `Manager::register_remote_services`, but so does `on_manager_startup`,
+    /// `Manager::register_remote_services`, but so does `on_runtime_startup`,
     /// which is the path the test harnesses use. A copy of the guard in the
     /// binary alone would leave this one registering a locally declared
     /// service as remote, where `lookup` prefers it over the local copy.
     #[tokio::test]
-    async fn on_manager_startup_skips_locally_declared_services() {
+    async fn on_runtime_startup_skips_locally_declared_services() {
         let mut node = Node::new();
         let s2 = node.interner.insert("s2");
         let local_ast = vec![Stmt::Service {
@@ -925,19 +930,20 @@ mod tests {
         let mut urls = HashMap::new();
         urls.insert("s2".to_string(), "/ip4/127.0.0.1/tcp/9000".to_string());
 
-        let manager = node
-            .on_manager_startup(true, None, urls, &local_ast)
+        let mut runtime = node
+            .on_runtime_startup(true, None, urls, &local_ast)
             .await
             .expect("startup succeeds");
-
-        assert!(
-            !manager.remote_services.contains_key(&s2),
-            "a locally declared service must never be registered as remote"
-        );
-        assert!(
-            manager.services.contains_key(&s2),
-            "and it must still be served locally"
-        );
+        runtime.with(|manager| {
+            assert!(
+                !manager.remote_services.contains_key(&s2),
+                "a locally declared service must never be registered as remote"
+            );
+            assert!(
+                manager.services.contains_key(&s2),
+                "and it must still be served locally"
+            );
+        });
     }
 
     /// A locally resolved import must be instantiated before the program's own
@@ -949,7 +955,7 @@ mod tests {
     /// program's own services. Creating `app` without having created the
     /// `dep` it reads fails with `ServiceNotFound`.
     #[tokio::test]
-    async fn on_manager_startup_instantiates_locally_resolved_imports() {
+    async fn on_runtime_startup_instantiates_locally_resolved_imports() {
         let mut node = Node::new();
         let dep = node.interner.insert("dep");
         let app = node.interner.insert("app");
@@ -983,16 +989,17 @@ mod tests {
         node.local_imports = vec![dep_stmt.clone()];
         node.unified_ast = vec![dep_stmt, app_stmt];
 
-        let manager = node
-            .on_manager_startup(true, None, HashMap::new(), &local_ast)
+        let mut runtime = node
+            .on_runtime_startup(true, None, HashMap::new(), &local_ast)
             .await
             .expect("startup succeeds");
-
-        assert!(
-            manager.services.contains_key(&dep),
-            "the imported service must be instantiated"
-        );
-        assert!(manager.services.contains_key(&app));
+        runtime.with(|manager| {
+            assert!(
+                manager.services.contains_key(&dep),
+                "the imported service must be instantiated"
+            );
+            assert!(manager.services.contains_key(&app));
+        });
     }
 
     /// An update initializer runs against the service as it stands at that
@@ -1093,7 +1100,7 @@ mod tests {
     /// ordinary local import and startup instantiates a divergent copy of a
     /// service the peer already serves.
     #[tokio::test]
-    async fn on_manager_startup_does_not_localize_a_peers_co_declared_service() {
+    async fn on_runtime_startup_does_not_localize_a_peers_co_declared_service() {
         let mut node = Node::new();
         let a = node.interner.insert("a");
         let b = node.interner.insert("b");
@@ -1131,24 +1138,25 @@ mod tests {
             "/ip4/127.0.0.1/tcp/9000/p2p/peer_a/a".to_string(),
         );
 
-        let manager = node
-            .on_manager_startup(true, None, urls, &local_ast)
+        let mut runtime = node
+            .on_runtime_startup(true, None, urls, &local_ast)
             .await
             .expect("startup succeeds");
-
-        assert!(
-            !manager.services.contains_key(&b),
-            "a service the peer serves must not be built as a local phantom"
-        );
-        assert!(
-            manager.remote_services.contains_key(&b),
-            "it must be reachable at the peer that declared it"
-        );
-        assert!(!manager.services.contains_key(&a), "nor may `a` be");
-        assert!(
-            manager.services.contains_key(&app),
-            "the program's own services are still created"
-        );
+        runtime.with(|manager| {
+            assert!(
+                !manager.services.contains_key(&b),
+                "a service the peer serves must not be built as a local phantom"
+            );
+            assert!(
+                manager.remote_services.contains_key(&b),
+                "it must be reachable at the peer that declared it"
+            );
+            assert!(!manager.services.contains_key(&a), "nor may `a` be");
+            assert!(
+                manager.services.contains_key(&app),
+                "the program's own services are still created"
+            );
+        });
     }
 
     /// Verify error mapping when apply_updates_to_ast encounters an unknown
@@ -1795,16 +1803,21 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let mut manager = node
-            .on_manager_startup(true, None, HashMap::new(), &prog)
+        let mut runtime = node
+            .on_runtime_startup(true, None, HashMap::new(), &prog)
             .await
             .expect("startup");
-        for (service, stmts) in tests {
-            manager
-                .execute_test_block(service, &stmts)
-                .await
-                .expect("test block");
-        }
+        let mut handle = runtime.fork();
+        runtime
+            .serve_until(async move {
+                for (service, stmts) in tests {
+                    handle
+                        .execute_test_block(service, &stmts)
+                        .await
+                        .expect("test block");
+                }
+            })
+            .await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1836,6 +1849,93 @@ mod tests {
                 pub def act = action { total = total + r.a; };
             }
             @test(s) { do act; assert(total == 1); }",
+        )
+        .await;
+    }
+
+    /// #86: a closure captures a parameter named like a member, rather than
+    /// reading the member when applied, even after the member changes
+    #[tokio::test]
+    async fn closure_captures_a_parameter_that_shadows_a_member() {
+        run_loaded_file(
+            "service s {
+                var m = 7;
+                pub def f = fn (m: int) => fn (x: int) => m + x;
+                pub def r = f(5)(0);
+            }
+            @test(s) {
+                assert(r == 5);
+                do action { m = 9; };
+                assert(r == 5);
+                assert(f(5)(0) == 5);
+            }",
+        )
+        .await;
+    }
+
+    /// #86: a function and an action capture a `let` named like a member
+    #[tokio::test]
+    async fn closures_capture_a_let_that_shadows_a_member() {
+        run_loaded_file(
+            "service s {
+                var m = 7;
+                var from_fn = 0;
+                var from_action = 0;
+                pub def run = action {
+                    let m = 5;
+                    let f = fn () => m;
+                    let inner = action { from_action = m; };
+                    from_fn = f();
+                    do inner;
+                };
+            }
+            @test(s) {
+                do action { m = 9; };
+                do run;
+                assert(from_fn == 5);
+                assert(from_action == 5);
+            }",
+        )
+        .await;
+    }
+
+    /// #86: a per-row action captures a `map` row variable named like a member
+    #[tokio::test]
+    async fn row_action_captures_a_row_variable_that_shadows_a_member() {
+        run_loaded_file(
+            "service s {
+                table tasks { id: int, minutes: int, };
+                var m = 100;
+                var total = 0;
+                pub def acts = map (m in tasks where true) action { total = total + m.minutes; };
+            }
+            @test(s) {
+                insert {1, 20} into tasks
+                for a in acts { do a; }
+                assert(total == 20);
+            }",
+        )
+        .await;
+    }
+
+    /// A function or action a var's initializer builds reads a member when
+    /// applied: an earlier member is no local of the initializer, so it is
+    /// not captured with its initial value
+    #[tokio::test]
+    async fn initializer_closures_read_a_member_live() {
+        run_loaded_file(
+            "service s {
+                var m = 1;
+                var out = 0;
+                var f = fn (x: int) => m + x;
+                var act = action { out = m; };
+            }
+            @test(s) {
+                do action { m = 2; };
+                assert(f(0) == 2);
+                do act;
+                assert(out == 2);
+            }",
         )
         .await;
     }

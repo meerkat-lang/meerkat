@@ -900,25 +900,16 @@ impl<'a, 'b> Context<'a, 'b> {
                 }
                 Ok(Type::Unit)
             }
-            Expr::FieldAccess { var, field } => {
-                let recv = if let Some(ty) = env.find(*var) {
-                    ty.clone()
-                } else if let Some(svc) = self.current_service {
-                    self.type_of_member(svc, *var)?
-                } else {
-                    return Err(Error::UnboundVariable(*var));
-                };
-                match recv {
-                    Type::Record(rec) => rec
-                        .field_type(*field)
-                        .cloned()
-                        .ok_or(Error::UnboundVariable(*field)),
-                    other => Err(Error::TypeMismatch {
-                        expected: Box::new(Type::Record(RecordType::new(Vec::new()).unwrap())),
-                        found: Box::new(other),
-                    }),
-                }
-            }
+            Expr::FieldAccess { record, field } => match self.infer(record, env, type_depth)? {
+                Type::Record(rec) => rec
+                    .field_type(*field)
+                    .cloned()
+                    .ok_or(Error::UnboundVariable(*field)),
+                other => Err(Error::TypeMismatch {
+                    expected: Box::new(Type::Record(RecordType::new(Vec::new()).unwrap())),
+                    found: Box::new(other),
+                }),
+            },
             Expr::ServiceAccess { service, member } => self.type_of_member(*service, *member),
             Expr::MemberAccess {
                 service_name,

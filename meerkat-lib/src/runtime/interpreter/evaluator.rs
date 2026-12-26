@@ -1,7 +1,8 @@
 use crate::ast::{BinOp, Expr, UnOp, Value};
+use crate::runtime::exec::ManagerHandle;
 use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::Symbol;
-use crate::runtime::txn::{TxnId, WaitKey};
+use crate::runtime::txn::{Computing, TxnId};
 use crate::runtime::Manager;
 use futures::FutureExt;
 use std::collections::{HashMap, HashSet};
@@ -16,13 +17,12 @@ pub enum EvalError {
     NotImplemented,
     WaitDieAbort(String),
     RunningTransaction(String),
-    WaitOn(WaitKey),
     AssertionError(String),
     RuntimeError(String),
     InputNotReady(String),
 }
 
-/// Prefix preserved when forwarding read-back rejection and abort errors.
+/// Prefix preserved when forwarding refusals and abort errors of transactions.
 pub const RUNNING_TRANSACTION_PREFIX: &str = "Running transaction: ";
 
 /// The text `EvalError::WaitDieAbort` displays itself with.
@@ -54,9 +54,6 @@ impl std::fmt::Display for EvalError {
             EvalError::NotImplemented => write!(f, "Not implemented"),
             EvalError::RunningTransaction(s) => write!(f, "{}{}", RUNNING_TRANSACTION_PREFIX, s),
             EvalError::WaitDieAbort(s) => write!(f, "{}{}", WAIT_DIE_DISPLAY_PREFIX, s),
-            EvalError::WaitOn(key) => {
-                write!(f, "Wait-die wait on {:?}", key)
-            }
             EvalError::AssertionError(s) => write!(f, "Assertion failed: {}", s),
             EvalError::RuntimeError(s) => write!(f, "Runtime error: {}", s),
             EvalError::InputNotReady(s) => write!(f, "Reactive input '{}' is not ready", s),
@@ -69,12 +66,10 @@ impl std::error::Error for EvalError {}
 /// Evaluation context represented by `EvalContext`
 ///
 /// Holds the stable execution state that does not change per call
-/// frame. Passed as `&mut` so the `manager` can be updated
-///
-/// The `env` parameter is kept separate since it changes at each
+/// frame. The `env` parameter is kept separate since it changes at each
 /// function call boundary
 pub struct EvalContext<'a> {
-    pub manager: &'a mut Manager,
+    pub handle: &'a mut ManagerHandle,
     pub service_name: Symbol,
     /// Active transaction ID if evaluation is happening inside one
     pub txn: Option<&'a TxnId>,
@@ -92,9 +87,13 @@ pub(crate) enum Snapshot<'a> {
 }
 
 enum EvalSource<'a> {
-    Live {
-        manager: &'a mut Manager,
-        txn: Option<&'a TxnId>,
+    /// An execution, reaching the `Manager` only between awaits. `frames`
+    /// are the defs it is computing on read, innermost last, owned by this
+    /// execution rather than its transaction
+    Txn {
+        handle: &'a mut ManagerHandle,
+        tid: Option<&'a TxnId>,
+        frames: &'a mut Vec<Computing>,
     },
     Snapshot {
         manager: &'a Manager,
@@ -108,10 +107,11 @@ struct EvalState<'a> {
 }
 
 impl EvalState<'_> {
-    fn manager(&self) -> &Manager {
-        match &self.source {
-            EvalSource::Live { manager, .. } => manager,
-            EvalSource::Snapshot { manager, .. } => manager,
+    /// Run `f` on the `Manager` without awaiting
+    fn inspect<R>(&mut self, f: impl FnOnce(&Manager) -> R) -> R {
+        match &mut self.source {
+            EvalSource::Txn { handle, .. } => handle.with(|manager| f(manager)),
+            EvalSource::Snapshot { manager, .. } => f(manager),
         }
     }
 
@@ -131,7 +131,14 @@ impl EvalState<'_> {
                 manager,
                 policy: Snapshot::Local,
             } => manager.lookup_stored(input.0, input.1),
-            EvalSource::Live { manager, txn } => manager.lookup(input.1, input.0, *txn).await,
+            EvalSource::Txn {
+                handle,
+                tid,
+                frames,
+            } => handle
+                .read(input.1, input.0, *tid, frames)
+                .await
+                .map(|(value, _, _)| value),
         }
     }
 }
@@ -141,12 +148,33 @@ pub async fn eval(
     env: &[(Symbol, Value)],
     ctx: &mut EvalContext<'_>,
 ) -> Result<Value, EvalError> {
+    eval_in(
+        expr,
+        env,
+        ctx.handle,
+        ctx.service_name,
+        ctx.txn,
+        &mut Vec::new(),
+    )
+    .await
+}
+
+/// `eval`, inside the defs an execution is computing on read
+pub(crate) async fn eval_in(
+    expr: &Expr,
+    env: &[(Symbol, Value)],
+    handle: &mut ManagerHandle,
+    service_name: Symbol,
+    tid: Option<&TxnId>,
+    frames: &mut Vec<Computing>,
+) -> Result<Value, EvalError> {
     let mut state = EvalState {
-        source: EvalSource::Live {
-            manager: ctx.manager,
-            txn: ctx.txn,
+        source: EvalSource::Txn {
+            handle,
+            tid,
+            frames,
         },
-        service_name: ctx.service_name,
+        service_name,
     };
     eval_inner(expr, env, &mut state).await
 }
@@ -174,18 +202,12 @@ pub(crate) fn eval_now(
         .expect("snapshot evaluation must not suspend")
 }
 
-fn capture_env(
-    env: &[(Symbol, Value)],
-    free_vars: &HashSet<Symbol>,
-    manager: &Manager,
-    service_name: Symbol,
-) -> Vec<(Symbol, Value)> {
-    let service = manager.services.get(&service_name);
+/// The bindings of `env` a closure over `free_vars` captures: every local it
+/// names, lexically, including one named like a member of its service (#86).
+/// A free name with no local binding is a member, read when the closure runs
+fn capture_env(env: &[(Symbol, Value)], free_vars: &HashSet<Symbol>) -> Vec<(Symbol, Value)> {
     env.iter()
-        .filter(|(name, _)| {
-            free_vars.contains(name)
-                && !service.is_some_and(|s| s.vars.contains_key(name) || s.defs.contains_key(name))
-        })
+        .filter(|(name, _)| free_vars.contains(name))
         .cloned()
         .collect()
 }
@@ -213,8 +235,8 @@ async fn eval_inner(
             for e in template.embedded_exprs() {
                 values.push(eval_inner(e, env, state).await?);
             }
-            template
-                .render(&values, &state.manager().interner)
+            state
+                .inspect(|manager| template.render(&values, &manager.interner))
                 .map(Value::Html)
                 .ok_or_else(|| {
                     EvalError::RuntimeError("html render: value count mismatch".to_string())
@@ -273,13 +295,22 @@ async fn eval_inner(
             }
             match (op, &val1, &val2) {
                 (BinOp::Add, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
-                    Ok(Value::Int { val: v1 + v2 })
+                    let val = v1
+                        .checked_add(*v2)
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
                 }
                 (BinOp::Sub, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
-                    Ok(Value::Int { val: v1 - v2 })
+                    let val = v1
+                        .checked_sub(*v2)
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
                 }
                 (BinOp::Mul, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
-                    Ok(Value::Int { val: v1 * v2 })
+                    let val = v1
+                        .checked_mul(*v2)
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
                 }
                 (BinOp::Div, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
                     let val = v1.checked_div(*v2).ok_or_else(|| {
@@ -312,19 +343,26 @@ async fn eval_inner(
                 (BinOp::Or, Value::Bool { val: v1 }, Value::Bool { val: v2 }) => {
                     Ok(Value::Bool { val: *v1 || *v2 })
                 }
-                _ => Err(EvalError::TypeError(format!(
-                    "Type error in binary operation: {} on {} and {}",
-                    op,
-                    val1.display(&state.manager().interner),
-                    val2.display(&state.manager().interner)
-                ))),
+                _ => Err(EvalError::TypeError(state.inspect(|manager| {
+                    format!(
+                        "Type error in binary operation: {} on {} and {}",
+                        op,
+                        val1.display(&manager.interner),
+                        val2.display(&manager.interner)
+                    )
+                }))),
             }
         }
 
         Expr::Unop { op, expr } => {
             let val = eval_inner(expr, env, state).await?;
             match (op, val) {
-                (UnOp::Neg, Value::Int { val: v }) => Ok(Value::Int { val: -v }),
+                (UnOp::Neg, Value::Int { val: v }) => {
+                    let val = v
+                        .checked_neg()
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
+                }
                 (UnOp::Not, Value::Bool { val: v }) => Ok(Value::Bool { val: !v }),
                 _ => Err(EvalError::TypeError(
                     "Type error in unary operation".to_string(),
@@ -350,11 +388,10 @@ async fn eval_inner(
         } => {
             let var_binded: HashSet<Symbol> = params.iter().map(|p| p.name).collect();
             let free_vars = free_var(body, &var_binded);
-            let captured_env = capture_env(env, &free_vars, state.manager(), state.service_name);
             Ok(Value::Closure {
                 params: params.clone(),
                 body: body.clone(),
-                env: captured_env,
+                env: capture_env(env, &free_vars),
                 service_name: state.service_name,
                 return_ty: return_ty.clone(),
             })
@@ -366,20 +403,20 @@ async fn eval_inner(
             // the `manager` at execution time.
             let action_expr = Expr::Action(stmts.clone());
             let free_vars = free_var(&action_expr, &HashSet::new());
-            let captured_env = capture_env(env, &free_vars, state.manager(), state.service_name);
+            let service = state.service_name;
+            // Stamp the action with its owning service's identity (which
+            // embeds this node's address), so it stays executable wherever
+            // the `closure` travels
+            let service_net_id = state.inspect(|manager| manager.service_net_id_for_name(service));
             Ok(Value::ActionClosure {
                 stmts: stmts.clone(),
-                env: captured_env,
-                // Stamp the action with its owning service's identity
-                // (which embeds this node's address), so it stays
-                // executable wherever the `closure` travels
-                service_net_id: state.manager().service_net_id_for_name(state.service_name),
+                env: capture_env(env, &free_vars),
+                service_net_id,
             })
         }
 
-        &Expr::FieldAccess { var, field } => {
-            let recv = lookup_name(var, env, state).await?;
-            record_field(&recv, field)
+        Expr::FieldAccess { record, field } => {
+            record_field(&eval_inner(record, env, state).await?, *field)
         }
         &Expr::ServiceAccess { service, member } => state.lookup((service, member)).await,
         // Unresolved `x.f`. Remains only for the update and REPL paths.
@@ -607,9 +644,10 @@ mod tests {
     /// Verify that evaluating a literal expression returns the expected runtime `Value`
     #[tokio::test]
     async fn test_literal() {
-        let mut manager = Manager::new(Interner::new());
+        let manager = Manager::new(Interner::new());
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -623,9 +661,10 @@ mod tests {
     /// Verify that evaluating a binary add operation returns the sum of the numbers
     #[tokio::test]
     async fn test_binop_add() {
-        let mut manager = Manager::new(Interner::new());
+        let manager = Manager::new(Interner::new());
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -647,8 +686,9 @@ mod tests {
     async fn test_func_and_call() {
         let mut manager = Manager::new(Interner::new());
         let x = manager.interner.insert("x");
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -679,8 +719,9 @@ mod tests {
         let mut manager = Manager::new(Interner::new());
         let x = manager.interner.insert("x");
         let missing = manager.interner.insert("missing");
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -712,8 +753,9 @@ mod tests {
     async fn test_action_creation() {
         let mut manager = Manager::new(Interner::new());
         let var_name = manager.interner.insert("var_name");
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -738,8 +780,9 @@ mod tests {
         let v2 = manager.interner.insert("v2");
         let v3 = manager.interner.insert("v3");
         let v4 = manager.interner.insert("v4");
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -776,9 +819,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_division_by_zero_returns_runtime_error() {
-        let mut manager = Manager::new(Interner::new());
+        let manager = Manager::new(Interner::new());
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -800,9 +844,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_division_overflow_returns_runtime_error() {
-        let mut manager = Manager::new(Interner::new());
+        let manager = Manager::new(Interner::new());
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -823,10 +868,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_int_add_sub_mul_neg_overflow_returns_runtime_error() {
+        let cases = vec![
+            (
+                Expr::Binop {
+                    op: BinOp::Add,
+                    expr1: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MAX },
+                    }),
+                    expr2: Box::new(Expr::Literal {
+                        val: Value::Int { val: 1 },
+                    }),
+                },
+                "add",
+            ),
+            (
+                Expr::Binop {
+                    op: BinOp::Sub,
+                    expr1: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MIN },
+                    }),
+                    expr2: Box::new(Expr::Literal {
+                        val: Value::Int { val: 1 },
+                    }),
+                },
+                "sub",
+            ),
+            (
+                Expr::Binop {
+                    op: BinOp::Mul,
+                    expr1: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MAX },
+                    }),
+                    expr2: Box::new(Expr::Literal {
+                        val: Value::Int { val: 2 },
+                    }),
+                },
+                "mul",
+            ),
+            (
+                Expr::Unop {
+                    op: UnOp::Neg,
+                    expr: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MIN },
+                    }),
+                },
+                "neg",
+            ),
+        ];
+        for (expr, name) in cases {
+            let manager = Manager::new(Interner::new());
+            let mut handle = ManagerHandle::new(manager);
+            let mut ctx = EvalContext {
+                handle: &mut handle,
+                service_name: Symbol::empty(),
+                txn: None,
+            };
+            let result = eval(&expr, &[], &mut ctx).await;
+            match result {
+                Err(EvalError::RuntimeError(ref s)) => {
+                    assert_eq!(s, "Integer overflow", "{name} overflow")
+                }
+                other => panic!("Expected Err(EvalError::RuntimeError), got {:?}", other),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_list_and_range_evaluation() {
-        let mut manager = Manager::new(Interner::new());
+        let manager = Manager::new(Interner::new());
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -923,8 +1036,9 @@ mod tests {
         let mut manager = Manager::new(Interner::new());
         let id = manager.interner.insert("id");
         let x = manager.interner.insert("x");
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -981,8 +1095,9 @@ mod tests {
         let acc = manager.interner.insert("acc");
         let item = manager.interner.insert("item");
         let extra = manager.interner.insert("extra");
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -1109,8 +1224,9 @@ mod tests {
             .expect("parse html template");
         let expr = Expr::Html(template);
         let env = vec![(count, Value::Int { val: 2 })];
+        let mut handle = ManagerHandle::new(manager);
         let mut ctx = EvalContext {
-            manager: &mut manager,
+            handle: &mut handle,
             service_name: Symbol::empty(),
             txn: None,
         };
@@ -1135,197 +1251,201 @@ mod tests {
         ]
         .map(|name| manager.interner.insert(name));
 
-        manager.create_service(s, vec![]).await.unwrap();
-        let svc = manager.services.get_mut(&s).unwrap();
-        svc.vars.insert(
-            rec,
-            VarState::new(Value::Record {
-                fields: vec![(col, Value::Int { val: 99 })],
-            }),
-        );
-        let rows = Value::List {
-            vals: vec![Value::Record {
-                fields: vec![(col, Value::Int { val: 2 })],
-            }],
-        };
-        svc.vars.insert(tbl, VarState::new(rows.clone()));
-        svc.vars
-            .insert(missing, VarState::new(Value::Int { val: 7 }));
-        let closure_reading_missing = Value::Closure {
-            params: vec![Param { name: a, ty: None }],
-            body: Box::new(Expr::Variable { name: missing }),
-            env: vec![],
-            service_name: s,
-            return_ty: None,
-        };
-        svc.vars
-            .insert(f, VarState::new(closure_reading_missing.clone()));
-
-        let empty = HashMap::new();
-        let with_tbl = HashMap::from([((s, tbl), rows)]);
-        let with_f = HashMap::from([((s, f), closure_reading_missing)]);
-
-        let assert_not_ready = |expr: &Expr, inputs: &HashMap<(Symbol, Symbol), Value>, what| {
-            let res = eval_now(expr, &[], &manager, s, Snapshot::Inputs(inputs));
-            assert!(
-                matches!(res, Err(EvalError::InputNotReady(_))),
-                "{what}: expected InputNotReady, got {res:?}"
+        let mut handle = ManagerHandle::new(manager);
+        handle.create_service(s, vec![]).await.unwrap();
+        handle.with(|manager| {
+            let svc = manager.services.get_mut(&s).unwrap();
+            svc.vars.insert(
+                rec,
+                VarState::new(Value::Record {
+                    fields: vec![(col, Value::Int { val: 99 })],
+                }),
             );
-        };
-
-        // FieldAccess on a service member record
-        assert_not_ready(
-            &Expr::FieldAccess {
-                var: rec,
-                field: col,
-            },
-            &empty,
-            "FieldAccess",
-        );
-
-        // Tuple: record form and positional form
-        assert_not_ready(
-            &Expr::Tuple {
-                val: vec![Expr::KeyVal {
-                    name: k,
-                    value: Box::new(Expr::Variable { name: missing }),
+            let rows = Value::List {
+                vals: vec![Value::Record {
+                    fields: vec![(col, Value::Int { val: 2 })],
                 }],
-            },
-            &empty,
-            "record Tuple",
-        );
-        assert_not_ready(
-            &Expr::Tuple {
-                val: vec![Expr::Variable { name: missing }],
-            },
-            &empty,
-            "positional Tuple",
-        );
+            };
+            svc.vars.insert(tbl, VarState::new(rows.clone()));
+            svc.vars
+                .insert(missing, VarState::new(Value::Int { val: 7 }));
+            let closure_reading_missing = Value::Closure {
+                params: vec![Param { name: a, ty: None }],
+                body: Box::new(Expr::Variable { name: missing }),
+                env: vec![],
+                service_name: s,
+                return_ty: None,
+            };
+            svc.vars
+                .insert(f, VarState::new(closure_reading_missing.clone()));
 
-        // Call closure path
-        assert_not_ready(
-            &Expr::Call {
-                func: Box::new(Expr::Variable { name: f }),
-                args: vec![Expr::Literal {
-                    val: Value::Int { val: 1 },
-                }],
-            },
-            &with_f,
-            "Call closure reading missing member",
-        );
+            let empty = HashMap::new();
+            let with_tbl = HashMap::from([((s, tbl), rows)]);
+            let with_f = HashMap::from([((s, f), closure_reading_missing)]);
 
-        // Fold: missing table, missing identity, 2-arg reducer, curried 1-arg reducer
-        let ok_op2 = Expr::Func {
-            params: vec![Param { name: a, ty: None }, Param { name: b, ty: None }],
-            body: Box::new(Expr::Variable { name: a }),
-            return_ty: None,
-        };
-        assert_not_ready(
-            &Expr::Fold {
-                table_name: tbl,
-                column_name: col,
-                operation: Box::new(ok_op2.clone()),
-                identity: Box::new(Expr::Literal {
-                    val: Value::Int { val: 0 },
-                }),
-            },
-            &empty,
-            "Fold missing table",
-        );
-        assert_not_ready(
-            &Expr::Fold {
-                table_name: tbl,
-                column_name: col,
-                operation: Box::new(ok_op2),
-                identity: Box::new(Expr::Variable { name: missing }),
-            },
-            &with_tbl,
-            "Fold missing identity",
-        );
-        assert_not_ready(
-            &Expr::Fold {
-                table_name: tbl,
-                column_name: col,
-                operation: Box::new(Expr::Func {
-                    params: vec![Param { name: a, ty: None }, Param { name: b, ty: None }],
-                    body: Box::new(Expr::Variable { name: missing }),
-                    return_ty: None,
-                }),
-                identity: Box::new(Expr::Literal {
-                    val: Value::Int { val: 0 },
-                }),
-            },
-            &with_tbl,
-            "Fold 2-arg reducer reading missing member",
-        );
-        assert_not_ready(
-            &Expr::Fold {
-                table_name: tbl,
-                column_name: col,
-                operation: Box::new(Expr::Func {
-                    params: vec![Param { name: a, ty: None }],
-                    body: Box::new(Expr::Func {
-                        params: vec![Param { name: b, ty: None }],
+            let assert_not_ready =
+                |expr: &Expr, inputs: &HashMap<(Symbol, Symbol), Value>, what| {
+                    let res = eval_now(expr, &[], manager, s, Snapshot::Inputs(inputs));
+                    assert!(
+                        matches!(res, Err(EvalError::InputNotReady(_))),
+                        "{what}: expected InputNotReady, got {res:?}"
+                    );
+                };
+
+            // FieldAccess on a service member record
+            assert_not_ready(
+                &Expr::FieldAccess {
+                    record: Box::new(Expr::Variable { name: rec }),
+                    field: col,
+                },
+                &empty,
+                "FieldAccess",
+            );
+
+            // Tuple: record form and positional form
+            assert_not_ready(
+                &Expr::Tuple {
+                    val: vec![Expr::KeyVal {
+                        name: k,
+                        value: Box::new(Expr::Variable { name: missing }),
+                    }],
+                },
+                &empty,
+                "record Tuple",
+            );
+            assert_not_ready(
+                &Expr::Tuple {
+                    val: vec![Expr::Variable { name: missing }],
+                },
+                &empty,
+                "positional Tuple",
+            );
+
+            // Call closure path
+            assert_not_ready(
+                &Expr::Call {
+                    func: Box::new(Expr::Variable { name: f }),
+                    args: vec![Expr::Literal {
+                        val: Value::Int { val: 1 },
+                    }],
+                },
+                &with_f,
+                "Call closure reading missing member",
+            );
+
+            // Fold: missing table, missing identity, 2-arg reducer, curried 1-arg reducer
+            let ok_op2 = Expr::Func {
+                params: vec![Param { name: a, ty: None }, Param { name: b, ty: None }],
+                body: Box::new(Expr::Variable { name: a }),
+                return_ty: None,
+            };
+            assert_not_ready(
+                &Expr::Fold {
+                    table_name: tbl,
+                    column_name: col,
+                    operation: Box::new(ok_op2.clone()),
+                    identity: Box::new(Expr::Literal {
+                        val: Value::Int { val: 0 },
+                    }),
+                },
+                &empty,
+                "Fold missing table",
+            );
+            assert_not_ready(
+                &Expr::Fold {
+                    table_name: tbl,
+                    column_name: col,
+                    operation: Box::new(ok_op2),
+                    identity: Box::new(Expr::Variable { name: missing }),
+                },
+                &with_tbl,
+                "Fold missing identity",
+            );
+            assert_not_ready(
+                &Expr::Fold {
+                    table_name: tbl,
+                    column_name: col,
+                    operation: Box::new(Expr::Func {
+                        params: vec![Param { name: a, ty: None }, Param { name: b, ty: None }],
                         body: Box::new(Expr::Variable { name: missing }),
                         return_ty: None,
                     }),
-                    return_ty: None,
-                }),
-                identity: Box::new(Expr::Literal {
-                    val: Value::Int { val: 0 },
-                }),
-            },
-            &with_tbl,
-            "Fold curried reducer reading missing member",
-        );
+                    identity: Box::new(Expr::Literal {
+                        val: Value::Int { val: 0 },
+                    }),
+                },
+                &with_tbl,
+                "Fold 2-arg reducer reading missing member",
+            );
+            assert_not_ready(
+                &Expr::Fold {
+                    table_name: tbl,
+                    column_name: col,
+                    operation: Box::new(Expr::Func {
+                        params: vec![Param { name: a, ty: None }],
+                        body: Box::new(Expr::Func {
+                            params: vec![Param { name: b, ty: None }],
+                            body: Box::new(Expr::Variable { name: missing }),
+                            return_ty: None,
+                        }),
+                        return_ty: None,
+                    }),
+                    identity: Box::new(Expr::Literal {
+                        val: Value::Int { val: 0 },
+                    }),
+                },
+                &with_tbl,
+                "Fold curried reducer reading missing member",
+            );
 
-        // Map: missing table, missing where, missing body
-        assert_not_ready(
-            &Expr::Map {
-                var: row,
-                table_name: tbl,
-                where_clause: Box::new(Expr::Literal {
-                    val: Value::Bool { val: true },
-                }),
-                body: Box::new(Expr::FieldAccess {
+            // Map: missing table, missing where, missing body
+            assert_not_ready(
+                &Expr::Map {
                     var: row,
-                    field: col,
-                }),
-            },
-            &empty,
-            "Map missing table",
-        );
-        assert_not_ready(
-            &Expr::Map {
-                var: row,
-                table_name: tbl,
-                where_clause: Box::new(Expr::Binop {
-                    op: BinOp::Eq,
-                    expr1: Box::new(Expr::FieldAccess {
-                        var: row,
+                    table_name: tbl,
+                    where_clause: Box::new(Expr::Literal {
+                        val: Value::Bool { val: true },
+                    }),
+                    body: Box::new(Expr::FieldAccess {
+                        record: Box::new(Expr::Variable { name: row }),
                         field: col,
                     }),
-                    expr2: Box::new(Expr::Variable { name: missing }),
-                }),
-                body: Box::new(Expr::FieldAccess {
+                },
+                &empty,
+                "Map missing table",
+            );
+            assert_not_ready(
+                &Expr::Map {
                     var: row,
-                    field: col,
-                }),
-            },
-            &with_tbl,
-            "Map where reading missing member",
-        );
-        assert_not_ready(
-            &Expr::Map {
-                var: row,
-                table_name: tbl,
-                where_clause: Box::new(Expr::Literal {
-                    val: Value::Bool { val: true },
-                }),
-                body: Box::new(Expr::Variable { name: missing }),
-            },
-            &with_tbl,
-            "Map body reading missing member",
-        );
+                    table_name: tbl,
+                    where_clause: Box::new(Expr::Binop {
+                        op: BinOp::Eq,
+                        expr1: Box::new(Expr::FieldAccess {
+                            record: Box::new(Expr::Variable { name: row }),
+                            field: col,
+                        }),
+                        expr2: Box::new(Expr::Variable { name: missing }),
+                    }),
+                    body: Box::new(Expr::FieldAccess {
+                        record: Box::new(Expr::Variable { name: row }),
+                        field: col,
+                    }),
+                },
+                &with_tbl,
+                "Map where reading missing member",
+            );
+            assert_not_ready(
+                &Expr::Map {
+                    var: row,
+                    table_name: tbl,
+                    where_clause: Box::new(Expr::Literal {
+                        val: Value::Bool { val: true },
+                    }),
+                    body: Box::new(Expr::Variable { name: missing }),
+                },
+                &with_tbl,
+                "Map body reading missing member",
+            );
+        });
     }
 }

@@ -225,6 +225,7 @@ the text it displays.
 
 `meerkat/tests/client_button.mkt` demonstrates the design.  It defines a service
 whose `html` renders a value together with a button bound to an action on an
-imported service.  It does not work today: event attributes are not recognised,
-and an `Html` value cannot carry an action.  It should work once this design is
-implemented.
+imported service.  It works in the browser client, and `scripts/test_browser.py`
+clicks its button in headless Chromium.  The rest of the design (binding each
+handler to its element, value-carrying events, reactive handler bindings) is
+#271.

@@ -1,8 +1,8 @@
 # Implementation plan: suspendable execution (#213)
 
-Status: PR 1 (#346), PR 2 (#347) and PR 3 (#350) merged; PR 4a in review (#352);
-PRs 4b, 4c and 5 remain. Originally drafted 2026-12-06 after #28
-completed with slice F (#335).
+Status: complete. PR 1 (#346), PR 2 (#347), PR 3 (#350), PR 4a (#352),
+PR 4b (#361), PR 4c (#364) and PR 5 (#369) are merged. Originally drafted
+2026-12-06 after #28 completed with slice F (#335).
 
 The design is [Suspendable execution](../design/suspendable-execution.md),
 step 4. This plan records the target architecture, the order of work as seven
@@ -358,6 +358,45 @@ overwrite is likely reachable before PR 4c: the RPC pump serves an incoming
 `UpdateServiceRequest` while another update awaits a remote reply. Reproduce it
 that way if so, rather than only after suspension lands.
 
+As built:
+
+- An update checks its patch against the declarations installed before
+  evaluating initializers, for early errors, then re-patches and re-checks
+  against those installed when it commits, with no await in between, and
+  installs that. It replaces the `defs` only of the services it declares, so
+  a service initializing meanwhile keeps its own. `Transaction`'s staged `ast`
+  goes.
+- `create_service` computes its graphs from the installed declarations plus
+  its own, and adds its own to `unified_ast` only on commit. A code update
+  applied while it initializes cannot read the uncommitted service, and the
+  failure path's removal and its debug assertion go. Once its participants
+  have committed, it recomputes its graphs from the declarations installed
+  then and, if an update changed them meanwhile, statically checks its own
+  against them, publishing with no await in between. A failure discards the
+  instance and restores any service it replaced: initialization only reads
+  participants, so discarding it after their commit is as good as an abort.
+  Nothing reached the replaced service while it was set aside, so it is
+  restored with its graphs rebuilt, its remote inputs subscribed to afresh
+  and its defs recomputed. The remote pairs initialization read seed each
+  def's inputs for the graphs it is published with, keeping deliveries
+  received meanwhile that they have not overtaken.
+  What initialization read stays locked until then, but not what its
+  closures would read when applied, nor the types it relies on.
+- `admitted_updates: BTreeMap<(peer, request_id), Admission>` holds each
+  admission as `Applying` or `Completing`. A peer repeating a request ID still
+  pending is refused without touching the admission under it.
+- Reproduced through the RPC pump:
+  `update_applied_during_another_keeps_its_declarations` and
+  `update_applied_during_service_creation_sees_only_installed_services` fail
+  with their fixes reverted, as do
+  `service_creation_is_refused_when_an_update_meanwhile_breaks_its_types`
+  (an update during initialization or during the commit) and
+  `service_created_during_an_update_follows_what_its_functions_read_now`,
+  `service_created_during_an_update_keeps_the_remote_pairs_it_read` and
+  `service_restored_after_a_failed_replacement_is_recomputed`.
+  Also `updates_from_two_peers_under_one_request_id_are_admitted_apart` and
+  `committed_update_reports_its_freed_locks_for_waking`.
+
 ### PR 4c: the handle and suspended execution
 
 The behaviour change. With PRs 4a and 4b merged, this PR stays focused on the
@@ -494,6 +533,139 @@ interleaving tests.
   own task in oldest-first order rather than run inline. PR 5 deletes this
   re-dispatch.
 
+As built:
+
+- `ManagerHandle` (`runtime/exec/handle.rs`) and the operations over it in
+  `runtime/exec/`: `read.rs` (reads, compute-on-read, participant reads),
+  `action.rs` (originator transactions and their retry, participant actions,
+  composed actions), `commit.rs` (commit, abort and their forwarding),
+  `lock.rs` (lock groups), `serve.rs` (`Work` and serving it, source fetches)
+  and `service.rs` (service creation, imports, declarations, first-value
+  waits). Each is `with`, await, `with` again, over synchronous `Manager`
+  steps such as `begin_read`/`memoise`/`finish_lookup`,
+  `send_remote_action`/`finish_remote_action`, `commit_stamp`/
+  `install_writes`/`freeze_participants`, `lock_locally`, and
+  `begin_creation`/`install_creation`/`add_def`/`check_creation`/
+  `publish_creation`. `update::Transaction::{apply, poll}` take the handle; an
+  update now installs and propagates locally before forwarding to remote
+  owners, with no await between.
+- The evaluator's live source is `Txn { handle, tid, frames }`. Each
+  execution owns its computation frames, so `Transaction.computing` goes; a
+  frame already on the stack is a cycle. `begin_read` returns
+  `Read::{Done, Compute, Remote}`; `Wait` comes with PR 5's lock waits.
+- A `ReplyWait`'s mailbox carries `Result<MeerkatMessage, EvalError>`, so the
+  `Manager` can fail a wait it no longer serves: an abort fails the pending
+  requests made for its transaction (reads, actions, lock requests), and the
+  shutdown deadline (`stop_waiting`) and the network's closure fail them all.
+  A wait that ends without a reply reports its transaction's abort, if that
+  is why; a reply that came is decoded first, and only a success is refused
+  under an aborted transaction, so a failure keeps its cause.
+- `Manager::dispatch` returns `Option<Work>`: `Parked` (a lookup, action or
+  lock request under a transaction, entered synchronously so an abort that
+  arrives before its task runs finds it; it may still park), `Lookup` and
+  `Action` outside a transaction, `Update` (admitted synchronously),
+  `ForwardCommit` and `ForwardAbort`. `take_woken` starts the woken parked
+  requests, oldest first, for the loop to spawn after each event.
+- The transition table is `Manager::begin_participant_commit` and
+  `Manager::abort_txn`. An originator's `check_commit` also refuses while
+  another execution of its transaction runs, before anything is installed.
+  A participant request still executing when its transaction is aborted
+  answers with its error. An `Abort` of an `Aborted` entry forwards to the
+  participants not yet told, so none is told twice and none is left out.
+- Aborts flow down from the originator. A participant whose execution fails
+  (`Manager::fail_txn`) marks its entry `Aborted` and releases its locks, but
+  leaves its own participants to its originator's abort, which reaches them
+  through that entry; the entry goes once they are told. Before, it aborted
+  them itself, and along a cycle that abort reached a node above it and,
+  under this PR's wake on abort, woke that node's wait for this very reply,
+  replacing the failure's cause, such as a refused read-back, with
+  "received an abort" on every node up the chain.
+  `real_network_readback_cycles` covers this for five cycle shapes.
+- A local update's first-value wait is an admission like a peer's, whose
+  outcome goes to a oneshot (`UpdateReply::Local`), completed by
+  `complete_code_updates` after each event or at its deadline. A peer's
+  admitted update runs under an `Admitted` guard (`exec/serve.rs`) that,
+  dropped unretired with its task, retires the admission and answers the peer.
+- A task's `with` (through a forked handle) signals the loop
+  (`ManagerHandle::changed`, a `Notify` beside its two waits), which then
+  does what it does after every event: start woken parked requests, complete
+  held updates, recompute its deadline and check watches. Without it, a lock
+  released or a first-value deadline added by a task waiting on nothing the
+  loop could see was noticed only when unrelated traffic arrived.
+- A nested lock request that fails after its outer execution finished
+  removes the `Aborted` entry it was the last execution of
+  (`Manager::leave_txn`).
+- A peer's update under a transaction is entered when admitted, like
+  `Work::Parked`, so an abort arriving before its task runs stops it. One
+  whose transaction is already committing or aborted is refused then: a
+  commit could finish, and remove the entry, before the update ran.
+- Smaller lifecycle edges, from review:
+  - A woken waiter that ends without taking the lock it was woken for, such
+    as one aborted before its task ran, passes the lock to the next waiter
+    (`Manager::pass_on`).
+  - Past the shutdown deadline, a request that would park is refused, and
+    an update applied after the sweep is answered at once.
+  - A held update past its deadline still takes the events already queued
+    then, in one bounded pass, as the first-value pump did. Only that
+    maintenance, and shutdown, time held updates out; handling another
+    event, or holding another update, answers only those ready.
+  - A second update under a transaction another update has joined is
+    refused on arrival.
+  - Imports do not count a service another session is still creating.
+  - Registrations of waits dropped before their reply are reaped.
+  - Operations on a forked handle are not safe to cancel midway: an
+    embedder drives them to completion or spawns them, as the runtime does
+    with commands.
+- Rule 8's panics are fatal. A panic unwinding out of `with` poisons the
+  shared `Manager`: every later `with`, through any handle, panics rather
+  than reach a half-mutated state, even in a task that runs before the loop
+  does. Each task also runs supervised, its panic kept for the loop, which
+  raises it at its next event, so the node stops, and shutdown is not left
+  counting the task. Embedders' tasks from `Runtime::spawn` are supervised
+  alike.
+- `Runtime` is `{ local_set, state }`. A sessionful command runs as a task
+  with a copy of its session's bindings and clock and sends a `Boundary`
+  after each statement; the loop records them, shows the output, checks
+  watches and acknowledges. A `Watch` command is handled by the loop when its
+  turn comes. Commands submitted during `bootstrap` run then; a stop waits for
+  `run`. `Runtime::{with, fork, spawn, serve_until}` serve embedders and the
+  fixture, `Runtime::manager` goes, and `Node::on_manager_startup` became
+  `on_runtime_startup`, returning the runtime.
+- `meerkat-wasm` runs on a `Runtime`. A click submits
+  `Command::Action { statements: [do <handler>] }`, so the server runs the
+  handler as a participant of the click's transaction, committed by a
+  `Commit`, where it was a standalone remote action. Checked in headless
+  Chrome against `meerkat/tests/s1.mkt` served over WebSocket: loading
+  `client_button.mkt` renders `z = 2`, a click re-renders `z = 4`, and two
+  simultaneous clicks run as concurrent actions and both apply (`z = 8`).
+- Deleted: `Manager::{serve_until, send_and_await_reply,
+  serve_network_events, dispatch_network_events, dispatch_events,
+  dispatch_runtime_event, receive_event, try_incoming, take_deferred_network,
+  serve_request, run_and_reply_or_park, wake_freed, doom_running_txn,
+  await_first_values}`, the `serve` flag, `deferred_events`, `inbox`,
+  `Transaction.computing` and `TxnEntry::{can_commit, can_abort}`; in the
+  fixture, `attach_runtime` and `testing::inbox`; in the browser client, the
+  `try_borrow_mut` spin loops and its `await_holding_refcell_ref` allowance.
+- Evidence: `exec::tests` covers the abort of a suspended participant (a
+  racing `Commit` refused, its locks released while its abort forwarding
+  waits, that forwarding sent once), Option A on a participant (refused while
+  executing, first commit of an idle one, repeated and diamond commits
+  answered without forwarding, an abort during commit), the two-node update
+  cycle completing well within the reply timeout, a dropped update task
+  retiring its admission, actions and peer reads proceeding while an action
+  waits, sessions ordered beside each other with watches using their
+  session's bindings, and shutdown with a dropped result and with a
+  participant still committing at the drain deadline. Each was checked to
+  fail with the behaviour it covers removed, except the update cycle, which
+  guards against the deadlock the pump's deferral caused.
+  `driver::tests` and `manager::read_back_tests` keep each earlier test's
+  checks; those of the pump were rewritten for what replaces it (for
+  example `rpc_wait_blocks_no_command_or_commit_and_an_abort_is_acknowledged_at_once`,
+  `outer_request_resumes_while_a_nested_request_still_waits`,
+  `abort_forwarding_keeps_the_entry_aborted_until_acknowledged`). A
+  sessionful command queued behind its session's running one when the stop
+  arrives is rejected, as for one behind the stop.
+
 ### PR 5: lock waits replace parking, replay and wait retries
 
 - Enable successful read-backs with replay removal in this PR. A read-back
@@ -567,6 +739,118 @@ interleaving tests.
 hand-back and wait retries without replacing them with a second compatibility
 execution lifecycle. Measure the final diff during implementation; preserving
 behavioral coverage matters more than a projected line-count reduction.
+
+As built:
+
+- `Manager::lock(tid, Want)` takes one lock, recorded in `tid`'s entry, or
+  registers a `Waiter` for it in the same step and returns
+  `Blocked::Wait(grant)`. The acquisitions return `Acquire::{Held, Wait}`; a
+  die stays `EvalError::WaitDieAbort`. Every step that takes locks
+  (`begin_read`, `begin_write`, `check_buffered_writes`, `lock_locally`,
+  `begin_creation`) returns `Result<_, Blocked>`, and runs inside
+  `ManagerHandle::locking`, which awaits the grant and runs the step again,
+  finding the granted lock held. Steps are written to be run again: a
+  repeated read lock is kept, not re-taken, and `assign` and
+  `append_table_row` buffer only after `begin_write` has the lock, so a
+  value is never cloned for a retry.
+- Waiters are kept per service, not per `WaitKey`, oldest first, and
+  `WaitKey` goes. `Manager::wake(service)` settles that service's waiters
+  in age order, after any release (`release_all_locks`, now the one place
+  locks are released) and after any grant (`lock`): each acquisition runs
+  again, and is granted or told to die, or waits on. Settling the whole
+  service at once covers a `Service` want waiting on one member after
+  another, and member waiters behind a new service lock, with one rule, so
+  no waiter moves between queues. A waiter whose receiver is closed is
+  dropped, and one whose transaction no longer takes locks
+  (`TxnEntry::accepts_locks`) is refused. `pass_on` and the loop's
+  `take_woken` go: the grant wakes the task itself.
+- `lock` refuses a transaction that no longer takes locks, aborted or past
+  closing its lock admission, before acquiring or waiting. Closing it
+  (`freeze_participants`) fails the transaction's waiters, so a lock request
+  waiting under a committing transaction is never granted a lock nothing
+  would release. A service lock weighs wait-die against the oldest holder
+  of any member, not the first one met.
+- The three ways a transaction is aborted here, a failed participant
+  (`fail_txn`), its originator's own abort (`begin_abort`) and a peer's
+  (`abort_txn`), share `Manager::doom`, which fails its executions' reply
+  and lock waits; `stop_waiting` fails them all, and past the shutdown
+  deadline `lock` refuses to wait.
+- Keepalives come from `Manager::served`, the requests being served,
+  registered when dispatch starts their work and removed by
+  `finish_serving` when answered, for transactional and standalone requests
+  alike. `owes_peers` no longer counts waiting work: it is a task the runtime
+  counts.
+- Defs being computed on read are marked on the transaction's entry
+  (`TxnEntry::compute`, released by a guard on every exit), as well as each
+  execution keeping its own frames of reads. A read reaching a def being
+  computed, here or through a read-back from another node, is a cycle,
+  which a transaction's own write of a function value can make across
+  nodes; checking only the execution's frames let it recurse between them.
+- Shutdown bounds the commands it lets finish by `REPLY_TIMEOUT`, as it
+  bounds the peer drain: a command can now wait indefinitely for a lock,
+  such as one a participant holds whose originator never decides, so past
+  that deadline its waits end with an error and later ones are refused.
+  The originator's old bounded retry used to end such a wait.
+- `execute_transaction` passes every failure, including one from its
+  commit's lock step, through `finish_txn`, so a doomed attempt is never
+  retried.
+- `ParkedRequest` became `TxnRequest` and `Work::Parked` became
+  `Work::Joined`, answered by `Manager::answer`.
+- Read-backs are served: the dispatcher's rejection arms,
+  `read_back_error`, `refused_request_error`, `is_txn_executing` and
+  `TxnEntry::is_executing` go, leaving `start_request`'s refusal of
+  committing or aborted transactions. Memoised defs are forgotten whenever
+  a request joins the transaction (`enter_txn`), not only from idle, and
+  again when a composed action returns (`finish_remote_action`): a
+  read-back may follow, or be followed by, a write its caller made to what
+  an earlier read-back computed a def from.
+- `Manager::lock` refuses an aborted transaction before acquiring or
+  waiting, so a waiter granted its lock and aborted before it runs again
+  fails rather than registering a wait its abort can no longer end.
+- A participant request that fails (`ManagerHandle::finish_participant`,
+  shared by reads, actions and lock requests) fails its transaction
+  (`fail_txn`) only when it was the transaction's only execution here. One
+  nested in another, such as a read-back or a lock request into a suspended
+  execution, leaves the transaction to that execution, with the locks and
+  participants it added: the failure reaches the transaction's originator
+  through its reply, and the originator's abort releases them. This replaces
+  the scoped rollback (`rollback_locks`, `adopt`, `TxnEntry::adopted`,
+  `LockAcquisition`) and the transaction-wide abort a failed nested lock
+  request sent the peers it added (raised on #350), and keeps the failure's
+  own cause, rather than an abort, as the error on every node up the chain.
+- Deleted as the plan lists, and also `WaitKey`, `describe_wait_key`,
+  `all_locked_keys` and `release_locks`, and the update's rendering of a
+  wait.
+- Evidence: `manager::lock_tests` covers the lock-grant interleavings above
+  (a release in the same step as the registrations granting the oldest and
+  making younger waiters die, compatible readers granted together, an older
+  reader making a younger waiting writer die, a `Service` waiter moving
+  between member keys, the `T1 < T2 < T3` upgrade schedule, abort and
+  shutdown ending waits, commits and aborts granting waiters), a waiting
+  participant keeping its locks and writes and resuming without running
+  again, and a lock request waiting with its locks held.
+  `read_back_tests` serves the read-backs it rejected:
+  `real_network_readback_cycles` (five cycle shapes, committed),
+  `def_over_the_reader_is_served_as_a_read_back` (a read-back sees the
+  reader's buffered write), `read_back_write_survives_a_later_lock_wait`
+  (the callback's increment commits once), and
+  `failed_read_back_keeps_its_cause_and_cleans_up`,
+  `read_back_memo_is_forgotten_when_the_action_returns` and
+  `repeated_read_back_sees_an_intervening_write`;
+  `an_aborted_waiter_does_not_wait_again` covers the abort after a grant,
+  `closing_lock_admission_ends_a_waiting_lock_request`,
+  `an_originators_abort_ends_nested_waits` and
+  `a_service_lock_dies_behind_any_older_member_holder` the review's other
+  findings, `cross_node_def_cycle_is_reported` a cycle through a
+  read-back, and `shutdown_ends_a_command_waiting_for_a_lock` the bounded
+  command phase.
+  `suspended_action_test.rs` replaces `parked_replay_test.rs`: composed
+  actions before a lock wait run once, successive actions keep earlier
+  writes, and an abort ends a waiting action and reaches its participants.
+  `originator_wait_test.rs` has an older originator wait 600 ms, three times
+  the old retry window, and commit. The update and service-creation paths
+  wait too (`update_waits_for_a_lock_a_younger_transaction_holds`).
+  #320's opposite-direction transfers pass.
 
 ## Rules for suspended work
 
@@ -659,12 +943,12 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
   ages `T1 < T2 < T3`: T2 and T3 hold reads, T1 queues for a write, T2 queues
   an upgrade, then T3 releases. T2 upgrades and completes; T1 then progresses.
   This must not deadlock behind the older queued writer.
-- **Concurrent updates and service creation.** Two concurrent updates to
-  disjoint services (and an update interleaved with `create_service`) preserve
-  both services' `unified_ast` entries and `defs`, and release locks only via
-  `release_locks` after commit.
+- **Concurrent updates and service creation** (written in PR 4b). Two
+  concurrent updates to disjoint services (and an update interleaved with
+  `create_service`) preserve both services' `unified_ast` entries and `defs`,
+  and release locks only via `release_locks` after commit.
 - **Update admission** under interleaving, including two peers using the same
-  request ID, and #213's cancellation regression: the peer's full quota is
+  request ID (written in PR 4b), and #213's cancellation regression: the peer's full quota is
   restored exactly once along with RPC/transaction cleanup. Separately drop
   only a command result and verify that execution still completes.
 - **Watches and browser concurrency.** A delivery arriving while a session's
@@ -690,8 +974,8 @@ Write these tests before the code they cover, in PR 4b, PR 4c or PR 5:
 ## Verification
 
 For every PR, run the checks in `.github/workflows/ci.yml`: formatting, Clippy
-with `-D warnings`, the wasm check of `meerkat-lib`, all workspace tests with
-the `multiple_message` exclusion, and CLI `--help`; then
+with `-D warnings`, the wasm check of `meerkat-lib`, all workspace tests,
+and CLI `--help`; then
 `cargo build -p meerkat` and `python3 scripts/test_mkn.py`.
 Separately, run `cargo check -p meerkat-wasm --target wasm32-unknown-unknown`:
 CI does not currently check that crate. Check #244 and #313 before attributing

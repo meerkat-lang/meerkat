@@ -13,7 +13,7 @@ issues and branches before starting a unit.
 
 | When | Units |
 | --- | --- |
-| Now, independently | #86 (lexical closure capture), A (startup history: #285 item 1), B (one traversal, union locks), C (#293: no writes to defs), D1 (spike: checking without execution), X (example corpus) |
+| Now, independently | ~~#86 (lexical closure capture)~~ (done), A (startup history: #285 item 1), B (one traversal, union locks), C (#293: no writes to defs), D1 (spike: checking without execution), X (example corpus) |
 | After #86 and D1, alongside task 12 | E1 (pure update checking), then E2 (ordered execution and staged vars); F follows E1, G follows installed-state checking |
 | After E1 | D2 (effect-system design and prototype: type and kind changes, stored functions, live metadata) |
 | After C, D2 and E1 | H1 (static type/kind migration checks); no initializer execution required |
@@ -89,8 +89,8 @@ through the CLI; the rest are from reading the code.
 | `update.rs` traversals | Lock collection, evaluation, `unvalued_defs` and `declared` each walk `Stmt::Update`/`Stmt::Service` separately | B |
 | `tt/check.rs` `ActionStmt::Assign`; `Manager::assign` | Assigning to a def type-checks and succeeds at runtime, and the next recompute overwrites it (ran; #293) | C |
 | `node.rs` `static_checks`, `update.rs` `try_apply` | Run whole-program `check_program` on the merged declarations | E |
-| `interpreter/evaluator.rs` capture filters for `Expr::Func` and `Expr::Action`; `graphs/effects.rs` capture filter in `visit_expr`, and the `shadowing` second pass in `member_value` and `check` | A closure drops a local that shares its name with an existing member and reads the member instead (#86). The effects analysis mirrors this with positions, so capture depends on which members exist when the closure is created | #86 |
-| `graphs/effects.rs` `forward_reference` | Compares declaration positions (`initializing: Option<Position>`) | E1 |
+| `interpreter/evaluator.rs` capture filters for `Expr::Func` and `Expr::Action`; `graphs/effects.rs` capture filter in `visit_expr`, and the `shadowing` second pass in `member_value` and `check` | A closure drops a local that shares its name with an existing member and reads the member instead (#86). The effects analysis mirrors this with positions, so capture depends on which members exist when the closure is created | #86 (done) |
+| `graphs/effects.rs` `forward_reference` | Compares declaration positions (`Declared::at`) | E1 |
 | `graphs/effects.rs` `read` | Discards a def's own reads, as suited to reading an initialized cached value; that does not establish safety of later compute-on-read after dependencies change | E1 (check code activated by derived reads in the current view) |
 | `tt/check.rs` `type_of_member` | Fast path returns a member's type from `local_services` before inferring its declaration | E1 (seed with var types established by earlier steps) |
 | `update.rs` `try_apply` | Evaluates var initializers per update statement; results go to `self.values`, which later initializers cannot see | E2 |
@@ -125,6 +125,18 @@ from the prose, gives every later unit its tests, and gives the formal
 semantics concrete cases to check against.
 
 ### #86. Lexical closure capture (before E1)
+
+Done (2026-12-21). Both evaluator filters and the effects analysis's are
+gone, and with them its initialization context: `initializing`, the
+`shadowing` flag, the second pass in `member_value`, the re-analysis in
+`check`, and the position and capture-sensitivity components of its cache
+keys. Startup evaluates var initializers with no locals, reading earlier
+members through the transaction as code updates already did. Tests: the
+`node.rs` tests for shadowing parameters, `let`s and `map` row variables,
+and for live member reads from closures stored by var initializers; the
+analysis test `captured_local_named_like_a_member_is_no_read`; and
+`test_captured_local_named_like_a_member_is_no_read`, a program the old
+analysis rejected as a cycle.
 
 Fix #86 first. A closure captures every local free in its body, including one
 named like a service member, whatever members exist when it is created. Fix

@@ -59,21 +59,31 @@ async fn update_service_code(node: &mut TestNode, code: &str) -> Result<(), Eval
 }
 
 #[tokio::test]
-async fn serialized_record_field_updates_preserve_their_results() {
-    for expression in [
-        "{f: 1}.f",
-        "{f: 1, g: 2}.f",
-        "{r: {f: 1}}.r.f",
-        "(if true then {f: 1} else {f: 2}).f",
-        "s.r.f",
-        "s.mk(1).f",
+async fn serialized_record_and_call_updates_preserve_their_results() {
+    for (expression, expected) in [
+        ("{f: 1}.f", 1),
+        ("{f: 1, g: 2}.f", 1),
+        ("{f: (1 + 2)}.f", 3),
+        ("{f: (if true then 1 else 2)}.f", 1),
+        ("{r: {f: 1}}.r.f", 1),
+        ("(if true then {f: 1} else {f: 2}).f", 1),
+        ("s.r.f", 1),
+        ("s.mk(1).f", 1),
+        ("(if true then s.f else s.g)(1)", 2),
+        ("(if false then s.f else s.g)(1)", 3),
     ] {
-        let initial = "service s { var r = {f: 1}; def mk = fn(n: int) => {f: n}; }";
+        let initial = "service s {
+            var r = {f: 1}; def mk = fn(n: int) => {f: n};
+            def f = fn(n: int) => n + 1; def g = fn(n: int) => n + 2;
+        }";
         let source = format!("update s {{ def result: int = {expression}; }}");
         let mut local = TestNode::new(initial).await;
         update_service_code(&mut local, &source).await.unwrap();
         let [service, result] = local.syms(["s", "result"]);
-        assert_eq!(local.stored_value(service, result), Value::Int { val: 1 });
+        assert_eq!(
+            local.stored_value(service, result),
+            Value::Int { val: expected }
+        );
 
         // Forwarded code updates use source text, so exercise the formatter,
         // receiver's parser, and update transaction together.
@@ -94,7 +104,7 @@ async fn serialized_record_field_updates_preserve_their_results() {
         let [service, result] = receiver.syms(["s", "result"]);
         assert_eq!(
             receiver.stored_value(service, result),
-            Value::Int { val: 1 },
+            Value::Int { val: expected },
             "{source} -> {payload}"
         );
     }

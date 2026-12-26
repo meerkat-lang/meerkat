@@ -562,7 +562,13 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             format!("{{{}}}", elems.join(", "))
         }
         Expr::KeyVal { name, value } => {
-            format!("{}: {}", interner.get(*name), format_expr(value, interner))
+            // The parser currently gives `name: value` unary precedence.
+            // Preserve explicit grouping in `{f: (1 + 2)}` until that changes.
+            format!(
+                "{}: {}",
+                interner.get(*name),
+                format_operator_operand(value, interner)
+            )
         }
         Expr::Variable { name } => interner.get(*name).to_string(),
         Expr::Unop { op, expr } => {
@@ -603,7 +609,11 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         }
         Expr::Call { func, args } => {
             let arg_strs: Vec<String> = args.iter().map(|a| format_expr(a, interner)).collect();
-            format!("{}({})", format_expr(func, interner), arg_strs.join(", "))
+            format!(
+                "{}({})",
+                format_postfix_receiver(func, interner),
+                arg_strs.join(", ")
+            )
         }
         Expr::Action(stmts) => {
             let stmts_str: Vec<String> = stmts
@@ -626,7 +636,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         ),
         Expr::FieldAccess { record, field } => format!(
             "{}.{}",
-            format_operator_operand(record, interner),
+            format_postfix_receiver(record, interner),
             interner.get(*field)
         ),
         Expr::Table { records, .. } => {
@@ -677,15 +687,21 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
 
 fn format_operator_operand(expr: &Expr, interner: &Interner) -> String {
     let source = format_expr(expr, interner);
-    // Preserve grouping for nested operators, `if`, and field receivers:
-    // `(-a).f` must not become `-a.f`.
-    if matches!(
-        expr,
-        Expr::Unop { .. } | Expr::Binop { .. } | Expr::If { .. }
-    ) {
+    // Preserve the tree when a nested binary operation or `if` is parsed again.
+    if matches!(expr, Expr::Binop { .. } | Expr::If { .. }) {
         format!("({source})")
     } else {
         source
+    }
+}
+
+fn format_postfix_receiver(expr: &Expr, interner: &Interner) -> String {
+    // Calls and field access bind tighter than unary operators. Only these
+    // receivers need extra grouping; ordinary arithmetic keeps its spelling.
+    if matches!(expr, Expr::Unop { .. }) {
+        format!("({})", format_expr(expr, interner))
+    } else {
+        format_operator_operand(expr, interner)
     }
 }
 
@@ -846,7 +862,7 @@ mod tests {
     #[test]
     fn flat_operator_source_keeps_its_spelling() {
         let mut interner = Interner::new();
-        for source in ["a + b", "a - b", "a && b", "!a", "-a"] {
+        for source in ["a + b", "a - b", "a && b", "!a", "-a", "a + -b", "--a"] {
             let expression = parse_formatted_expression(source, &mut interner);
             assert_eq!(format_expr(&expression, &interner), source);
         }
@@ -876,12 +892,33 @@ mod tests {
             "{f: 1, g: 2}",
             "{f: 1}.f",
             "{f: 1, g: 2}.f",
+            "{f: (1 + 2)}.f",
+            "{f: (if b then 1 else 2)}.f",
             "{r: {f: 1}}.r.f",
             "(if true then {f: 1} else {f: 2}).f",
             "(-a).f",
             "(!a).f",
             "s.r.f",
             "f(1).g",
+        ] {
+            let expected = parse_formatted_expression(source, &mut interner);
+            let rendered = format_expr(&expected, &interner);
+            assert_eq!(
+                parse_formatted_expression(&rendered, &mut interner),
+                expected,
+                "{source} -> {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_receivers_keep_their_tree_after_source_round_trip() {
+        let mut interner = Interner::new();
+        for source in [
+            "(if b then f else g)(1)",
+            "(-f)(1)",
+            "(f + g)(1)",
+            "f(1)(2)",
         ] {
             let expected = parse_formatted_expression(source, &mut interner);
             let rendered = format_expr(&expected, &interner);

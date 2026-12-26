@@ -113,6 +113,11 @@ impl StaticError {
             StaticError::Types(tt::check::Error::InvalidTupleArity) => {
                 "type check error: invalid tuple arity.".to_string()
             }
+            StaticError::Types(tt::check::Error::InvalidInsertRow { table, reason }) => format!(
+                "type check error: insert into table '{}': {}.",
+                interner.get(*table),
+                reason
+            ),
             StaticError::Types(tt::check::Error::NotAFunction) => {
                 "type check error: not a function.".to_string()
             }

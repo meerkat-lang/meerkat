@@ -95,7 +95,7 @@ impl StaticError {
             StaticError::Types(tt::check::Error::InvalidInsertRow { table, reason }) => format!(
                 "type check error: insert into table '{}': {}.",
                 interner.get(*table),
-                reason
+                reason.render(&|s| interner.get(s).to_string())
             ),
             StaticError::Types(tt::check::Error::NotAFunction) => {
                 "type check error: not a function.".to_string()

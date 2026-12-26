@@ -1243,13 +1243,10 @@ fn tuple(val: Vec<Expr>) -> Expr {
 /// The Debug text of an `InvalidInsertRow` error, which carries the reason.
 /// Matched on the text so this module still compiles on commits without the variant.
 fn insert_reason(res: Result<(), Error>) -> String {
-    let text = format!("{:?}", res);
-    assert!(
-        text.starts_with("Err(InvalidInsertRow"),
-        "expected InvalidInsertRow, got {}",
-        text
-    );
-    text
+    match res {
+        Err(e @ Error::InvalidInsertRow { .. }) => e.to_string(),
+        other => panic!("expected InvalidInsertRow, got {:?}", other),
+    }
 }
 
 /// Verify that every accepted row shape type checks, in a test block and in an action
@@ -1314,11 +1311,48 @@ fn test_insert_rejects_type_mismatch() {
         check_insert(&mut i, one(), tuple(vec![lit(s())]), true),
     ];
     for res in cases {
+        let r = insert_reason(res);
         assert!(
-            matches!(res, Err(Error::TypeMismatch { .. })),
-            "expected TypeMismatch, got {:?}",
-            res
+            r.contains("type mismatch: expected int, found string"),
+            "{}",
+            r
         );
+        assert!(r.contains("column '"), "{}", r);
+    }
+}
+
+/// Verify that an empty row is accepted only for a table with no columns
+#[test]
+fn test_insert_empty_row() {
+    let mut i = Interner::new();
+    assert!(check_insert(&mut i, vec![], tuple(vec![]), false).is_ok());
+    assert!(check_insert(&mut i, vec![], tuple(vec![]), true).is_ok());
+    let r = insert_reason(check_insert(
+        &mut i,
+        vec![("a", TableType::Int)],
+        tuple(vec![]),
+        false,
+    ));
+    assert!(r.contains("expected 1 positional values, found 0"), "{}", r);
+}
+
+/// Verify that diagnostics render field names through the interner
+#[test]
+fn test_insert_reason_names_fields() {
+    let mut i = Interner::new();
+    let a = i.insert("a");
+    let res = check_insert(
+        &mut i,
+        vec![("a", TableType::Int), ("b", TableType::Int)],
+        tuple(vec![named(a, lit(Value::Int { val: 7 }))]),
+        false,
+    );
+    match res {
+        Err(Error::InvalidInsertRow { reason, .. }) => {
+            let msg = reason.render(&|s| i.get(s).to_string());
+            assert_eq!(msg, "missing field 'b'");
+        }
+        other => panic!("expected InvalidInsertRow, got {:?}", other),
     }
 }
 

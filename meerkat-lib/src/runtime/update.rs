@@ -554,7 +554,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             | Value::ActionClosure { .. }
             | Value::List { .. }
             | Value::Record { .. }
-            | Value::Range { .. } => val.to_string(),
+            | Value::Range { .. } => val.display(interner).to_string(),
         },
         Expr::Html(_) => "<html>".to_string(),
         Expr::Tuple { val } => {
@@ -889,6 +889,27 @@ mod tests {
         let expression = parse_formatted_expression("fn(input: int) => input", &mut interner);
 
         assert_eq!(format_expr(&expression, &interner), "fn(input: int)[input]");
+    }
+
+    #[test]
+    fn closure_literal_source_uses_parameter_names_from_the_interner() {
+        let mut interner = Interner::new();
+        let param_name = interner.insert("input");
+        let service_name = interner.insert("fixture");
+        let closure = Value::Closure {
+            params: vec![crate::runtime::tt::Param {
+                name: param_name,
+                ty: Some(crate::runtime::tt::Type::Int),
+            }],
+            body: Box::new(Expr::Variable { name: param_name }),
+            env: Vec::new(),
+            service_name,
+            return_ty: None,
+        };
+
+        assert!(
+            format_expr(&Expr::Literal { val: closure }, &interner).starts_with("fn(input: int)")
+        );
     }
 
     #[test]

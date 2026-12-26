@@ -53,7 +53,8 @@ async fn run_test_block(
 /// The statements of `action { <body> }`, resolved in `service`, which runs
 /// them
 fn action(m: &mut TestNode, service: &str, body: &str) -> Vec<ActionStmt> {
-    m.with(|m| testing::parse_action(m, service, body)).unwrap()
+    m.with(|m| testing::parse_action(m, service, &[], body))
+        .unwrap()
 }
 
 /// Create a service from source after startup, as a code update would

@@ -1219,7 +1219,7 @@ mod tests {
     /// Run `body` as an action of `service`
     async fn run(node: &mut TestNode, service: &str, body: &str) -> Result<(), EvalError> {
         let stmts = node
-            .with(|m| crate::runtime::testing::parse_action(m, service, body))
+            .with(|m| crate::runtime::testing::parse_action(m, service, &[], body))
             .unwrap();
         let service = node.sym(service);
         node.execute_action(service, &stmts).await
@@ -1306,6 +1306,19 @@ mod tests {
         run(&mut node, "a", "assert(f() == 3);").await.unwrap();
     }
 
+    /// A def runs at commit, after every var initializer, so it may read
+    /// another service's member that a later update declares
+    #[tokio::test]
+    async fn defs_read_members_the_transaction_declares_later() {
+        let (mut node, result) = updated(
+            "service a { var n = 0; } service b { var n = 0; }",
+            "update a { pub def f = b.z; } update b { var z = 3; }",
+        )
+        .await;
+        result.unwrap();
+        run(&mut node, "a", "assert(f == 3);").await.unwrap();
+    }
+
     /// An eager initializer sees only the members declared before it: a later
     /// one is not yet there, and a member a later update declares does not
     /// shadow the service it names
@@ -1314,6 +1327,13 @@ mod tests {
         let (_, result) = updated(
             "service s { var x = 0; }",
             "update s { var a = y; var y = 2; }",
+        )
+        .await;
+        assert!(result.is_err());
+
+        let (_, result) = updated(
+            "service a { var n = 0; } service b { var n = 0; }",
+            "update a { var q = b.z; } update b { var z = 3; }",
         )
         .await;
         assert!(result.is_err());

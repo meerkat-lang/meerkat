@@ -427,7 +427,17 @@ async fn node_importing(source: &str, remote: &str, address: &Address) -> (TestN
 }
 
 fn parse_action(node: &mut TestNode, service: &str, body: &str) -> Vec<ActionStmt> {
-    node.with(|m| testing::parse_action(m, service, body))
+    parse_action_using(node, service, &[], body)
+}
+
+/// `parse_action`, for a part of an action whose earlier part binds `locals`
+fn parse_action_using(
+    node: &mut TestNode,
+    service: &str,
+    locals: &[&str],
+    body: &str,
+) -> Vec<ActionStmt> {
+    node.with(|m| testing::parse_action(m, service, locals, body))
         .unwrap()
 }
 
@@ -558,7 +568,7 @@ async fn remote_def_reflects_the_transaction_and_carries_its_history() {
     let mut stmts = vec![remote_do(
         &b_address,
         "e",
-        parse_action(&mut a, "e", "u = 9;"),
+        parse_action_using(&mut a, "e", &["u"], "u = 9;"),
     )];
     stmts.extend(parse_action(&mut a, "a", "x = e.d;"));
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
@@ -706,9 +716,10 @@ async fn composed_action_refreshes_memoised_defs() {
         "e",
         parse_action(&mut a, "e", "u = 9;"),
     ));
-    stmts.extend(parse_action(
+    stmts.extend(parse_action_using(
         &mut a,
         "a",
+        &["z0"],
         "x = z * 100 + z0; assert(keep == 3);",
     ));
     run_with(&mut a, "a", &stmts, [&mut b]).await.unwrap();
@@ -731,7 +742,7 @@ async fn nested_composed_write_refreshes_a_memoised_def() {
     let write_rc = remote_do(&c_address, "rc", parse_action(&mut a, "rc", "r = 7;"));
     let mut stmts = parse_action(&mut a, "a", "let w0 = w;");
     stmts.push(remote_do(&b_address, "mid", vec![write_rc]));
-    stmts.extend(parse_action(&mut a, "a", "x = w * 10 + w0;"));
+    stmts.extend(parse_action_using(&mut a, "a", &["w0"], "x = w * 10 + w0;"));
     run_with(&mut a, "a", &stmts, [&mut b, &mut c])
         .await
         .unwrap();
@@ -757,9 +768,14 @@ async fn participant_forgets_memoised_defs_when_the_transaction_returns() {
     stmts.push(remote_do(
         &c_address,
         "c",
-        parse_action(&mut a, "c", "w = 5;"),
+        parse_action_using(&mut a, "c", &["w"], "w = 5;"),
     ));
-    stmts.extend(parse_action(&mut a, "a", "x = b.y * 10 + y0;"));
+    stmts.extend(parse_action_using(
+        &mut a,
+        "a",
+        &["y0"],
+        "x = b.y * 10 + y0;",
+    ));
     run_with(&mut a, "a", &stmts, [&mut b, &mut c])
         .await
         .unwrap();

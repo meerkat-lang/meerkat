@@ -149,8 +149,8 @@ pub struct Resolver {
     /// Function and action bodies may read any of them
     local_services: HashMap<Symbol, Vec<ServiceDecl>>,
     /// The members of each updated service as its updates are resolved, in
-    /// order: those installed, then each declaration resolved so far. Eager
-    /// initializers see only these
+    /// order: those installed, then each declaration resolved so far. Its own
+    /// declarations see only these
     encountered: HashMap<Symbol, Vec<ServiceDecl>>,
     current_context: Option<Symbol>,
     /// Set while resolving a function or action body. A table used there may
@@ -232,11 +232,13 @@ impl Resolver {
         }
     }
 
-    /// The members of `service` a reference may name. An eager initializer in
-    /// an update sees only those declared before it; anything else sees them
-    /// all
+    /// The members of `service` a reference may name. Outside any function or
+    /// action body, a declaration in an update sees only the members of its
+    /// own service declared before it. Anything else sees all the transaction
+    /// declares: a def that reads another service runs at commit, after every
+    /// var initializer
     fn visible(&self, service: Symbol) -> Option<&Vec<ServiceDecl>> {
-        (self.updating && !self.deferred)
+        (self.updating && !self.deferred && self.current_context == Some(service))
             .then(|| self.encountered.get(&service))
             .flatten()
             .or_else(|| self.local_services.get(&service))

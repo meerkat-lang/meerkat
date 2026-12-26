@@ -157,11 +157,10 @@ impl Value {
             }
             Value::List { vals } => vals.iter().all(Value::is_resolved),
             Value::Record { fields } => captured(fields),
-            Value::Int { .. }
-            | Value::Bool { .. }
-            | Value::String { .. }
-            | Value::Html(_)
-            | Value::Range { .. } => true,
+            Value::Html(html) => html.handlers().iter().all(|(_, v)| v.is_resolved()),
+            Value::Int { .. } | Value::Bool { .. } | Value::String { .. } | Value::Range { .. } => {
+                true
+            }
         }
     }
 

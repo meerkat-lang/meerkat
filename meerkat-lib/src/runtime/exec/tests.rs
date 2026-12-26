@@ -1140,3 +1140,28 @@ async fn create_service_refuses_unresolved_closure_literal() {
     })
     .await;
 }
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "name resolution rewrote")]
+async fn create_service_refuses_unresolved_html_handler() {
+    create_unresolved(|m| {
+        let mut template = crate::runtime::html::HtmlTemplateBuilder::new();
+        template.push_handler(
+            "click".into(),
+            Expr::Variable {
+                name: Symbol::empty(),
+            },
+        );
+        let action = Value::ActionClosure {
+            stmts: vec![ActionStmt::Do(*unresolved(m))],
+            env: Vec::new(),
+            service_net_id: crate::net::ServiceNetId::new("s"),
+        };
+        let html = template.build().render(&[action], &m.interner).unwrap();
+        Expr::Literal {
+            val: Value::Html(html),
+        }
+    })
+    .await;
+}

@@ -562,12 +562,10 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             format!("{{{}}}", elems.join(", "))
         }
         Expr::KeyVal { name, value } => {
-            // The parser currently gives `name: value` unary precedence.
-            // Preserve explicit grouping in `{f: (1 + 2)}` until that changes.
             format!(
                 "{}: {}",
                 interner.get(*name),
-                format_operator_operand(value, interner)
+                format_field_value(value, interner)
             )
         }
         Expr::Variable { name } => interner.get(*name).to_string(),
@@ -692,6 +690,20 @@ fn format_operator_operand(expr: &Expr, interner: &Interner) -> String {
         format!("({source})")
     } else {
         source
+    }
+}
+
+fn format_field_value(expr: &Expr, interner: &Interner) -> String {
+    // The parser currently gives `name: value` unary precedence, so a value
+    // that binds more loosely keeps its grouping until that changes:
+    // `{xs: (0..n)}` must not become `{(xs: 0)..n}`.
+    if matches!(
+        expr,
+        Expr::Range { .. } | Expr::Map { .. } | Expr::Fold { .. } | Expr::Func { .. }
+    ) {
+        format!("({})", format_expr(expr, interner))
+    } else {
+        format_operator_operand(expr, interner)
     }
 }
 
@@ -894,6 +906,8 @@ mod tests {
             "{f: 1, g: 2}.f",
             "{f: (1 + 2)}.f",
             "{f: (if b then 1 else 2)}.f",
+            "{xs: (0..n)}.xs",
+            "{ys: (map (row in t where true) (row.a))}.ys",
             "{r: {f: 1}}.r.f",
             "(if true then {f: 1} else {f: 2}).f",
             "(-a).f",

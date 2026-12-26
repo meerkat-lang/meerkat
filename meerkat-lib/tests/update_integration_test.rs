@@ -65,6 +65,11 @@ async fn serialized_record_and_call_updates_preserve_their_results() {
         ("{f: 1, g: 2}.f", 1),
         ("{f: (1 + 2)}.f", 3),
         ("{f: (if true then 1 else 2)}.f", 1),
+        ("if {xs: (0..3)}.xs == [0, 1, 2] then 1 else 0", 1),
+        (
+            "if {ys: (map (row in t where true) (row.a))}.ys == [] then 1 else 0",
+            1,
+        ),
         ("{r: {f: 1}}.r.f", 1),
         ("(if true then {f: 1} else {f: 2}).f", 1),
         ("s.r.f", 1),
@@ -73,6 +78,7 @@ async fn serialized_record_and_call_updates_preserve_their_results() {
         ("(if false then s.f else s.g)(1)", 3),
     ] {
         let initial = "service s {
+            table t { a: int, b: int, };
             var r = {f: 1}; def mk = fn(n: int) => {f: n};
             def f = fn(n: int) => n + 1; def g = fn(n: int) => n + 2;
         }";

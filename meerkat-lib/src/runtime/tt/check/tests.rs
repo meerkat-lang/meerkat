@@ -1456,3 +1456,34 @@ fn test_insert_rejects_positional_arity_mismatch() {
     ));
     assert!(r.contains("expected 2 positional values, found 3"), "{}", r);
 }
+
+/// A list literal is a positional row when its length and element types match the columns
+#[test]
+fn test_insert_accepts_and_rejects_list_rows() {
+    let mut i = Interner::new();
+    let one = || vec![("a", TableType::Int)];
+    let two = || vec![("a", TableType::Int), ("b", TableType::Int)];
+    let list = |vals: Vec<i32>| {
+        Expr::List(
+            vals.into_iter()
+                .map(|v| lit(Value::Int { val: v }))
+                .collect(),
+        )
+    };
+    for in_action in [false, true] {
+        assert!(check_insert(&mut i, two(), list(vec![1, 2]), in_action).is_ok());
+        assert!(check_insert(&mut i, one(), list(vec![7]), in_action).is_ok());
+        let r = insert_reason(check_insert(&mut i, two(), list(vec![1]), in_action));
+        assert!(r.contains("expected a row of type"), "{}", r);
+        let s = Value::String {
+            val: "x".to_string(),
+        };
+        let bad = Expr::List(vec![lit(Value::Int { val: 1 }), lit(s)]);
+        let r = insert_reason(check_insert(&mut i, two(), bad, in_action));
+        assert!(
+            r.contains("(position 2): type mismatch: expected int, found string"),
+            "{}",
+            r
+        );
+    }
+}

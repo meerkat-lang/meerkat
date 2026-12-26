@@ -639,18 +639,53 @@ impl<'a, 'b> Context<'a, 'b> {
                         found: Box::new(ty),
                     })
                 };
+                // A list literal is a positional row when its length and element types
+                // fit the columns, as the runtime accepts it. Failed attempts restore the
+                // scope depth so they do not leak depth counts into later checks.
+                if let Expr::List(elems) = row {
+                    let columns = table.fields();
+                    if elems.len() == columns.len() {
+                        let depth = self.depth;
+                        let fits = elems
+                            .iter()
+                            .zip(columns)
+                            .all(|(e, (_, c))| self.check_expr(e, c, env).is_ok());
+                        self.depth = depth;
+                        if fits {
+                            return Ok(());
+                        }
+                        if columns.len() > 1 {
+                            // Name the first offending column, as for other positional rows.
+                            for (i, (elem, (name, col_ty))) in elems.iter().zip(columns).enumerate()
+                            {
+                                self.check_insert_column(
+                                    table_name,
+                                    *name,
+                                    Some(i + 1),
+                                    elem,
+                                    col_ty,
+                                    env,
+                                )?;
+                            }
+                        }
+                    }
+                }
                 if let [(column, col_ty)] = table.fields() {
                     // A single value for the one column, or a row of the table's type.
+                    let depth = self.depth;
                     match self.check_expr(row, col_ty, env) {
                         Ok(_) => return Ok(()),
-                        Err(check_err) => match self.infer(row, env, 1) {
-                            Ok(ty) if is_row_of(&ty, &table) => return Ok(()),
-                            _ => {
-                                return Err(insert_column_error(
-                                    table_name, *column, None, check_err,
-                                ))
+                        Err(check_err) => {
+                            self.depth = depth;
+                            match self.infer(row, env, 1) {
+                                Ok(ty) if is_row_of(&ty, &table) => return Ok(()),
+                                _ => {
+                                    return Err(insert_column_error(
+                                        table_name, *column, None, check_err,
+                                    ))
+                                }
                             }
-                        },
+                        }
                     }
                 }
                 let ty = self.infer(row, env, 1)?;

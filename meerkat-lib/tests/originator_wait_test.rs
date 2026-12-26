@@ -50,9 +50,9 @@ async fn test_older_originator_waits_for_a_younger_holder() {
         .unwrap();
     let read = ActionStmt::Assign {
         name: w,
-        expr: Expr::MemberAccess {
-            service_name: p,
-            member_name: get_n,
+        expr: Expr::ServiceAccess {
+            service: p,
+            member: get_n,
         },
     };
 
@@ -122,12 +122,9 @@ async fn test_opposite_direction_transfers_complete_under_contention() {
     let run_client = |mut client: TestNode, from: &'static str, to: &'static str, amount: i32| async move {
         let [teller, from_sym, to_sym, withdraw, deposit] =
             client.syms(["teller", from, to, "withdraw", "deposit"]);
-        let call = |service_name, member_name| {
+        let call = |service, member| {
             ActionStmt::Do(Expr::Call {
-                func: Box::new(Expr::MemberAccess {
-                    service_name,
-                    member_name,
-                }),
+                func: Box::new(Expr::ServiceAccess { service, member }),
                 args: vec![Expr::Literal {
                     val: Value::Int { val: amount },
                 }],

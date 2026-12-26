@@ -13,6 +13,7 @@ use crate::runtime::graphs::analysis::service_declarations;
 use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::interpreter::evaluator::{eval, EvalContext, EvalError};
 use crate::runtime::manager::Manager;
+use crate::runtime::nameres;
 use crate::runtime::txn::{TxnExecution, TxnId, VClock};
 use std::collections::{HashMap, HashSet};
 
@@ -29,11 +30,23 @@ impl Transaction {
     /// Creates a new unstarted atomic update transaction
     ///
     /// Args:
-    ///     `updates` (`Vec<Stmt>`): The service updates to apply
+    ///     `updates` (`Vec<Stmt>`): The service updates to apply. An update
+    ///         may also be given as `service s { … }`, which adds to or
+    ///         replaces the members of `s` as `update s { … }` does
     ///
     /// Returns:
     ///     `Self`: The initialized `Transaction` instance
     pub fn new(updates: Vec<Stmt>) -> Self {
+        let updates = updates
+            .into_iter()
+            .map(|stmt| match stmt {
+                Stmt::Service { name, decls } => Stmt::Update {
+                    service_name: name,
+                    decls,
+                },
+                stmt => stmt,
+            })
+            .collect();
         Self {
             updates,
             values: HashMap::new(),
@@ -52,10 +65,8 @@ impl Transaction {
     ///     `Self`: The initialized `Transaction` instance
     pub fn new_with_id(txn_id: TxnId, updates: Vec<Stmt>) -> Self {
         Self {
-            updates,
-            values: HashMap::new(),
             txn_id: Some(txn_id),
-            entered: None,
+            ..Self::new(updates)
         }
     }
 
@@ -176,25 +187,30 @@ impl Transaction {
         }
 
         // Checked against the declarations installed now, before evaluating
-        // its initializers, and again when it commits
-        handle.with(|m| self.patched_ast(m))?;
+        // its initializers, and again when it commits. Each initializer runs
+        // as name resolution rewrites it against those declarations
+        handle.with(|m| {
+            self.patched_ast(m)?;
+            nameres::resolve_in(m.unified_ast(), [], &mut self.updates).map_err(|e| {
+                EvalError::RuntimeError(format!(
+                    "Static check failed on update: {}",
+                    e.message(&m.interner)
+                ))
+            })
+        })?;
         for (svc_name, decls) in declared(&self.updates) {
             for decl in decls {
-                let (var_name, expr) = match decl {
-                    Decl::VarDecl { name, val, .. } => (*name, val),
-                    Decl::DefDecl { .. } => continue,
-                    Decl::TableDecl { .. } => {
-                        return Err(EvalError::NotImplemented);
-                    }
+                // `lock_groups` has refused tables
+                let Decl::VarDecl { name, val, .. } = decl else {
+                    continue;
                 };
-
                 let mut ctx = EvalContext {
                     handle,
                     service_name: *svc_name,
                     txn: Some(tid),
                 };
-                let value = eval(expr, &[], &mut ctx).await?;
-                self.values.insert((*svc_name, var_name), value);
+                let value = eval(val, &[], &mut ctx).await?;
+                self.values.insert((*svc_name, *name), value);
             }
         }
 
@@ -564,10 +580,14 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         Expr::Html(_) => "<html>".to_string(),
         Expr::Tuple { val } => {
             let elems: Vec<String> = val.iter().map(|e| format_expr(e, interner)).collect();
-            format!("({})", elems.join(", "))
+            format!("{{{}}}", elems.join(", "))
         }
         Expr::KeyVal { name, value } => {
-            format!("{}: {}", interner.get(*name), format_expr(value, interner))
+            format!(
+                "{}: {}",
+                interner.get(*name),
+                format_field_value(value, interner)
+            )
         }
         Expr::Variable { name } => interner.get(*name).to_string(),
         Expr::Unop { op, expr } => {
@@ -608,7 +628,11 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         }
         Expr::Call { func, args } => {
             let arg_strs: Vec<String> = args.iter().map(|a| format_expr(a, interner)).collect();
-            format!("{}({})", format_expr(func, interner), arg_strs.join(", "))
+            format!(
+                "{}({})",
+                format_postfix_receiver(func, interner),
+                arg_strs.join(", ")
+            )
         }
         Expr::Action(stmts) => {
             let stmts_str: Vec<String> = stmts
@@ -621,10 +645,6 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             service_name,
             member_name,
         }
-        | Expr::FieldAccess {
-            var: service_name,
-            field: member_name,
-        }
         | Expr::ServiceAccess {
             service: service_name,
             member: member_name,
@@ -633,15 +653,16 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             interner.get(*service_name),
             interner.get(*member_name)
         ),
+        Expr::FieldAccess { record, field } => format!(
+            "{}.{}",
+            format_postfix_receiver(record, interner),
+            interner.get(*field)
+        ),
         Expr::Table { records, .. } => {
             let records_str: Vec<String> = records
                 .iter()
                 .map(|r| match r {
-                    Expr::Tuple { val } => {
-                        let entries: Vec<String> =
-                            val.iter().map(|e| format_expr(e, interner)).collect();
-                        format!("{{{}}}", entries.join(", "))
-                    }
+                    Expr::Tuple { .. } => format_expr(r, interner),
                     other => format!("{{{}}}", format_expr(other, interner)),
                 })
                 .collect();
@@ -685,11 +706,35 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
 
 fn format_operator_operand(expr: &Expr, interner: &Interner) -> String {
     let source = format_expr(expr, interner);
-    // Preserve the tree when a nested binary operation is parsed again.
-    if matches!(expr, Expr::Binop { .. }) {
+    // Preserve the tree when a nested binary operation or `if` is parsed again.
+    if matches!(expr, Expr::Binop { .. } | Expr::If { .. }) {
         format!("({source})")
     } else {
         source
+    }
+}
+
+fn format_field_value(expr: &Expr, interner: &Interner) -> String {
+    // The parser currently gives `name: value` unary precedence, so a value
+    // that binds more loosely keeps its grouping until that changes:
+    // `{xs: (0..n)}` must not become `{(xs: 0)..n}`.
+    if matches!(
+        expr,
+        Expr::Range { .. } | Expr::Map { .. } | Expr::Fold { .. } | Expr::Func { .. }
+    ) {
+        format!("({})", format_expr(expr, interner))
+    } else {
+        format_operator_operand(expr, interner)
+    }
+}
+
+fn format_postfix_receiver(expr: &Expr, interner: &Interner) -> String {
+    // Calls and field access bind tighter than unary operators. Only these
+    // receivers need extra grouping; ordinary arithmetic keeps its spelling.
+    if matches!(expr, Expr::Unop { .. }) {
+        format!("({})", format_expr(expr, interner))
+    } else {
+        format_operator_operand(expr, interner)
     }
 }
 
@@ -751,8 +796,7 @@ pub fn format_update_source(service_name: Symbol, decls: &[Decl], interner: &Int
 /// The services `updates` declares, each with its declarations
 fn declared(updates: &[Stmt]) -> impl Iterator<Item = (&Symbol, &Vec<Decl>)> {
     updates.iter().filter_map(|stmt| match stmt {
-        Stmt::Service { name, decls }
-        | Stmt::Update {
+        Stmt::Update {
             service_name: name,
             decls,
         } => Some((name, decls)),
@@ -864,9 +908,73 @@ mod tests {
     #[test]
     fn flat_operator_source_keeps_its_spelling() {
         let mut interner = Interner::new();
-        for source in ["a + b", "a - b", "a && b", "!a", "-a"] {
+        for source in ["a + b", "a - b", "a && b", "!a", "-a", "a + -b", "--a"] {
             let expression = parse_formatted_expression(source, &mut interner);
             assert_eq!(format_expr(&expression, &interner), source);
+        }
+    }
+
+    #[test]
+    fn record_and_if_operands_keep_their_spelling() {
+        let mut interner = Interner::new();
+        for source in [
+            "s.r.f",
+            "f(1).g",
+            "(if c then r else s).f",
+            "(if c then a else b) + d",
+        ] {
+            let expression = parse_formatted_expression(source, &mut interner);
+            assert_eq!(format_expr(&expression, &interner), source);
+        }
+    }
+
+    #[test]
+    fn records_and_field_receivers_keep_their_tree_after_source_round_trip() {
+        let mut interner = Interner::new();
+        for source in [
+            "{}",
+            "{1, 2}",
+            "{f: 1}",
+            "{f: 1, g: 2}",
+            "{f: 1}.f",
+            "{f: 1, g: 2}.f",
+            "{f: (1 + 2)}.f",
+            "{f: (if b then 1 else 2)}.f",
+            "{xs: (0..n)}.xs",
+            "{ys: (map (row in t where true) (row.a))}.ys",
+            "{r: {f: 1}}.r.f",
+            "(if true then {f: 1} else {f: 2}).f",
+            "(-a).f",
+            "(!a).f",
+            "s.r.f",
+            "f(1).g",
+        ] {
+            let expected = parse_formatted_expression(source, &mut interner);
+            let rendered = format_expr(&expected, &interner);
+            assert_eq!(
+                parse_formatted_expression(&rendered, &mut interner),
+                expected,
+                "{source} -> {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn call_receivers_keep_their_tree_after_source_round_trip() {
+        let mut interner = Interner::new();
+        for source in [
+            "(if b then f else g)(1)",
+            "(-f)(1)",
+            "(f + g)(1)",
+            "f(1)(2)",
+        ] {
+            let expected = parse_formatted_expression(source, &mut interner);
+            let rendered = format_expr(&expected, &interner);
+            assert_eq!(
+                parse_formatted_expression(&rendered, &mut interner),
+                expected,
+                "{source} -> {rendered}"
+            );
         }
     }
 
@@ -1107,5 +1215,154 @@ mod tests {
             m.release_all_locks(&tid);
             m.leave_and_remove_txn(&tid, owner);
         });
+    }
+
+    /// A node running `program`, and the outcome of applying `updates` to it
+    /// as one code update
+    async fn updated(program: &str, updates: &str) -> (TestNode, Result<(), EvalError>) {
+        let mut node = TestNode::new(program).await;
+        let updates =
+            node.with(|m| crate::runtime::parser::parse_string(updates, &mut m.interner).unwrap());
+        let result = node.poll_update(Transaction::new(updates)).await;
+        (node, result)
+    }
+
+    fn int(node: &mut TestNode, service: &str, member: &str) -> i32 {
+        let [service, member] = node.syms([service, member]);
+        match node.stored_value(service, member) {
+            Value::Int { val } => val,
+            other => panic!("expected an int, got {other:?}"),
+        }
+    }
+
+    /// Run `body` as an action of `service`
+    async fn run(node: &mut TestNode, service: &str, body: &str) -> Result<(), EvalError> {
+        let stmts = node
+            .with(|m| crate::runtime::testing::parse_action(m, service, &[], body))
+            .unwrap();
+        let service = node.sym(service);
+        node.execute_action(service, &stmts).await
+    }
+
+    /// #280: an update's initializers run as name resolution rewrote them, so
+    /// a record field is read from the record, not looked up as a service,
+    /// in the initializer itself and in a function or action it builds
+    #[tokio::test]
+    async fn update_initializers_read_record_fields() {
+        let (mut node, result) = updated(
+            "service s { var r = {a: 1}; var total = 0; }",
+            "update s {
+                var y = r.a + 1;
+                var f = fn () => r.a;
+                var act = action { total = total + r.a; };
+            }",
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(int(&mut node, "s", "y"), 2);
+        run(&mut node, "s", "assert(f() == 1); do act;")
+            .await
+            .unwrap();
+        assert_eq!(int(&mut node, "s", "total"), 1);
+    }
+
+    /// An initializer still reads another service's member
+    #[tokio::test]
+    async fn update_initializer_reads_another_service() {
+        let (mut node, result) = updated(
+            "service t { var z = 3; } service s { var n = 0; }",
+            "update s { var y = t.z; }",
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(int(&mut node, "s", "y"), 3);
+    }
+
+    /// Every declaration of a code update is evaluated, in order, even one a
+    /// later update of the same transaction overwrites: its failure fails the
+    /// whole update, which installs nothing
+    #[tokio::test]
+    async fn overwritten_initializer_still_runs() {
+        let (mut node, result) = updated(
+            "service s { var x = 1; }",
+            "update s { var x = 1 / 0; } update s { var x = 5; }",
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(int(&mut node, "s", "x"), 1);
+    }
+
+    /// A function or action body may read a member declared later in the
+    /// same code update, in the same update or a later one, of its own
+    /// service or another
+    #[tokio::test]
+    async fn deferred_bodies_read_members_the_transaction_declares_later() {
+        let (mut node, result) = updated(
+            "service s { var out = 0; }",
+            "update s { pub def get = fn () => y; pub def act = action { out = y; }; var y = 2; }",
+        )
+        .await;
+        result.unwrap();
+        run(&mut node, "s", "assert(get() == 2); do act;")
+            .await
+            .unwrap();
+        assert_eq!(int(&mut node, "s", "out"), 2);
+
+        let (mut node, result) = updated(
+            "service s { var x = 0; }",
+            "update s { pub def get = fn () => y; } update s { var y = 2; }",
+        )
+        .await;
+        result.unwrap();
+        run(&mut node, "s", "assert(get() == 2);").await.unwrap();
+
+        let (mut node, result) = updated(
+            "service a { var n = 0; } service b { var n = 0; }",
+            "update a { pub def f = fn () => b.z; } update b { var z = 3; }",
+        )
+        .await;
+        result.unwrap();
+        run(&mut node, "a", "assert(f() == 3);").await.unwrap();
+    }
+
+    /// A def runs at commit, after every var initializer, so it may read
+    /// another service's member that a later update declares
+    #[tokio::test]
+    async fn defs_read_members_the_transaction_declares_later() {
+        let (mut node, result) = updated(
+            "service a { var n = 0; } service b { var n = 0; }",
+            "update a { pub def f = b.z; } update b { var z = 3; }",
+        )
+        .await;
+        result.unwrap();
+        run(&mut node, "a", "assert(f == 3);").await.unwrap();
+    }
+
+    /// An eager initializer sees only the members declared before it: a later
+    /// one is not yet there, and a member a later update declares does not
+    /// shadow the service it names
+    #[tokio::test]
+    async fn eager_initializers_see_only_earlier_members() {
+        let (_, result) = updated(
+            "service s { var x = 0; }",
+            "update s { var a = y; var y = 2; }",
+        )
+        .await;
+        assert!(result.is_err());
+
+        let (_, result) = updated(
+            "service a { var n = 0; } service b { var n = 0; }",
+            "update a { var q = b.z; } update b { var z = 3; }",
+        )
+        .await;
+        assert!(result.is_err());
+
+        let (mut node, result) = updated(
+            "service r { var x = 5; } service s { var n = 0; }",
+            "update s { var q = r.x; } update s { var r = {x: 1}; }",
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(int(&mut node, "s", "q"), 5);
     }
 }

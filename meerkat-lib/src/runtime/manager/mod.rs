@@ -16,6 +16,7 @@ use crate::runtime::limits::{
     FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_PENDING_PER_INPUT, MAX_PENDING_UPDATES_PER_PEER,
     REPLY_TIMEOUT,
 };
+use crate::runtime::nameres::{self, Binding};
 use crate::runtime::txn::{
     BufferedWrite, ReadEntry, Sources, Transaction, TxnEntry, TxnExecution, TxnId, TxnState,
     VClock, VarState, Want,
@@ -784,6 +785,19 @@ impl Manager {
         &self.unified_ast
     }
 
+    /// Resolve names in `stmts`, which arrive unchecked, such as REPL input,
+    /// as the static checks resolve a program's: against the services this
+    /// node runs or reaches, with `locals` shadowing them
+    pub fn resolve(&self, stmts: &mut [Stmt], locals: &[(Symbol, Value)]) -> Result<(), String> {
+        let remotes = self
+            .remote_services
+            .keys()
+            .map(|&name| (name, Binding::Service));
+        let locals = locals.iter().map(|&(name, _)| (name, Binding::Value));
+        nameres::resolve_in(&self.unified_ast, remotes.chain(locals), stmts)
+            .map_err(|e| e.message(&self.interner))
+    }
+
     /// The dependency graphs of `services` as installed: what each def reads
     /// through its declaration and the declarations of the functions it
     /// applies. What applying a function reads is part of its type (§1.1 of
@@ -1233,21 +1247,15 @@ impl Manager {
         Ok(())
     }
 
-    /// Add an empty table to the service `creation` builds, returning its
-    /// binding for the initializers after it
-    pub(crate) fn add_table(&mut self, creation: &Creation, name: Symbol) -> (Symbol, Value) {
+    /// Add an empty table to the service `creation` builds
+    pub(crate) fn add_table(&mut self, creation: &Creation, name: Symbol) {
         let mut state = VarState::new(Value::List { vals: vec![] });
         state.sources = Some(Sources::from([(creation.name, name)]));
         self.add_member(creation, name, state, None)
     }
 
     /// Add a var, initialized to `value`, to the service `creation` builds
-    pub(crate) fn add_var(
-        &mut self,
-        creation: &Creation,
-        name: Symbol,
-        value: Value,
-    ) -> (Symbol, Value) {
+    pub(crate) fn add_var(&mut self, creation: &Creation, name: Symbol, value: Value) {
         let mut state = VarState::new(value);
         state.sources = Some(Sources::from([(creation.name, name)]));
         self.add_member(creation, name, state, None)
@@ -1262,7 +1270,7 @@ impl Manager {
         code: Expr,
         value: Value,
         reads: &HashMap<(Symbol, Symbol), ReadEntry>,
-    ) -> Result<(Symbol, Value), EvalError> {
+    ) -> Result<(), EvalError> {
         let service = creation.name;
         // The functions initialization read from remote owners are part of the
         // types of the members read: the graphs follow them before the def's
@@ -1289,7 +1297,8 @@ impl Manager {
         let mut state = VarState::new(value);
         state.vector_clock = vector_clock;
         state.sources = sources;
-        Ok(self.add_member(creation, name, state, Some(code)))
+        self.add_member(creation, name, state, Some(code));
+        Ok(())
     }
 
     fn add_member(
@@ -1298,8 +1307,7 @@ impl Manager {
         name: Symbol,
         mut state: VarState,
         code: Option<Expr>,
-    ) -> (Symbol, Value) {
-        let value = state.value.clone();
+    ) {
         state.latest_write_txn = Some(creation.tid.clone());
         if let Some(service) = self.services.get_mut(&creation.name) {
             service.vars.insert(name, state);
@@ -1307,7 +1315,6 @@ impl Manager {
                 service.defs.insert(name, code);
             }
         }
-        (name, value)
     }
 
     /// The graphs to publish the service `creation` initialized with, once
@@ -4516,9 +4523,9 @@ mod tests {
             ty: None,
             val: Expr::Binop {
                 op: crate::ast::BinOp::Add,
-                expr1: Box::new(Expr::MemberAccess {
-                    service_name: tc.s1,
-                    member_name: tc.y,
+                expr1: Box::new(Expr::ServiceAccess {
+                    service: tc.s1,
+                    member: tc.y,
                 }),
                 expr2: Box::new(Expr::Literal {
                     val: Value::Int { val: 2 },
@@ -4594,9 +4601,9 @@ mod tests {
             ty: None,
             val: Expr::Binop {
                 op: crate::ast::BinOp::Add,
-                expr1: Box::new(Expr::MemberAccess {
-                    service_name: tc.s1,
-                    member_name: tc.y,
+                expr1: Box::new(Expr::ServiceAccess {
+                    service: tc.s1,
+                    member: tc.y,
                 }),
                 expr2: Box::new(Expr::Literal {
                     val: Value::Int { val: 2 },
@@ -4908,9 +4915,9 @@ mod tests {
         let outer: HashMap<(Symbol, Symbol), Value> = [((tc.s1, tc.w), Value::Int { val: 7 })]
             .into_iter()
             .collect();
-        let read_w = Expr::MemberAccess {
-            service_name: tc.s1,
-            member_name: tc.w,
+        let read_w = Expr::ServiceAccess {
+            service: tc.s1,
+            member: tc.w,
         };
         let read = |manager: &Manager| {
             eval_now(&read_w, &[], manager, tc.foo, Snapshot::Inputs(&outer)).unwrap()
@@ -5399,13 +5406,13 @@ mod tests {
             name: z,
             ty: None,
             val: mk_add(
-                Expr::MemberAccess {
-                    service_name: tc.s1,
-                    member_name: a,
+                Expr::ServiceAccess {
+                    service: tc.s1,
+                    member: a,
                 },
-                Expr::MemberAccess {
-                    service_name: tc.s1,
-                    member_name: b,
+                Expr::ServiceAccess {
+                    service: tc.s1,
+                    member: b,
                 },
             ),
             is_pub: true,
@@ -5688,13 +5695,13 @@ mod tests {
                     name: b_z,
                     ty: None,
                     val: mk_add(
-                        Expr::MemberAccess {
-                            service_name: b_s1,
-                            member_name: b_a,
+                        Expr::ServiceAccess {
+                            service: b_s1,
+                            member: b_a,
                         },
-                        Expr::MemberAccess {
-                            service_name: b_s1,
-                            member_name: b_b,
+                        Expr::ServiceAccess {
+                            service: b_s1,
+                            member: b_b,
                         },
                     ),
                     is_pub: true,
@@ -6260,9 +6267,9 @@ mod tests {
                     }),
                 },
             },
-            ActionStmt::Do(Expr::MemberAccess {
-                service_name: tc.s2,
-                member_name: tc.bump,
+            ActionStmt::Do(Expr::ServiceAccess {
+                service: tc.s2,
+                member: tc.bump,
             }),
         ];
         tc.node.execute_action(tc.s1, &stmts).await.unwrap();
@@ -6731,9 +6738,9 @@ mod tests {
                 vec![Decl::DefDecl {
                     name: tc.f,
                     ty: None,
-                    val: Expr::MemberAccess {
-                        service_name: tc.s1,
-                        member_name: tc.x,
+                    val: Expr::ServiceAccess {
+                        service: tc.s1,
+                        member: tc.x,
                     },
                     is_pub: true,
                 }],

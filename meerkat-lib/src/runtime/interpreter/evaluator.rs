@@ -206,18 +206,12 @@ pub(crate) fn eval_now(
         .expect("snapshot evaluation must not suspend")
 }
 
-fn capture_env(
-    env: &[(Symbol, Value)],
-    free_vars: &HashSet<Symbol>,
-    manager: &Manager,
-    service_name: Symbol,
-) -> Vec<(Symbol, Value)> {
-    let service = manager.services.get(&manager.scope_name(service_name));
+/// The bindings of `env` a closure over `free_vars` captures: every local it
+/// names, lexically, including one named like a member of its service (#86).
+/// A free name with no local binding is a member, read when the closure runs
+fn capture_env(env: &[(Symbol, Value)], free_vars: &HashSet<Symbol>) -> Vec<(Symbol, Value)> {
     env.iter()
-        .filter(|(name, _)| {
-            free_vars.contains(name)
-                && !service.is_some_and(|s| s.vars.contains_key(name) || s.defs.contains_key(name))
-        })
+        .filter(|(name, _)| free_vars.contains(name))
         .cloned()
         .collect()
 }
@@ -305,13 +299,22 @@ async fn eval_inner(
             }
             match (op, &val1, &val2) {
                 (BinOp::Add, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
-                    Ok(Value::Int { val: v1 + v2 })
+                    let val = v1
+                        .checked_add(*v2)
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
                 }
                 (BinOp::Sub, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
-                    Ok(Value::Int { val: v1 - v2 })
+                    let val = v1
+                        .checked_sub(*v2)
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
                 }
                 (BinOp::Mul, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
-                    Ok(Value::Int { val: v1 * v2 })
+                    let val = v1
+                        .checked_mul(*v2)
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
                 }
                 (BinOp::Div, Value::Int { val: v1 }, Value::Int { val: v2 }) => {
                     let val = v1.checked_div(*v2).ok_or_else(|| {
@@ -358,7 +361,12 @@ async fn eval_inner(
         Expr::Unop { op, expr } => {
             let val = eval_inner(expr, env, state).await?;
             match (op, val) {
-                (UnOp::Neg, Value::Int { val: v }) => Ok(Value::Int { val: -v }),
+                (UnOp::Neg, Value::Int { val: v }) => {
+                    let val = v
+                        .checked_neg()
+                        .ok_or_else(|| EvalError::RuntimeError("Integer overflow".to_string()))?;
+                    Ok(Value::Int { val })
+                }
                 (UnOp::Not, Value::Bool { val: v }) => Ok(Value::Bool { val: !v }),
                 _ => Err(EvalError::TypeError(
                     "Type error in unary operation".to_string(),
@@ -384,13 +392,10 @@ async fn eval_inner(
         } => {
             let var_binded: HashSet<Symbol> = params.iter().map(|p| p.name).collect();
             let free_vars = free_var(body, &var_binded);
-            let service = state.service_name;
-            let captured_env =
-                state.inspect(|manager| capture_env(env, &free_vars, manager, service));
             Ok(Value::Closure {
                 params: params.clone(),
                 body: body.clone(),
-                env: captured_env,
+                env: capture_env(env, &free_vars),
                 service_name: state.service_name,
                 return_ty: return_ty.clone(),
             })
@@ -403,51 +408,38 @@ async fn eval_inner(
             let action_expr = Expr::Action(stmts.clone());
             let free_vars = free_var(&action_expr, &HashSet::new());
             let service = state.service_name;
-            let (mut captured_env, service_net_id) = state.inspect(|manager| {
-                (
-                    capture_env(env, &free_vars, manager, service),
-                    // Stamp the action with its owning service's identity
-                    // (which embeds this node's address), so it stays
-                    // executable wherever the `closure` travels
-                    manager.service_net_id_for_name(service),
-                )
-            });
+            let mut captured = capture_env(env, &free_vars);
             // This code may run on another node than the action's home, so the
             // functions the action captured here are named before it leaves
             if let EvalSource::Txn { handle, .. } = &mut state.source {
                 handle.with(|manager| {
                     if manager.is_identity(service) {
-                        for (_, value) in &mut captured_env {
+                        for (_, value) in &mut captured {
                             manager.name_services_in_value(value, service)?;
                         }
                     }
                     Ok::<_, EvalError>(())
                 })?;
             }
+            // Stamp the action with its owning service's identity (which
+            // embeds this node's address), so it stays executable wherever
+            // the `closure` travels
+            let service_net_id = state.inspect(|manager| manager.service_net_id_for_name(service));
             Ok(Value::ActionClosure {
                 stmts: stmts.clone(),
-                env: captured_env,
+                env: captured,
                 service_net_id,
             })
         }
 
-        &Expr::FieldAccess { var, field } => {
-            let recv = lookup_name(var, env, state).await?;
-            record_field(&recv, field)
+        Expr::FieldAccess { record, field } => {
+            record_field(&eval_inner(record, env, state).await?, *field)
         }
         &Expr::ServiceAccess { service, member } => state.lookup((service, member)).await,
-        // Unresolved `x.f`. Remains only for the update and REPL paths.
-        &Expr::MemberAccess {
-            service_name,
-            member_name,
-        } => {
-            for (var_name, var_val) in env.iter().rev() {
-                if *var_name == service_name {
-                    return record_field(var_val, member_name);
-                }
-            }
-            state.lookup((service_name, member_name)).await
-        }
+        // Every path resolves the code it runs; only a peer could send this
+        Expr::MemberAccess { .. } => Err(EvalError::RuntimeError(
+            "unresolved member access: name resolution has not run".to_string(),
+        )),
         Expr::Tuple { val } => eval_tuple(val, env, state).await,
         Expr::KeyVal { name, value } => {
             let v = eval_inner(value, env, state).await?;
@@ -885,6 +877,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_int_add_sub_mul_neg_overflow_returns_runtime_error() {
+        let cases = vec![
+            (
+                Expr::Binop {
+                    op: BinOp::Add,
+                    expr1: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MAX },
+                    }),
+                    expr2: Box::new(Expr::Literal {
+                        val: Value::Int { val: 1 },
+                    }),
+                },
+                "add",
+            ),
+            (
+                Expr::Binop {
+                    op: BinOp::Sub,
+                    expr1: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MIN },
+                    }),
+                    expr2: Box::new(Expr::Literal {
+                        val: Value::Int { val: 1 },
+                    }),
+                },
+                "sub",
+            ),
+            (
+                Expr::Binop {
+                    op: BinOp::Mul,
+                    expr1: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MAX },
+                    }),
+                    expr2: Box::new(Expr::Literal {
+                        val: Value::Int { val: 2 },
+                    }),
+                },
+                "mul",
+            ),
+            (
+                Expr::Unop {
+                    op: UnOp::Neg,
+                    expr: Box::new(Expr::Literal {
+                        val: Value::Int { val: i32::MIN },
+                    }),
+                },
+                "neg",
+            ),
+        ];
+        for (expr, name) in cases {
+            let manager = Manager::new(Interner::new());
+            let mut handle = ManagerHandle::new(manager);
+            let mut ctx = EvalContext {
+                handle: &mut handle,
+                service_name: Symbol::empty(),
+                txn: None,
+            };
+            let result = eval(&expr, &[], &mut ctx).await;
+            match result {
+                Err(EvalError::RuntimeError(ref s)) => {
+                    assert_eq!(s, "Integer overflow", "{name} overflow")
+                }
+                other => panic!("Expected Err(EvalError::RuntimeError), got {:?}", other),
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_list_and_range_evaluation() {
         let manager = Manager::new(Interner::new());
         let mut handle = ManagerHandle::new(manager);
@@ -1245,7 +1304,7 @@ mod tests {
             // FieldAccess on a service member record
             assert_not_ready(
                 &Expr::FieldAccess {
-                    var: rec,
+                    record: Box::new(Expr::Variable { name: rec }),
                     field: col,
                 },
                 &empty,
@@ -1357,7 +1416,7 @@ mod tests {
                         val: Value::Bool { val: true },
                     }),
                     body: Box::new(Expr::FieldAccess {
-                        var: row,
+                        record: Box::new(Expr::Variable { name: row }),
                         field: col,
                     }),
                 },
@@ -1371,13 +1430,13 @@ mod tests {
                     where_clause: Box::new(Expr::Binop {
                         op: BinOp::Eq,
                         expr1: Box::new(Expr::FieldAccess {
-                            var: row,
+                            record: Box::new(Expr::Variable { name: row }),
                             field: col,
                         }),
                         expr2: Box::new(Expr::Variable { name: missing }),
                     }),
                     body: Box::new(Expr::FieldAccess {
-                        var: row,
+                        record: Box::new(Expr::Variable { name: row }),
                         field: col,
                     }),
                 },

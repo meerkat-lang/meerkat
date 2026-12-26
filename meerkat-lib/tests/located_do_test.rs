@@ -5,7 +5,7 @@ use meerkat_lib::net::{Address, NetworkActor};
 use meerkat_lib::runtime::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use meerkat_lib::runtime::interner::Symbol;
 use meerkat_lib::runtime::parser::parse_string;
-use meerkat_lib::runtime::testing::{listening, TestNode};
+use meerkat_lib::runtime::testing::{listening, parse_action, parse_resolved, TestNode};
 use meerkat_lib::runtime::txn::{VClock, VarLock};
 use meerkat_lib::runtime::update::Transaction;
 use meerkat_lib::runtime::{Manager, Node};
@@ -140,24 +140,22 @@ async fn hosting(source: &str) -> (TestNode, Address) {
     (node, address)
 }
 
+/// `body` as an action of `a`, name-resolved but not type-checked, as REPL
+/// input is
 fn parse(node: &mut TestNode, body: &str) -> Result<Vec<ActionStmt>, String> {
-    let parsed = node.with(|m| parse_string(body, &mut m.interner))?;
-    let stmts = parsed.into_iter().map(|stmt| match stmt {
-        Stmt::ActionStmt(stmt) => stmt,
-        _ => panic!("not a statement: {body}"),
-    });
-    Ok(stmts.collect())
+    node.with(|m| parse_action(m, "a", &[], body))
 }
 
 impl World {
-    /// The services, on one node or `apart`, and `body`, `resolved` or not
+    /// The services, on one node or `apart`, and `body`, `checked` with them or
+    /// given to the running node
     async fn new(
         apart: bool,
-        resolved: bool,
+        checked: bool,
         body: &str,
     ) -> Result<(Self, Vec<ActionStmt>), String> {
         let go = format!("pub def go = action {{ {body} }}; }}");
-        let a = if resolved {
+        let a = if checked {
             format!("{}{go}", A.strip_suffix('}').unwrap())
         } else {
             A.to_string()
@@ -186,7 +184,7 @@ impl World {
                 addresses.push(address);
             }
             let net = Some(listening().await);
-            let (mut a, go) = if resolved {
+            let (mut a, go) = if checked {
                 start(&source, &["a", "r"], net).await?
             } else {
                 start(&format!("{R} {A}"), &[], net).await?
@@ -199,7 +197,7 @@ impl World {
         } else {
             start(&source, &[], None).await?
         };
-        if !resolved {
+        if !checked {
             stmts = parse(&mut a, body)?;
         }
         let world = Self {
@@ -220,7 +218,7 @@ impl World {
         }
     }
 
-    /// Run `body`, unresolved, and check that nothing is left behind
+    /// Run `body` and check that nothing is left behind
     async fn go(&mut self, body: &str) -> Result<(), String> {
         let stmts = parse(&mut self.a, body)?;
         let result = self.run(&stmts).await;
@@ -231,7 +229,7 @@ impl World {
     /// Create a def on `a` that calls the function `b` keeps
     async fn create_e(&mut self) -> Result<(), String> {
         let e = "service e { def h = b.kept(1); }";
-        let parsed = self.a.with(|m| parse_string(e, &mut m.interner))?;
+        let parsed = self.a.with(|m| parse_resolved(m, e))?;
         let Some(Stmt::Service { name, decls }) = parsed.into_iter().next() else {
             panic!("expected a service");
         };
@@ -308,8 +306,8 @@ impl World {
     }
 }
 
-async fn row_differs(apart: bool, resolved: bool, body: &str, outcome: &str) -> Option<String> {
-    let (mut world, stmts) = match World::new(apart, resolved, body).await {
+async fn row_differs(apart: bool, checked: bool, body: &str, outcome: &str) -> Option<String> {
+    let (mut world, stmts) = match World::new(apart, checked, body).await {
         Ok(started) => started,
         Err(e) => return Some(e),
     };
@@ -336,15 +334,15 @@ async fn row_differs(apart: bool, resolved: bool, body: &str, outcome: &str) -> 
 async fn table_of_every_placement_and_code() {
     let rows = ROWS.trim().lines();
     let (mut run, mut differ) = (0, Vec::new());
-    for (apart, resolved) in [(false, true), (false, false), (true, true), (true, false)] {
+    for (apart, checked) in [(false, true), (false, false), (true, true), (true, false)] {
         for row in rows.clone() {
             let [label, body, outcome] = row.split(" | ").collect::<Vec<_>>()[..] else {
                 panic!("bad row: {row}");
             };
             let body = body.replace(" T", " then b.inc else b.dec");
-            if let Some(actual) = row_differs(apart, resolved, &body, outcome).await {
+            if let Some(actual) = row_differs(apart, checked, &body, outcome).await {
                 differ.push(format!(
-                    "[{label}] apart={apart} resolved={resolved}: {actual}"
+                    "[{label}] apart={apart} checked={checked}: {actual}"
                 ));
             }
             run += 1;

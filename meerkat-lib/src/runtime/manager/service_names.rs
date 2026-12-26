@@ -82,9 +82,8 @@ impl Manager {
     }
 
     /// Name every service in `expr` by its identity. `locals` are the locals in
-    /// scope: in code that was not name-resolved (#280), `x.f` is a field if `x`
-    /// is one of them, as it is when it runs. `members` says whether a bare name
-    /// that is no local is a member of the code's own service
+    /// scope. `members` says whether a bare name that is no local is a member of
+    /// the code's own service
     pub(crate) fn name_services(
         &mut self,
         expr: &mut Expr,
@@ -93,23 +92,19 @@ impl Manager {
     ) -> Result<(), EvalError> {
         // No `_` arm: a new form that names a service must be handled here
         match expr {
-            // Parsed code has only integers, booleans and strings here
-            Expr::Literal { .. } => {}
-            Expr::Variable { name } | Expr::FieldAccess { var: name, .. } => {
-                self.check_bare(*name, locals, members)?;
-            }
-            Expr::MemberAccess { service_name, .. } => {
-                if !locals.contains(service_name) {
-                    self.name_service(service_name)?;
-                }
-            }
+            // Parsed code has only integers, booleans and strings here, and
+            // name resolution leaves no `MemberAccess`
+            Expr::Literal { .. } | Expr::MemberAccess { .. } => {}
+            Expr::Variable { name } => self.check_bare(*name, locals, members)?,
             Expr::ServiceAccess { service, .. } => self.name_service(service)?,
             Expr::Html(template) => {
                 for embedded in template.embedded_exprs_mut() {
                     self.name_services(embedded, locals, members)?;
                 }
             }
-            Expr::KeyVal { value: expr, .. } | Expr::Unop { expr, .. } => {
+            Expr::KeyVal { value: expr, .. }
+            | Expr::Unop { expr, .. }
+            | Expr::FieldAccess { record: expr, .. } => {
                 self.name_services(expr, locals, members)?;
             }
             Expr::Binop { expr1, expr2, .. }

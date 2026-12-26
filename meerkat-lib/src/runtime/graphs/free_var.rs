@@ -24,14 +24,7 @@ pub fn free_var(expr: &Expr, var_binded: &HashSet<Symbol>) -> HashSet<Symbol> {
 fn collect_free_vars(expr: &Expr, var_binded: &HashSet<Symbol>, free: &mut HashSet<Symbol>) {
     match expr {
         Expr::ServiceAccess { .. } => {}
-        // Code that was not name-resolved (#280) writes a field of a local
-        // record as `x.f` too. If `x` is a service, no environment binds it,
-        // so naming it captures nothing
-        Expr::FieldAccess { var: name, .. }
-        | Expr::MemberAccess {
-            service_name: name, ..
-        }
-        | Expr::Variable { name } => {
+        Expr::Variable { name } => {
             if !var_binded.contains(name) {
                 free.insert(*name);
             }
@@ -170,7 +163,7 @@ pub fn cross_service_deps(expr: &Expr, services: &HashSet<Symbol>) -> HashSet<(S
             }
         }
         Expr::ServiceAccess { service, member } => HashSet::from([(*service, *member)]),
-        Expr::FieldAccess { .. } => HashSet::new(),
+        Expr::FieldAccess { record, .. } => cross_service_deps(record, services),
         Expr::KeyVal { value, .. } => cross_service_deps(value, services),
         Expr::Tuple { val } => {
             let mut deps = HashSet::new();

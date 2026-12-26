@@ -16,7 +16,7 @@ use meerkat_lib::runtime::driver::{Command, Observations, Runtime, RuntimeHandle
 use meerkat_lib::runtime::exec::ManagerHandle;
 use meerkat_lib::runtime::interner::{Interner, Symbol};
 use meerkat_lib::runtime::manager::{local_service_names, Manager};
-use meerkat_lib::runtime::parser;
+use meerkat_lib::runtime::{nameres, parser};
 use std::cell::RefCell;
 use wasm_bindgen::prelude::*;
 
@@ -347,9 +347,16 @@ async fn load(
         .fetch_service_source(path, server_addr.clone())
         .await?;
 
-    // 2. Parse.
+    // 2. Parse, and resolve names, as static checks do: imports are services.
+    //    Only the imports and services run here, so only they are resolved:
+    //    a test of an imported service, say, is no reason to refuse the page
     let stmts = handle
-        .with(|m| parser::parse_string(&source, &mut m.interner))
+        .with(|m| {
+            let mut stmts = parser::parse_string(&source, &mut m.interner)?;
+            stmts.retain(|stmt| matches!(stmt, Stmt::Import { .. } | Stmt::Service { .. }));
+            nameres::resolve(&mut stmts).map_err(|e| e.message(&m.interner))?;
+            Ok(stmts)
+        })
         .map_err(meerkat_lib::runtime::interpreter::EvalError::RuntimeError)?;
 
     // 3. Load: imports -> remote, services -> instantiate (auto-subscribes).

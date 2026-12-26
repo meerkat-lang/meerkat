@@ -602,7 +602,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
                 )
             } else {
                 format!(
-                    "fn({})[{}]",
+                    "fn({}) => {}",
                     params_str.join(","),
                     format_expr(body, interner)
                 )
@@ -884,11 +884,16 @@ mod tests {
     }
 
     #[test]
-    fn function_source_uses_parameter_names_from_the_interner() {
+    fn function_source_round_trips_parameter_names_from_the_interner() {
         let mut interner = Interner::new();
         let expression = parse_formatted_expression("fn(input: int) => input", &mut interner);
+        let formatted = format_expr(&expression, &interner);
 
-        assert_eq!(format_expr(&expression, &interner), "fn(input: int)[input]");
+        assert_eq!(formatted, "fn(input: int) => input");
+        assert_eq!(
+            parse_formatted_expression(&formatted, &mut interner),
+            expression
+        );
     }
 
     #[test]

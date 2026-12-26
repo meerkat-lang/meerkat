@@ -2258,7 +2258,9 @@ async fn repl_reports_unknown_names_and_keeps_bindings() {
     assert_eq!(lines, ["2"]);
 }
 
-// `import <file>` resolves the file before creating its services
+// `import <file>` resolves the file before creating its services. It runs
+// none of the file's tests, so a test of a service the file only imports,
+// which cannot be resolved here, does not refuse the import
 #[tokio::test]
 async fn repl_import_resolves_the_file() {
     struct Removed(String);
@@ -2272,7 +2274,8 @@ async fn repl_import_resolves_the_file() {
     std::fs::write(
         &file.0,
         format!(
-            "service {name} {{ var r = {{a: 4}}; var total = 0; \
+            "import elsewhere @test(elsewhere) {{ assert(true); }} \
+             service {name} {{ var r = {{a: 4}}; var total = 0; \
              pub def act = action {{ total = total + r.a; }}; }}"
         ),
     )

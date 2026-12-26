@@ -1138,8 +1138,11 @@ impl SessionTask {
         // block runs, without them
         let locals = match &stmt {
             Stmt::ActionStmt(_) | Stmt::Watch { .. } => Some(&self.env[..]),
-            Stmt::Service { .. } | Stmt::Test { .. } | Stmt::Import { .. } => Some(&[][..]),
-            Stmt::Atomic { .. } | Stmt::Update { .. } | Stmt::Connect { .. } => None,
+            Stmt::Service { .. } | Stmt::Test { .. } => Some(&[][..]),
+            Stmt::Atomic { .. }
+            | Stmt::Update { .. }
+            | Stmt::Connect { .. }
+            | Stmt::Import { .. } => None,
         };
         if let Some(locals) = locals {
             handle.with(|m| m.resolve(std::slice::from_mut(&mut stmt), locals))?;
@@ -1183,7 +1186,10 @@ impl SessionTask {
                 }
                 let stmts = handle
                     .with(|m| {
+                        // Only its services are created, so only they, and the
+                        // imports they may read, are resolved
                         let mut stmts = parse_file(&path, &mut m.interner)?;
+                        stmts.retain(|s| matches!(s, Stmt::Import { .. } | Stmt::Service { .. }));
                         m.resolve(&mut stmts, &[])?;
                         Ok::<_, String>(stmts)
                     })

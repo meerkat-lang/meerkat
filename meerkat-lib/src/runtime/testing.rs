@@ -316,9 +316,8 @@ pub async fn listening() -> (NetworkActor, Address) {
 mod tests {
     use super::*;
 
-    /// With an `update` in the source, static checks leave `unified_ast`
-    /// unresolved, so a node must start from the resolved program, as the
-    /// CLI does: unresolved, `r.v` reads a service `r`
+    /// A record field in a service that also has an update is read from the
+    /// record, and the update still runs. Unresolved, `r.v` reads a service `r`
     #[tokio::test]
     async fn start_runs_the_resolved_program() {
         let mut node = TestNode::new(

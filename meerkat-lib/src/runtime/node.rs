@@ -127,33 +127,63 @@ impl StaticError {
 
 /// Local program for a file that has `update` or `atomic` statements.
 ///
-/// `final_ast` holds the resolved services and tests and no update statements.
-/// Tests that belong to the import prefix come first; `imported_tests` skips them.
+/// `services` holds the resolved service declarations from before any update.
+/// Startup runs the updates itself, so the declarations it executes must not
+/// already contain them. `checked` holds the resolved tests; those that belong
+/// to the import prefix come first, and `imported_tests` skips them.
 fn with_resolved_services_and_tests(
     local: &[Stmt],
-    final_ast: &[Stmt],
+    services: &[Stmt],
+    checked: &[Stmt],
     imported_tests: usize,
 ) -> Vec<Stmt> {
-    let mut services = HashMap::new();
+    let mut services_by_name = HashMap::new();
+    for stmt in services {
+        if let Stmt::Service { name, .. } = stmt {
+            services_by_name.insert(*name, stmt.clone());
+        }
+    }
     let mut tests = Vec::new();
-    for stmt in final_ast {
-        match stmt {
-            Stmt::Service { name, .. } => {
-                services.insert(*name, stmt.clone());
-            }
-            Stmt::Test { .. } => tests.push(stmt.clone()),
-            _ => {}
+    for stmt in checked {
+        if let Stmt::Test { .. } = stmt {
+            tests.push(stmt.clone());
         }
     }
     let mut tests = tests.into_iter().skip(imported_tests);
     local
         .iter()
         .map(|stmt| match stmt {
-            Stmt::Service { name, .. } => services.get(name).expect("resolved service").clone(),
+            Stmt::Service { name, .. } => services_by_name
+                .get(name)
+                .expect("resolved service")
+                .clone(),
             Stmt::Test { .. } => tests.next().expect("resolved test"),
             _ => stmt.clone(),
         })
         .collect()
+}
+
+/// Copy the resolved pre-update services back into `unified_ast`.
+///
+/// Imported services are instantiated from `unified_ast`, not from the local
+/// program. Name resolution rewrote `resolved`, a copy, so without this copy
+/// an import is still the unresolved declaration. Update statements are left
+/// where they are.
+fn install_resolved_services(unified_ast: &mut [Stmt], resolved: &[Stmt]) {
+    let resolved_services: HashMap<_, _> = resolved
+        .iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Service { name, .. } => Some((*name, stmt)),
+            _ => None,
+        })
+        .collect();
+    for stmt in unified_ast {
+        if let Stmt::Service { name, .. } = stmt {
+            if let Some(resolved) = resolved_services.get(name) {
+                *stmt = (*resolved).clone();
+            }
+        }
+    }
 }
 
 /// Root manager for executing a Meerkat node
@@ -477,8 +507,10 @@ impl Node {
     /// This stays separate from `unified_ast`: it is what marks a service as
     /// locally declared. With no `update` or `atomic`, it is the tail of
     /// `unified_ast` after `static_checks`. With them, that tail no longer
-    /// lines up, so this is the resolved services and tests and the update
-    /// statements as parsed.
+    /// lines up. The services are the resolved declarations from before any
+    /// update, because startup runs the updates itself. The tests are resolved
+    /// against the program after the updates. The update statements keep their
+    /// original positions, as parsed.
     pub fn resolved_local_program(&self) -> Vec<Stmt> {
         match &self.resolved_local {
             Some(prog) => prog.clone(),
@@ -711,6 +743,11 @@ impl Node {
 
         // Initial validation of base service declarations
         check_program(&mut service_ast).map_err(|e| self.format_static_error(e))?;
+        // Startup runs each update at its original position, so both the root
+        // and any imported service must be created from this resolved copy.
+        // `service_ast` below is the post-update copy used only for checking.
+        let base_services = service_ast.clone();
+        install_resolved_services(&mut self.unified_ast, &base_services);
 
         let last_batch = update_batches.pop().unwrap();
 
@@ -741,14 +778,16 @@ impl Node {
             check_program(&mut final_ast).map_err(|e| self.format_static_error(e))?;
         // Validate future updates without installing their declarations.
         // The runtime transaction installs each update only after evaluation.
-        // Take the resolved Service and Test statements from `final_ast` and
-        // leave the update statements as they are.
+        // Services come from the pre-update copy; tests come from `final_ast`,
+        // which is resolved against the program after the updates. The update
+        // statements stay where they are.
         let imported_tests = self.unified_ast[..self.imported_len]
             .iter()
             .filter(|stmt| matches!(stmt, Stmt::Test { .. }))
             .count();
         self.resolved_local = Some(with_resolved_services_and_tests(
             &self.unified_ast[self.imported_len..],
+            &base_services,
             &final_ast,
             imported_tests,
         ));
@@ -826,7 +865,39 @@ impl Default for Node {
 mod tests {
     use super::*;
     use crate::ast::{ActionStmt, BinOp, Decl, Expr, Value};
+    use crate::runtime::parser::parse_string;
+    use crate::runtime::testing::TestNode;
     use crate::runtime::tt::Type;
+
+    /// Start `source` the way the CLI does: static checks, then the program
+    /// those checks resolved.
+    async fn started(source: &str) -> TestNode {
+        TestNode::new(source).await
+    }
+
+    /// Start `main` with `helper` as a locally resolved import.
+    async fn started_with_import(helper: &str, main: &str) -> (TestNode, Vec<Stmt>) {
+        let mut node = Node::new();
+        let helper_stmts = parse_string(helper, &mut node.interner).expect("helper parses");
+        let main_stmts = parse_string(main, &mut node.interner).expect("main parses");
+        node.local_imports = helper_stmts.clone();
+        node.set_unified_ast(&main_stmts, helper_stmts);
+        node.static_checks().expect("static checks");
+        let local = node.resolved_local_program();
+        let runtime = node
+            .on_runtime_startup(true, None, HashMap::new(), &local)
+            .await
+            .expect("startup");
+        (TestNode::from_runtime(runtime), local)
+    }
+
+    fn stored_int(node: &mut TestNode, service: &str, member: &str) -> i32 {
+        let [service, member] = node.syms([service, member]);
+        match node.stored_value(service, member) {
+            Value::Int { val } => val,
+            other => panic!("expected an int, got {other:?}"),
+        }
+    }
 
     /// The third registration path must refuse a colliding `-i` flag too.
     ///
@@ -924,6 +995,110 @@ mod tests {
             );
             assert!(manager.services.contains_key(&app));
         });
+    }
+
+    /// An update initializer runs against the service as it stands at that
+    /// update, not against the service with every later update already applied.
+    #[tokio::test]
+    async fn startup_runs_sequential_updates_on_the_original_service() {
+        let mut manager = started(
+            "service s { var x = 1; }
+             update s { var y = x + 10; }
+             update s { var x = 5; }",
+        )
+        .await;
+        assert_eq!(stored_int(&mut manager, "s", "y"), 11);
+        assert_eq!(stored_int(&mut manager, "s", "x"), 5);
+    }
+
+    /// An atomic block is one transaction at its original position. Its first
+    /// update still sees the service from before the block.
+    #[tokio::test]
+    async fn startup_runs_an_atomic_block_on_the_original_service() {
+        let mut manager = started(
+            "service s { var x = 1; }
+             atomic {
+                 update s { var y = x + 10; }
+                 update s { var x = 5; }
+             }",
+        )
+        .await;
+        assert_eq!(stored_int(&mut manager, "s", "y"), 11);
+        assert_eq!(stored_int(&mut manager, "s", "x"), 5);
+    }
+
+    /// An imported service is created from its resolved declaration. An update
+    /// in the importing file must not leave the import unresolved, and the
+    /// import's own updates run once, in order.
+    #[tokio::test]
+    async fn startup_resolves_an_imported_service_and_runs_its_updates_once() {
+        let helper = "service helper {
+                var total = 0;
+                var x = 1;
+                var r = {a: 1};
+                pub def act = action { total = total + r.a; };
+             }
+             update helper { var y = x + 10; }
+             update helper { var x = 5; }";
+        let main = "import helper
+             service app { var n = 0; }
+             update app { var n = 1; }
+             @test(helper) { do act; assert(total == 1); }";
+        let (mut manager, local) = started_with_import(helper, main).await;
+
+        let (service, stmts) = local
+            .iter()
+            .find_map(|stmt| match stmt {
+                Stmt::Test {
+                    service_name,
+                    stmts,
+                } => Some((*service_name, stmts.clone())),
+                _ => None,
+            })
+            .expect("resolved test");
+        manager
+            .execute_test_block(service, &stmts)
+            .await
+            .expect("imported action reads the record");
+
+        assert_eq!(stored_int(&mut manager, "helper", "total"), 1);
+        assert_eq!(stored_int(&mut manager, "helper", "y"), 11);
+        assert_eq!(stored_int(&mut manager, "helper", "x"), 5);
+        assert_eq!(stored_int(&mut manager, "app", "n"), 1);
+    }
+
+    /// An imported service is resolved before any update runs: here the
+    /// importing service's initializer calls into the import, which reads a
+    /// record, before the update in the importing file is applied.
+    #[tokio::test]
+    async fn startup_resolves_an_import_before_any_update_runs() {
+        let helper = "service helper {
+                var r = {a: 1};
+                pub def read = fn () => r.a;
+             }";
+        let main = "import helper
+             service app { var n = helper.read(); }
+             update app { var marker = 0; }";
+        let (mut manager, _) = started_with_import(helper, main).await;
+        assert_eq!(stored_int(&mut manager, "app", "n"), 1);
+    }
+
+    /// An atomic block in an imported file is applied once, at its position,
+    /// to the resolved pre-update service.
+    #[tokio::test]
+    async fn startup_runs_an_imported_atomic_block_once() {
+        let helper = "service helper { var x = 1; }
+             atomic {
+                 update helper { var y = x + 10; }
+                 update helper { var x = 5; }
+             }";
+        let main = "import helper
+             service app { var n = 0; }
+             update app { var n = 1; }";
+        let (mut manager, _) = started_with_import(helper, main).await;
+        assert_eq!(stored_int(&mut manager, "helper", "y"), 11);
+        assert_eq!(stored_int(&mut manager, "helper", "x"), 5);
+        assert_eq!(stored_int(&mut manager, "app", "n"), 1);
     }
 
     /// A service co-declared by a network-fetched module must not be built

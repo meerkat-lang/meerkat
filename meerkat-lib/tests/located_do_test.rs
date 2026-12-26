@@ -18,6 +18,9 @@ const A: &str = "service a {
     pub def bump = action { x = x + 1; }; pub def zero = action { d = 0; };
     pub def apply = fn (g: int -> int) => action { x = g(x); };
     pub def run = fn (k: unit) => action { do k; };
+    pub def add = fn (x: int) => fn (n: int) => n + x;
+    var rec = {f: {g: 3}}; pub def turn = action { rec = {f: {g: 4}}; };
+    pub def mk = fn (n: int) => {f: {g: n}}; var fs = {f: (fn (n: int) => n + x)};
 }";
 const R: &str = "service r { var f = 2; }";
 const COUNTER: &str = "var hits = 0; pub def inc = action { hits = hits + 1; };
@@ -38,11 +41,24 @@ record bound in the operand | @b do action { let r = {f: 1}; assert(r.f == 1); d
 loop variable in the operand | @b do action { for r in [{f: 1}] { assert(r.f == 1); do b.inc; } }; | ok 7 1 0
 field of a local in a literal | let r = {f: 1}; @b do action { assert(r.f == 1); do b.inc; }; | ok 7 1 0
 field of a local through an enclosing literal | let r = {f: 1}; do action { @b do (if r.f == 1 T); }; | ok 7 1 0
+field of a record member | @b do (if a.rec.f.g == 3 T); | ok 7 1 0
+field of a record member after a write | do a.turn; @b do (if a.rec.f.g == 4 T); | ok 7 1 0
+field of a record member after a write there | @b do action { do a.turn; assert(a.rec.f.g == 4); do b.inc; }; | ok 7 1 0
+field of a record member, in a function | let g = fn (n: int) => a.rec.f.g + n; @b do (if g(1) == 4 T); | ok 7 1 0
+field of a record member, at a third node | @b do action { @c do (if a.rec.f.g == 3 then c.inc else c.dec); }; | ok 7 0 1
+field of a result | @b do (if a.mk(4).f.g == 4 T); | ok 7 1 0
+field of a field of a local, service of that name | let r = {f: {g: 5}}; @b do action { assert(r.f.g == 5); do b.inc; }; | ok 7 1 0
+field of a field of a local, member of that name | let rec = {f: {g: 5}}; @b do (if rec.f.g == 5 T); | ok 7 1 0
 function member | @b do (if a.f(1) == 8 T); | ok 7 1 0
 function local | let g = a.f; @b do (if g(1) == 8 T); | ok 7 1 0
 functions in a list | let gs = [a.f]; @b do action { for g in gs { do (if g(1) == 8 T); } }; | ok 7 1 0
 function that writes its own service | let g = fn () => action { x = 42; }; @b do g(); | ok 42 0 0
 function that names services | let pick = fn (k: int) => if k == 1 T; @b do pick(1); | ok 7 1 0
+function in a record member, handed on | @b do b.put(a.fs.f); do (if b.kept(1) == 8 T); | ok 7 1 0
+local named like a member of the target | let hits = 4; @b do action { assert(hits == 4); do b.inc; }; | ok 7 1 0
+local named like a member of the target, in a function | let hits = 4; let g = fn (n: int) => hits + n; @b do (if g(1) == 5 T); | ok 7 1 0
+local named like a member of the target, in a function made there | let hits = 4; @b do action { let g = fn (n: int) => hits + n; do (if g(1) == 5 T); }; | ok 7 1 0
+function with a local named like a member of its service | let g = a.add; @b do action { let h = g(1); do (if h(1) == 2 T); }; | ok 7 1 0
 action local | let act = a.bump; @b do act; | ok 8 0 0
 literal writes, then reads | @b do action { do a.bump; assert(a.x == 8); do b.inc; }; | ok 8 1 0
 failing read in the branch not taken | do a.zero; @b do (if a.x == 7 then b.inc else (if a.bad == 1 T)); | ok 7 1 0
@@ -176,7 +192,9 @@ impl World {
         let source = format!("{R} {b} {c} {a}");
         let (mut others, mut addresses) = (Vec::new(), Vec::new());
         let (mut a, mut stmts) = if apart {
-            let decoy = A.replace("var x = 7", "var x = 100");
+            let decoy = A
+                .replace("var x = 7", "var x = 100")
+                .replace("g: 3", "g: 30");
             let r = R.replace('2', "3");
             for hosted in [format!("{r} {b} {decoy}"), c + &decoy] {
                 let (node, address) = hosting(&hosted).await;
@@ -387,11 +405,64 @@ async fn refused_before_it_runs() {
             ("@b do (if x == 7 then b.inc else b.dec);", "'x'"),
             ("@b do (if a == 1 then b.inc else b.dec);", "'a'"),
             ("@b do (if 1 == 2 then nosuch.inc else b.inc);", "nosuch"),
+            (
+                "let g = fn () => action { @c do (if x == 7 then c.inc else c.dec); }; @b do g();",
+                "'x'",
+            ),
         ] {
             let (mut world, _) = World::new(apart, false, "").await.unwrap();
-            let error = world.go(body).await.unwrap_err();
+            let error = match parse(&mut world.a, body) {
+                // Name resolution refuses an unknown service
+                Err(error) => error,
+                Ok(stmts) => {
+                    let a = world.a.sym("a");
+                    // No other node is served, so this error is found before
+                    // anything is sent
+                    let run = world.a.execute_action(a, &stmts);
+                    let run = tokio::time::timeout(Duration::from_secs(1), run).await;
+                    run.expect("sent").unwrap_err().to_string()
+                }
+            };
             assert!(error.contains(offender), "apart={apart} {body}: {error}");
             assert_eq!(world.int("b", "hits"), 0, "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_bare_name_in_the_operand_is_a_local() {
+    let table = [
+        ("@b do (if x == 7 T);", Some("x")),
+        ("@b do (if rec.f.g == 3 T);", Some("rec")),
+        (
+            "@b do action { @c do (if x == 7 then c.inc else c.dec); };",
+            Some("x"),
+        ),
+        ("@b do (if a.x == 7 T);", None),
+        ("@b do (if a.rec.f.g == 3 T);", None),
+        ("let n = 7; @b do (if n == 7 T);", None),
+        ("let x = 9; @b do (if x == 9 T);", None),
+        (
+            "@b do action { let x = 9; assert(x == 9); do b.inc; };",
+            None,
+        ),
+        ("assert(x == 7); @b do b.inc;", None),
+    ];
+    let members = A.strip_suffix('}').unwrap();
+    for (body, offender) in table {
+        let body = body.replace(" T", " then b.inc else b.dec");
+        for a in [
+            format!("{members} pub def go = action {{ {body} }}; }}"),
+            format!("{A} @test(a) {{ {body} }}"),
+        ] {
+            let source = format!("service b {{ {COUNTER} }} service c {{ {COUNTER} }} {a}");
+            let error = start(&source, &[], None).await.err();
+            let as_expected = match (&error, offender) {
+                (None, None) => true,
+                (Some(e), Some(name)) => e.starts_with("static:") && e.contains(name),
+                _ => false,
+            };
+            assert!(as_expected, "{body}: {error:?}");
         }
     }
 }

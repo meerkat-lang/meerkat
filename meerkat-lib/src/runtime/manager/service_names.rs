@@ -189,7 +189,8 @@ impl Manager {
                 }
                 ActionStmt::DoAt { service, expr } => {
                     self.name_service(service)?;
-                    self.name_services(expr, &locals, members)?;
+                    // The operand may name no member bare, whatever code holds it
+                    self.name_services(expr, &locals, false)?;
                 }
                 ActionStmt::For {
                     var,

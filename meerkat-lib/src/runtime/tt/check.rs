@@ -503,14 +503,10 @@ impl<'a, 'b> Context<'a, 'b> {
     /// Returns:
     ///     Result<(), Error>: Ok on success
     fn check_test(&mut self, service_name: Symbol, stmts: &[ActionStmt]) -> Result<(), Error> {
+        // Members are not bound here: `current_service` finds them. In the
+        // operand of `@service do` no service is current, so a bare name there
+        // must be a local
         let mut test_env = Env::new(None);
-        if let Some(st) = self.local_services.find(service_name) {
-            for name in st.field_order() {
-                if let Some(ty) = st.fields().find(*name) {
-                    test_env.bind(*name, ty.clone());
-                }
-            }
-        }
 
         let prev_service = self.current_service;
         self.current_service = Some(service_name);

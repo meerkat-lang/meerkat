@@ -30,4 +30,10 @@ service A {
     assert(B.hits == 4);
     do nested;
     assert(C.hits == 2);
+    // In a `@test` block too, a member is `A.x` in the operand and a bare name a local
+    @B do (if A.x == 8 then B.inc else B.dec);
+    assert(B.hits == 5);
+    let x = 1;
+    @B do (if x == 1 then B.inc else B.dec);
+    assert(B.hits == 6);
 }

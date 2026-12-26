@@ -2889,7 +2889,11 @@ mod service_code_tests {
                 false,
             ),
         ] {
-            assert_eq!(validate_service_ref(&text).is_ok(), accepted, "{text}");
+            let (service, name) = (text.clone(), "x".to_string());
+            let expr = NetExpr::Variable { name };
+            let stmt = NetActionStmt::DoAt { service, expr };
+            let decoded = decode_action_stmt(stmt, &mut Interner::new());
+            assert_eq!(decoded.is_ok(), accepted, "{text}");
         }
     }
 }

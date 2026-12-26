@@ -946,8 +946,8 @@ impl Manager {
     /// direct dependency graph acyclic (§2.1.4). A cycle the change closes
     /// runs through a def it rewires, and every def on it reads that one,
     /// directly or through others, so `graphs` holds the whole cycle. Err
-    /// names the first def that cannot be installed, or one that reads a service
-    /// this node neither hosts nor imports
+    /// names the first def that cannot be installed, or one that reads, by its
+    /// identity, a service this node neither hosts nor imports
     pub(crate) fn check_graphs(
         &self,
         graphs: &HashMap<Symbol, ServiceGraphs>,

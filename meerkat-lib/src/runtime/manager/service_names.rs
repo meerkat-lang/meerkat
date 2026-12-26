@@ -179,12 +179,12 @@ impl Manager {
                 ActionStmt::Expr(expr) | ActionStmt::Do(expr) | ActionStmt::Assert(expr, _) => {
                     self.name_services(expr, &locals, members)?;
                 }
-                ActionStmt::Assign { name, expr }
-                | ActionStmt::Insert {
-                    table_name: name,
-                    row: expr,
-                } => {
-                    self.check_bare(*name, &locals, members)?;
+                ActionStmt::Assign { expr, .. } | ActionStmt::Insert { row: expr, .. } => {
+                    // What is written is a member, also if a local has its name
+                    if !members {
+                        let error = Expr::LOCATED_WRITE_ERROR.to_string();
+                        return Err(EvalError::TypeError(error));
+                    }
                     self.name_services(expr, &locals, members)?;
                 }
                 ActionStmt::DoAt { service, expr } => {
@@ -209,9 +209,10 @@ impl Manager {
 
     /// Name the services in the functions `value` holds: the service each
     /// belongs to and those its body names. An action stays as it is: its code
-    /// and what it captured are in the terms of its home, where it runs. A
-    /// function typed at the REPL belongs to no service, so it gets `home`: it
-    /// names no member bare, so any home does
+    /// is in the terms of its home, where it runs, and so is what it captured,
+    /// unless a function of another node made it here (#376). A function typed
+    /// at the REPL belongs to no service, so it gets `home`: it names no member
+    /// bare, so any home does
     pub(crate) fn name_services_in_value(
         &mut self,
         value: &mut Value,

@@ -409,8 +409,10 @@ async fn eval_inner(
             let free_vars = free_var(&action_expr, &HashSet::new());
             let service = state.service_name;
             let mut captured = capture_env(env, &free_vars);
-            // This code may run on another node than the action's home, so the
-            // functions the action captured here are named before it leaves
+            // Code that names its service by identity may run on another node
+            // than the action's home, so the functions the action captured here
+            // are named before it leaves. A def recomputed outside a
+            // transaction names none (#376)
             if let EvalSource::Txn { handle, .. } = &mut state.source {
                 handle.with(|manager| {
                     if manager.is_identity(service) {

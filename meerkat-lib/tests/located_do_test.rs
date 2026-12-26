@@ -21,6 +21,7 @@ const A: &str = "service a {
     pub def add = fn (x: int) => fn (n: int) => n + x;
     var rec = {f: {g: 3}}; pub def turn = action { rec = {f: {g: 4}}; };
     pub def mk = fn (n: int) => {f: {g: n}}; var fs = {f: (fn (n: int) => n + x)};
+    table u { f: int, }; pub def fill = action { insert {f: 1} into u };
 }";
 const R: &str = "service r { var f = 2; }";
 const COUNTER: &str = "var hits = 0; pub def inc = action { hits = hits + 1; };
@@ -52,6 +53,10 @@ field of a field of a local, member of that name | let rec = {f: {g: 5}}; @b do 
 function member | @b do (if a.f(1) == 8 T); | ok 7 1 0
 function local | let g = a.f; @b do (if g(1) == 8 T); | ok 7 1 0
 functions in a list | let gs = [a.f]; @b do action { for g in gs { do (if g(1) == 8 T); } }; | ok 7 1 0
+function in a record | let r = {g: a.f}; @b do action { let g = r.g; do (if g(1) == 8 T); }; | ok 7 1 0
+function in a function | let g = fn (n: int) => n + a.x; let h = fn (n: int) => g(n); @b do (if h(1) == 8 T); | ok 7 1 0
+field of a local in a function, service of that name | let r = {f: 1}; let g = fn (n: int) => r.f + n; @b do (if g(1) == 2 T); | ok 7 1 0
+function over a table, its row named like a service | do a.fill; let g = fn (k: int) => map (r in u where r.f == k) (r.f); @b do action { for v in g(1) { do b.inc; } }; | ok 7 1 0
 function that writes its own service | let g = fn () => action { x = 42; }; @b do g(); | ok 42 0 0
 function that names services | let pick = fn (k: int) => if k == 1 T; @b do pick(1); | ok 7 1 0
 function in a record member, handed on | @b do b.put(a.fs.f); do (if b.kept(1) == 8 T); | ok 7 1 0
@@ -384,6 +389,7 @@ async fn a_chained_write_is_seen_by_a_later_read() {
 async fn refused_before_it_runs() {
     for body in [
         "@nosuch do b.inc;",
+        "let k = 1; @k do b.inc;",
         "@b do (if x == 7 then b.inc else b.dec);",
     ] {
         let refused = World::new(false, true, body).await;
@@ -404,6 +410,11 @@ async fn refused_before_it_runs() {
             ("@b do nosuch.inc;", "nosuch"),
             ("@b do (if x == 7 then b.inc else b.dec);", "'x'"),
             ("@b do (if a == 1 then b.inc else b.dec);", "'a'"),
+            ("@b do action { let n = fold(u.f, b.step, 0); };", "'u'"),
+            (
+                "@b do action { for v in map (r in u where true) (1) {} };",
+                "'u'",
+            ),
             ("@b do (if 1 == 2 then nosuch.inc else b.inc);", "nosuch"),
             (
                 "let g = fn () => action { @c do (if x == 7 then c.inc else c.dec); }; @b do g();",
@@ -432,11 +443,11 @@ async fn refused_before_it_runs() {
 #[tokio::test]
 async fn a_bare_name_in_the_operand_is_a_local() {
     let table = [
-        ("@b do (if x == 7 T);", Some("x")),
-        ("@b do (if rec.f.g == 3 T);", Some("rec")),
+        ("@b do (if x == 7 T);", Some("'x'")),
+        ("@b do (if rec.f.g == 3 T);", Some("'rec'")),
         (
             "@b do action { @c do (if x == 7 then c.inc else c.dec); };",
-            Some("x"),
+            Some("'x'"),
         ),
         ("@b do (if a.x == 7 T);", None),
         ("@b do (if a.rec.f.g == 3 T);", None),
@@ -491,6 +502,10 @@ async fn a_function_of_the_target_keeps_its_meaning() {
     let (mut world, _) = World::new(true, false, "").await.unwrap();
     world.go("@b do a.apply(b.step);").await.unwrap();
     assert_eq!(world.int("a", "x"), 10);
+    // A plain `do` changes no name in it, so it is right again at its home
+    let body = "do b.put(b.step); @b do (if b.kept(1) == 4 then b.inc else b.dec);";
+    world.go(body).await.unwrap();
+    assert_eq!(world.int("b", "hits"), 1);
 }
 
 #[tokio::test]
@@ -501,6 +516,9 @@ async fn a_service_the_target_imports() {
     let (node, address) = hosting(other).await;
     world.others.push(node);
     world.others[0].import("other", &address);
+    // The `dep` that `b` imports is not the one `f` names
+    let elsewhere = world.addresses[1].clone();
+    world.others[0].import("dep", &elsewhere);
     // As the browser client does: at the node's address, without the name
     let other = world.a.sym("other");
     let at = world.addresses[0].clone();
@@ -545,6 +563,13 @@ async fn defs_follow_a_stored_function() {
             world.go(change).await.unwrap();
             world.becomes("e", "h", before + 1).await;
         }
+        // A transaction computes the def anew, with the value that is stored
+        let (mut world, _) = World::new(apart, false, "").await.unwrap();
+        let put = "@b do b.put(fn (n: int) => b.step(n));";
+        world.go(put).await.unwrap();
+        world.create_e().await.unwrap();
+        let read = format!("assert(e.h == {});", world.int("e", "h"));
+        world.go(&read).await.unwrap();
         // A def of the target itself
         let (mut world, _) = World::new(apart, false, "").await.unwrap();
         let set = "@b do b.set(fn (n: int) => n + b.hits + 1);";
@@ -600,13 +625,18 @@ async fn typed_at_the_repl() {
                 .execute_statement(Symbol::empty(), stmt, &mut env, &mut clock);
             serving(&mut world.others, run).await.unwrap();
         }
-        // An action typed here has no home, so `b` cannot run it
-        let more = "let act = action { do b.inc; }; @b do act;";
-        for (i, stmt) in parse(&mut world.a, more).unwrap().iter().enumerate() {
-            let run = (world.a).execute_statement(Symbol::empty(), stmt, &mut env, &mut clock);
-            let run = tokio::time::timeout(Duration::from_secs(1), run);
-            let result = serving(&mut world.others, run).await.expect("no answer");
-            assert_eq!(result.is_err(), i == 1, "apart={apart}");
+        for more in [
+            // An action typed here has no home, so `b` cannot run it
+            "let act = action { do b.inc; }; @b do act;",
+            // A function typed here has no members to write
+            "let w = fn (hits: int) => action { hits = hits + 1; }; @b do w(3);",
+        ] {
+            for (i, stmt) in parse(&mut world.a, more).unwrap().iter().enumerate() {
+                let run = (world.a).execute_statement(Symbol::empty(), stmt, &mut env, &mut clock);
+                let run = tokio::time::timeout(Duration::from_secs(1), run);
+                let result = serving(&mut world.others, run).await.expect("no answer");
+                assert_eq!(result.is_err(), i == 1, "apart={apart} {more}");
+            }
         }
         world.assert_clean().await.unwrap();
         assert_eq!(world.int("b", "hits"), 2, "apart={apart}");

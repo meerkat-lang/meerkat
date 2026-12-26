@@ -202,18 +202,12 @@ pub(crate) fn eval_now(
         .expect("snapshot evaluation must not suspend")
 }
 
-fn capture_env(
-    env: &[(Symbol, Value)],
-    free_vars: &HashSet<Symbol>,
-    manager: &Manager,
-    service_name: Symbol,
-) -> Vec<(Symbol, Value)> {
-    let service = manager.services.get(&service_name);
+/// The bindings of `env` a closure over `free_vars` captures: every local it
+/// names, lexically, including one named like a member of its service (#86).
+/// A free name with no local binding is a member, read when the closure runs
+fn capture_env(env: &[(Symbol, Value)], free_vars: &HashSet<Symbol>) -> Vec<(Symbol, Value)> {
     env.iter()
-        .filter(|(name, _)| {
-            free_vars.contains(name)
-                && !service.is_some_and(|s| s.vars.contains_key(name) || s.defs.contains_key(name))
-        })
+        .filter(|(name, _)| free_vars.contains(name))
         .cloned()
         .collect()
 }
@@ -380,13 +374,10 @@ async fn eval_inner(
         } => {
             let var_binded: HashSet<Symbol> = params.iter().map(|p| p.name).collect();
             let free_vars = free_var(body, &var_binded);
-            let service = state.service_name;
-            let captured_env =
-                state.inspect(|manager| capture_env(env, &free_vars, manager, service));
             Ok(Value::Closure {
                 params: params.clone(),
                 body: body.clone(),
-                env: captured_env,
+                env: capture_env(env, &free_vars),
                 service_name: state.service_name,
                 return_ty: return_ty.clone(),
             })
@@ -399,18 +390,13 @@ async fn eval_inner(
             let action_expr = Expr::Action(stmts.clone());
             let free_vars = free_var(&action_expr, &HashSet::new());
             let service = state.service_name;
-            let (captured_env, service_net_id) = state.inspect(|manager| {
-                (
-                    capture_env(env, &free_vars, manager, service),
-                    // Stamp the action with its owning service's identity
-                    // (which embeds this node's address), so it stays
-                    // executable wherever the `closure` travels
-                    manager.service_net_id_for_name(service),
-                )
-            });
+            // Stamp the action with its owning service's identity (which
+            // embeds this node's address), so it stays executable wherever
+            // the `closure` travels
+            let service_net_id = state.inspect(|manager| manager.service_net_id_for_name(service));
             Ok(Value::ActionClosure {
                 stmts: stmts.clone(),
-                env: captured_env,
+                env: capture_env(env, &free_vars),
                 service_net_id,
             })
         }

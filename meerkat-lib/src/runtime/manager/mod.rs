@@ -1208,21 +1208,15 @@ impl Manager {
         Ok(())
     }
 
-    /// Add an empty table to the service `creation` builds, returning its
-    /// binding for the initializers after it
-    pub(crate) fn add_table(&mut self, creation: &Creation, name: Symbol) -> (Symbol, Value) {
+    /// Add an empty table to the service `creation` builds
+    pub(crate) fn add_table(&mut self, creation: &Creation, name: Symbol) {
         let mut state = VarState::new(Value::List { vals: vec![] });
         state.sources = Some(Sources::from([(creation.name, name)]));
         self.add_member(creation, name, state, None)
     }
 
     /// Add a var, initialized to `value`, to the service `creation` builds
-    pub(crate) fn add_var(
-        &mut self,
-        creation: &Creation,
-        name: Symbol,
-        value: Value,
-    ) -> (Symbol, Value) {
+    pub(crate) fn add_var(&mut self, creation: &Creation, name: Symbol, value: Value) {
         let mut state = VarState::new(value);
         state.sources = Some(Sources::from([(creation.name, name)]));
         self.add_member(creation, name, state, None)
@@ -1237,7 +1231,7 @@ impl Manager {
         code: Expr,
         value: Value,
         reads: &HashMap<(Symbol, Symbol), ReadEntry>,
-    ) -> Result<(Symbol, Value), EvalError> {
+    ) -> Result<(), EvalError> {
         let service = creation.name;
         // The functions initialization read from remote owners are part of the
         // types of the members read: the graphs follow them before the def's
@@ -1264,7 +1258,8 @@ impl Manager {
         let mut state = VarState::new(value);
         state.vector_clock = vector_clock;
         state.sources = sources;
-        Ok(self.add_member(creation, name, state, Some(code)))
+        self.add_member(creation, name, state, Some(code));
+        Ok(())
     }
 
     fn add_member(
@@ -1273,8 +1268,7 @@ impl Manager {
         name: Symbol,
         mut state: VarState,
         code: Option<Expr>,
-    ) -> (Symbol, Value) {
-        let value = state.value.clone();
+    ) {
         state.latest_write_txn = Some(creation.tid.clone());
         if let Some(service) = self.services.get_mut(&creation.name) {
             service.vars.insert(name, state);
@@ -1282,7 +1276,6 @@ impl Manager {
                 service.defs.insert(name, code);
             }
         }
-        (name, value)
     }
 
     /// The graphs to publish the service `creation` initialized with, once

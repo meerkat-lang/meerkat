@@ -140,6 +140,10 @@ pub enum Error {
     CannotInferType,
     DepthLimitExceeded,
     InvalidTupleArity,
+    InvalidInsertRow {
+        table: Symbol,
+        reason: String,
+    },
     NotAFunction,
     RecursiveTypeInference {
         service: Symbol,
@@ -177,6 +181,9 @@ impl std::fmt::Display for Error {
             }
             Error::InvalidTupleArity => {
                 write!(f, "invalid tuple arity.")
+            }
+            Error::InvalidInsertRow { table, reason } => {
+                write!(f, "insert into table '{:?}': {}.", table, reason)
             }
             Error::NotAFunction => {
                 write!(f, "not a function.")
@@ -444,6 +451,89 @@ impl<'a, 'b> Context<'a, 'b> {
         Ok(ty)
     }
 
+    /// Check an `insert` row against the columns of a table, mirroring `row_to_record`.
+    ///
+    /// Named rows must name each column exactly once, positional rows must
+    /// have one value per column (including a single column), and any other
+    /// expression must be a single value for a one-column table or a row of
+    /// the table's record type.
+    fn check_insert_row(
+        &mut self,
+        table_name: Symbol,
+        row: &Expr,
+        env: &mut Env<'_, Type>,
+    ) -> Result<(), Error> {
+        let table = self.row_type(table_name, env)?;
+        let insert_err = |reason: String| Error::InvalidInsertRow {
+            table: table_name,
+            reason,
+        };
+        match row {
+            Expr::Tuple { val }
+                if !val.is_empty() && val.iter().all(|e| matches!(e, Expr::KeyVal { .. })) =>
+            {
+                let mut seen = HashSet::new();
+                for e in val {
+                    let Expr::KeyVal { name, value } = e else {
+                        unreachable!()
+                    };
+                    let col_ty = table
+                        .field_type(*name)
+                        .ok_or_else(|| insert_err(format!("unknown field '{:?}'", name)))?;
+                    if !seen.insert(*name) {
+                        return Err(insert_err(format!("duplicate field '{:?}'", name)));
+                    }
+                    self.check_expr(value, col_ty, env)?;
+                }
+                if let Some((missing, _)) = table.fields().iter().find(|(n, _)| !seen.contains(n)) {
+                    return Err(insert_err(format!("missing field '{:?}'", missing)));
+                }
+                Ok(())
+            }
+            Expr::Tuple { val } if !val.is_empty() => {
+                if val.iter().any(|e| matches!(e, Expr::KeyVal { .. })) {
+                    return Err(insert_err(
+                        "row mixes named and positional values".to_string(),
+                    ));
+                }
+                let columns = table.fields();
+                if val.len() != columns.len() {
+                    return Err(insert_err(format!(
+                        "expected {} positional values, found {}",
+                        columns.len(),
+                        val.len()
+                    )));
+                }
+                for (elem, (_, col_ty)) in val.iter().zip(columns) {
+                    self.check_expr(elem, col_ty, env)?;
+                }
+                Ok(())
+            }
+            _ => {
+                if let [(_, col_ty)] = table.fields() {
+                    // A record-typed value for the table's row is also accepted.
+                    if let Ok(ty) = self.infer(row, env, 1) {
+                        if ty == Type::Record(table.clone()) {
+                            return Ok(());
+                        }
+                    }
+                    self.check_expr(row, col_ty, env)?;
+                    return Ok(());
+                }
+                let ty = self.infer(row, env, 1)?;
+                if ty == Type::Record(table.clone()) {
+                    Ok(())
+                } else {
+                    Err(insert_err(format!(
+                        "expected a row of type {}, found {}",
+                        Type::Record(table),
+                        ty
+                    )))
+                }
+            }
+        }
+    }
+
     /// Row type of a table named in the local environment or the current service.
     fn row_type(&mut self, table_name: Symbol, env: &Env<'_, Type>) -> Result<RecordType, Error> {
         let table_ty = if let Some(ty) = env.find(table_name) {
@@ -570,10 +660,7 @@ impl<'a, 'b> Context<'a, 'b> {
                 self.check_expr(expr, &ty, env)?;
                 Ok(())
             }
-            ActionStmt::Insert { row, .. } => {
-                self.infer(row, env, 1)?;
-                Ok(())
-            }
+            ActionStmt::Insert { row, table_name } => self.check_insert_row(*table_name, row, env),
             ActionStmt::For {
                 var,
                 iterable,

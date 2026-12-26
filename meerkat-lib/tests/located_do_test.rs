@@ -57,6 +57,7 @@ function in a record | let r = {g: a.f}; @b do action { let g = r.g; do (if g(1)
 function in a function | let g = fn (n: int) => n + a.x; let h = fn (n: int) => g(n); @b do (if h(1) == 8 T); | ok 7 1 0
 field of a local in a function, service of that name | let r = {f: 1}; let g = fn (n: int) => r.f + n; @b do (if g(1) == 2 T); | ok 7 1 0
 function over a table, its row named like a service | do a.fill; let g = fn (k: int) => map (r in u where r.f == k) (r.f); @b do action { for v in g(1) { do b.inc; } }; | ok 7 1 0
+function with a local that hides a page | let p = (<p>hi</p>); let p = 1; let g = fn (n: int) => n + p; @b do (if g(1) == 2 T); | ok 7 1 0
 function that writes its own service | let g = fn () => action { x = 42; }; @b do g(); | ok 42 0 0
 function that names services | let pick = fn (k: int) => if k == 1 T; @b do pick(1); | ok 7 1 0
 function in a record member, handed on | @b do b.put(a.fs.f); do (if b.kept(1) == 8 T); | ok 7 1 0

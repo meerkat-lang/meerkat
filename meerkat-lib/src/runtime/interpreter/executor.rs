@@ -1,4 +1,4 @@
-use super::evaluator::{eval, EvalContext, EvalError};
+use super::evaluator::{capture_env, eval, EvalContext, EvalError};
 use crate::ast::{ActionStmt, Expr, Value};
 use crate::net::ServiceNetId;
 use crate::runtime::exec::ManagerHandle;
@@ -208,13 +208,7 @@ fn located_action(
     manager: &mut Manager,
 ) -> Result<Value, EvalError> {
     let free = free_var(expr, &HashSet::new());
-    // The latest binding of each name: a value it hides stays here
-    let mut captured: Vec<(Symbol, Value)> = Vec::new();
-    for (name, value) in env.iter().rev() {
-        if free.contains(name) && !captured.iter().any(|(other, _)| other == name) {
-            captured.push((*name, value.clone()));
-        }
-    }
+    let mut captured = capture_env(env, &free);
     let locals = captured.iter().map(|(name, _)| *name).collect();
     let mut expr = expr.clone();
     manager.name_services(&mut expr, &locals, false)?;

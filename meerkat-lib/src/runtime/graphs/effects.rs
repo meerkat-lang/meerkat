@@ -37,6 +37,7 @@ use super::free_var::free_var;
 use super::{cyclic_members, ServiceGraphs};
 use crate::ast::{Decl, Expr, Stmt, Value};
 use crate::runtime::interner::{Interner, Symbol};
+use crate::runtime::interpreter::evaluator::capture_env;
 use crate::runtime::limits::{MAX_ANALYSIS_DEPTH, MAX_ANALYSIS_ROUNDS};
 use crate::runtime::tt::Param;
 use crate::runtime::Manager;
@@ -361,12 +362,7 @@ impl<'a> Effects<'a> {
                 // As in `eval`, a closure captures the locals free in its
                 // body, even one named like a member (#86)
                 let bound = params.iter().map(|param| param.name).collect();
-                let free = free_var(body, &bound);
-                let env = locals
-                    .iter()
-                    .filter(|(local, _)| free.contains(local))
-                    .cloned()
-                    .collect();
+                let env = capture_env(locals, &free_var(body, &bound));
                 BTreeSet::from([self.function(Lambda {
                     service,
                     params,
@@ -849,5 +845,29 @@ mod tests {
         let [m, f, r] = ["m", "f", "r"].map(|n| interner.insert(n));
         assert!(graphs.reactive_graph.contains_edge(f, r));
         assert!(!graphs.reactive_graph.contains_edge(m, r));
+    }
+
+    /// A parameter that a later one of its name hides is not captured, as in
+    /// `eval`, so a function wrapped twice still shows what it reads
+    #[test]
+    fn a_hidden_parameter_hides_no_read() {
+        let mut interner = Interner::new();
+        let mut program = parse_string(
+            "service s {
+                var y = 1;
+                def base = fn (n: int) => n + y;
+                def wrap = fn (h: int, h: int -> int) => fn (n: int) => h(n);
+                pub def r = wrap(1, wrap(1, base))(0);
+            }",
+            &mut interner,
+        )
+        .unwrap();
+        resolve(&mut program).unwrap();
+        let Stmt::Service { name, decls } = &program[0] else {
+            panic!("service");
+        };
+        let graphs = Effects::new(&program, HashMap::new()).graphs(*name, decls);
+        let [y, r] = ["y", "r"].map(|n| interner.insert(n));
+        assert!(graphs.reactive_graph.contains_edge(y, r));
     }
 }

@@ -208,11 +208,17 @@ pub(crate) fn eval_now(
 
 /// The bindings of `env` a closure over `free_vars` captures: every local it
 /// names, lexically, including one named like a member of its service (#86).
+/// Only the latest binding of a name is visible: a value it hides stays here.
 /// A free name with no local binding is a member, read when the closure runs
-fn capture_env(env: &[(Symbol, Value)], free_vars: &HashSet<Symbol>) -> Vec<(Symbol, Value)> {
+pub(crate) fn capture_env<T: Clone>(
+    env: &[(Symbol, T)],
+    free_vars: &HashSet<Symbol>,
+) -> Vec<(Symbol, T)> {
+    let hidden = |i: usize, name| env[i + 1..].iter().any(|(later, _)| later == name);
     env.iter()
-        .filter(|(name, _)| free_vars.contains(name))
-        .cloned()
+        .enumerate()
+        .filter(|(i, (name, _))| free_vars.contains(name) && !hidden(*i, name))
+        .map(|(_, binding)| binding.clone())
         .collect()
 }
 

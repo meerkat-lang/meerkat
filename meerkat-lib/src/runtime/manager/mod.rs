@@ -16,6 +16,7 @@ use crate::runtime::limits::{
     FIRST_VALUE_TIMEOUT, KEEPALIVE_INTERVAL, MAX_PENDING_PER_INPUT, MAX_PENDING_UPDATES_PER_PEER,
     REPLY_TIMEOUT,
 };
+use crate::runtime::nameres::{self, Binding};
 use crate::runtime::txn::{
     BufferedWrite, ReadEntry, Sources, Transaction, TxnEntry, TxnExecution, TxnId, TxnState,
     VClock, VarState, Want,
@@ -780,6 +781,19 @@ impl Manager {
     /// `install_unified_ast` or a code update
     pub fn unified_ast(&self) -> &[Stmt] {
         &self.unified_ast
+    }
+
+    /// Resolve names in `stmts`, which arrive unchecked, such as REPL input,
+    /// as the static checks resolve a program's: against the services this
+    /// node runs or reaches, with `locals` shadowing them
+    pub fn resolve(&self, stmts: &mut [Stmt], locals: &[(Symbol, Value)]) -> Result<(), String> {
+        let remotes = self
+            .remote_services
+            .keys()
+            .map(|&name| (name, Binding::Service));
+        let locals = locals.iter().map(|&(name, _)| (name, Binding::Value));
+        nameres::resolve_in(&self.unified_ast, remotes.chain(locals), stmts)
+            .map_err(|e| e.message(&self.interner))
     }
 
     /// The dependency graphs of `services` as installed: what each def reads
@@ -4445,9 +4459,9 @@ mod tests {
             ty: None,
             val: Expr::Binop {
                 op: crate::ast::BinOp::Add,
-                expr1: Box::new(Expr::MemberAccess {
-                    service_name: tc.s1,
-                    member_name: tc.y,
+                expr1: Box::new(Expr::ServiceAccess {
+                    service: tc.s1,
+                    member: tc.y,
                 }),
                 expr2: Box::new(Expr::Literal {
                     val: Value::Int { val: 2 },
@@ -4523,9 +4537,9 @@ mod tests {
             ty: None,
             val: Expr::Binop {
                 op: crate::ast::BinOp::Add,
-                expr1: Box::new(Expr::MemberAccess {
-                    service_name: tc.s1,
-                    member_name: tc.y,
+                expr1: Box::new(Expr::ServiceAccess {
+                    service: tc.s1,
+                    member: tc.y,
                 }),
                 expr2: Box::new(Expr::Literal {
                     val: Value::Int { val: 2 },
@@ -4837,9 +4851,9 @@ mod tests {
         let outer: HashMap<(Symbol, Symbol), Value> = [((tc.s1, tc.w), Value::Int { val: 7 })]
             .into_iter()
             .collect();
-        let read_w = Expr::MemberAccess {
-            service_name: tc.s1,
-            member_name: tc.w,
+        let read_w = Expr::ServiceAccess {
+            service: tc.s1,
+            member: tc.w,
         };
         let read = |manager: &Manager| {
             eval_now(&read_w, &[], manager, tc.foo, Snapshot::Inputs(&outer)).unwrap()
@@ -5328,13 +5342,13 @@ mod tests {
             name: z,
             ty: None,
             val: mk_add(
-                Expr::MemberAccess {
-                    service_name: tc.s1,
-                    member_name: a,
+                Expr::ServiceAccess {
+                    service: tc.s1,
+                    member: a,
                 },
-                Expr::MemberAccess {
-                    service_name: tc.s1,
-                    member_name: b,
+                Expr::ServiceAccess {
+                    service: tc.s1,
+                    member: b,
                 },
             ),
             is_pub: true,
@@ -5617,13 +5631,13 @@ mod tests {
                     name: b_z,
                     ty: None,
                     val: mk_add(
-                        Expr::MemberAccess {
-                            service_name: b_s1,
-                            member_name: b_a,
+                        Expr::ServiceAccess {
+                            service: b_s1,
+                            member: b_a,
                         },
-                        Expr::MemberAccess {
-                            service_name: b_s1,
-                            member_name: b_b,
+                        Expr::ServiceAccess {
+                            service: b_s1,
+                            member: b_b,
                         },
                     ),
                     is_pub: true,
@@ -6189,9 +6203,9 @@ mod tests {
                     }),
                 },
             },
-            ActionStmt::Do(Expr::MemberAccess {
-                service_name: tc.s2,
-                member_name: tc.bump,
+            ActionStmt::Do(Expr::ServiceAccess {
+                service: tc.s2,
+                member: tc.bump,
             }),
         ];
         tc.node.execute_action(tc.s1, &stmts).await.unwrap();
@@ -6660,9 +6674,9 @@ mod tests {
                 vec![Decl::DefDecl {
                     name: tc.f,
                     ty: None,
-                    val: Expr::MemberAccess {
-                        service_name: tc.s1,
-                        member_name: tc.x,
+                    val: Expr::ServiceAccess {
+                        service: tc.s1,
+                        member: tc.x,
                     },
                     is_pub: true,
                 }],

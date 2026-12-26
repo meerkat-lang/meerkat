@@ -6,13 +6,14 @@
 //! timeout does, leaves its task running, as dropping a command's result
 //! does.
 
-use crate::ast::{ActionStmt, Decl, Expr, Value};
+use crate::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use crate::net::LockGroup;
 use crate::net::{Address, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType};
 use crate::runtime::driver::{Runtime, RuntimeHandle};
 use crate::runtime::exec::ManagerHandle;
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::{eval, EvalContext, EvalError};
+use crate::runtime::manager::local_service_names;
 use crate::runtime::parser::parse_string;
 use crate::runtime::txn::{ReadEntry, TxnId, VClock};
 use crate::runtime::update::Transaction;
@@ -20,6 +21,59 @@ use crate::runtime::{Manager, Node};
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
+
+/// `source` parsed and resolved against what `manager` runs or reaches, as
+/// REPL input is: for code a test hands the runtime directly
+pub fn parse_resolved(manager: &mut Manager, source: &str) -> Result<Vec<Stmt>, String> {
+    let mut stmts = parse_string(source, &mut manager.interner)?;
+    manager.resolve(&mut stmts, &[])?;
+    Ok(stmts)
+}
+
+/// The statements of `action { <body> }`, resolved in `service`, which runs
+/// them, with `locals` bound as an earlier part of the same action binds them
+/// with `let`. With `service` declared here they are resolved as its test
+/// block is; else it runs on another node, and `locals` also names the
+/// members of it they use
+pub fn parse_action(
+    manager: &mut Manager,
+    service: &str,
+    locals: &[&str],
+    body: &str,
+) -> Result<Vec<ActionStmt>, String> {
+    let mut test = parse_string(
+        &format!("@test({service}) {{ {body} }}"),
+        &mut manager.interner,
+    )?;
+    let Some(Stmt::Test {
+        service_name,
+        stmts,
+    }) = test.pop()
+    else {
+        unreachable!("a test block")
+    };
+    let mut stmts = if local_service_names(manager.unified_ast()).contains(&service_name) {
+        vec![Stmt::Test {
+            service_name,
+            stmts,
+        }]
+    } else {
+        stmts.into_iter().map(Stmt::ActionStmt).collect()
+    };
+    let locals: Vec<_> = locals
+        .iter()
+        .map(|name| (manager.interner.insert(name), Value::Int { val: 0 }))
+        .collect();
+    manager.resolve(&mut stmts, &locals)?;
+    Ok(stmts
+        .into_iter()
+        .flat_map(|stmt| match stmt {
+            Stmt::Test { stmts, .. } => stmts,
+            Stmt::ActionStmt(stmt) => vec![stmt],
+            _ => unreachable!("resolution keeps statements"),
+        })
+        .collect())
+}
 
 pub struct TestNode {
     runtime: Runtime,

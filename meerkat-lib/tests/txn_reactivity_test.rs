@@ -7,11 +7,10 @@
 //! view (task 12), so it reflects the transaction's own buffered writes.
 
 use meerkat_lib::net::Address;
-use meerkat_lib::runtime::ast::{ActionStmt, Decl, Expr, Stmt, Value};
+use meerkat_lib::runtime::ast::{ActionStmt, Expr, Stmt, Value};
 use meerkat_lib::runtime::interpreter::EvalError;
 use meerkat_lib::runtime::manager::InputState;
-use meerkat_lib::runtime::parser::parse_string;
-use meerkat_lib::runtime::testing::TestNode;
+use meerkat_lib::runtime::testing::{self, TestNode};
 use meerkat_lib::runtime::txn::{Transaction, TxnEntry, TxnId, VClock, VarLock};
 use std::collections::HashSet;
 
@@ -23,7 +22,7 @@ const UNREACHABLE: &str = "/ip4/127.0.0.1/tcp/1/p2p/12D3KooWTest";
 async fn setup(code: &str) -> (TestNode, Vec<(String, Vec<ActionStmt>)>) {
     let mut node = TestNode::new(code).await;
     let tests = node.with(|m| {
-        let ast = parse_string(code, &mut m.interner).expect("valid syntax");
+        let ast = testing::parse_resolved(m, code).expect("valid program");
         ast.into_iter()
             .filter_map(|s| match s {
                 Stmt::Test {
@@ -51,26 +50,16 @@ async fn run_test_block(
     m.execute_action(svc, stmts).await
 }
 
-/// The statements of `action { <body> }`, resolved in the service that runs
+/// The statements of `action { <body> }`, resolved in `service`, which runs
 /// them
-fn action(m: &mut TestNode, body: &str) -> Vec<ActionStmt> {
-    let source = format!("service tmp {{ pub def a = action {{ {body} }}; }}");
-    let ast = m.with(|m| parse_string(&source, &mut m.interner).unwrap());
-    match &ast[0] {
-        Stmt::Service { decls, .. } => match &decls[0] {
-            Decl::DefDecl {
-                val: Expr::Action(stmts),
-                ..
-            } => stmts.clone(),
-            _ => panic!("expected an action"),
-        },
-        _ => panic!("expected a service"),
-    }
+fn action(m: &mut TestNode, service: &str, body: &str) -> Vec<ActionStmt> {
+    m.with(|m| testing::parse_action(m, service, &[], body))
+        .unwrap()
 }
 
 /// Create a service from source after startup, as a code update would
 async fn create(m: &mut TestNode, source: &str) -> Result<(), EvalError> {
-    let ast = m.with(|m| parse_string(source, &mut m.interner).unwrap());
+    let ast = m.with(|m| testing::parse_resolved(m, source).unwrap());
     let Stmt::Service { name, decls } = ast[0].clone() else {
         panic!("expected a service")
     };
@@ -370,7 +359,7 @@ async fn test_participant_transactional_read_sees_buffered_def() {
 
     // `x = x + 1`, executed as a participant: locks taken, write buffered,
     // nothing committed.
-    let stmts = action(&mut m, "x = x + 1;");
+    let stmts = action(&mut m, "s", "x = x + 1;");
     m.execute_action_participant(svc, &stmts, &[], tid.clone())
         .await
         .unwrap();
@@ -824,13 +813,13 @@ async fn test_fold_summary_growth_preserves_snapshot_reads() {
             "{reducer}: later iterations must see the summary's added capture"
         );
 
-        let seed = action(&mut m, "insert {-1} into t insert {1} into t");
+        let seed = action(&mut m, "s", "insert {-1} into t insert {1} into t");
         m.execute_action(s, &seed).await.unwrap();
         // Inspect stored values: a transactional read could recompute a def
         // and hide a failure in propagation.
         assert_eq!(m.stored_value(s, observed), Value::Int { val: 12 });
 
-        let change = action(&mut m, "x = 20;");
+        let change = action(&mut m, "s", "x = 20;");
         m.execute_action(s, &change).await.unwrap();
         m.with(|m| {
             let vars = &m.services[&s].vars;
@@ -873,7 +862,7 @@ async fn test_closure_chain_summary_growth_preserves_reads() {
     // -8 from wrap(wrap(one)), then x + 1 and x + 2 from the wrapped fx
     assert_eq!(m.stored_value(s, result), Value::Int { val: 15 });
 
-    let change = action(&mut m, "x = 20;");
+    let change = action(&mut m, "s", "x = 20;");
     m.execute_action(s, &change).await.unwrap();
     assert_eq!(m.stored_value(s, result), Value::Int { val: 35 });
 }
@@ -907,12 +896,12 @@ async fn test_fold_curried_reducer_sees_growth_after_its_outer_call() {
         .reactive_graph
         .contains_edge(x, folded)));
 
-    let seed = action(&mut m, "insert {-1} into t insert {1} into t");
+    let seed = action(&mut m, "s", "insert {-1} into t insert {1} into t");
     m.execute_action(s, &seed).await.unwrap();
     // Row -1 replaces acc with wrap(fx); row 1 reads x through acc(0)
     assert_eq!(m.stored_value(s, observed), Value::Int { val: 12 });
 
-    let change = action(&mut m, "x = 20;");
+    let change = action(&mut m, "s", "x = 20;");
     m.execute_action(s, &change).await.unwrap();
     assert_eq!(m.stored_value(s, observed), Value::Int { val: 22 });
 }
@@ -962,8 +951,8 @@ async fn test_participant_read_of_a_def_locks_its_inputs() {
 async fn test_wait_inside_a_recompute_resumes() {
     let (mut m, _) = setup("service s { var x = 0; pub def y = x + 1; }").await;
     let s = m.sym("s");
-    let check = action(&mut m, "assert(y == 1);");
-    let write = action(&mut m, "x = 5;");
+    let check = action(&mut m, "s", "assert(y == 1);");
+    let write = action(&mut m, "s", "x = 5;");
     let tid = m.with(|m| TxnId::new(m.node_id));
     let younger = TxnId {
         timestamp: tid.timestamp + 1,

@@ -20,6 +20,13 @@ impl ManagerHandle {
         name: Symbol,
         decls: Vec<Decl>,
     ) -> Result<(), EvalError> {
+        debug_assert!(
+            decls.iter().all(|decl| match decl {
+                Decl::VarDecl { val, .. } | Decl::DefDecl { val, .. } => val.is_resolved(),
+                Decl::TableDecl { .. } => true,
+            }),
+            "a service is created only from declarations name resolution rewrote"
+        );
         let (tid, execution) = self.with(|m| {
             let tid = TxnId::new(m.node_id);
             let execution = m.enter_txn(&tid);

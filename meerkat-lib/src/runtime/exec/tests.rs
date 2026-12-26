@@ -1088,3 +1088,80 @@ async fn maintenance_times_out_only_updates_due_by_its_cutoff() {
     h.with(|m| m.maintain(TimerInstant::now()));
     assert!(matches!(outcome.try_recv(), Ok(Err(_))));
 }
+
+#[cfg(debug_assertions)]
+/// Creates `s` from `val`, unresolved code: `create_service` refuses it
+async fn create_unresolved(val: impl FnOnce(&mut Manager) -> Expr) {
+    let mut h = ManagerHandle::new(Manager::default());
+    let (s, decls) = h.with(|m| {
+        let decl = crate::runtime::ast::Decl::DefDecl {
+            name: m.interner.insert("f"),
+            ty: None,
+            val: val(m),
+            is_pub: true,
+        };
+        (m.interner.insert("s"), vec![decl])
+    });
+    let _ = h.create_service(s, decls).await;
+}
+
+#[cfg(debug_assertions)]
+fn unresolved(m: &mut Manager) -> Box<Expr> {
+    Box::new(Expr::MemberAccess {
+        service_name: m.interner.insert("r"),
+        member_name: m.interner.insert("a"),
+    })
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "name resolution rewrote")]
+async fn create_service_refuses_unresolved_function_body() {
+    create_unresolved(|m| Expr::Func {
+        params: Vec::new(),
+        body: unresolved(m),
+        return_ty: None,
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "name resolution rewrote")]
+async fn create_service_refuses_unresolved_closure_literal() {
+    create_unresolved(|m| Expr::Literal {
+        val: Value::Closure {
+            params: Vec::new(),
+            body: unresolved(m),
+            env: Vec::new(),
+            service_name: m.interner.insert("s"),
+            return_ty: None,
+        },
+    })
+    .await;
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "name resolution rewrote")]
+async fn create_service_refuses_unresolved_html_handler() {
+    create_unresolved(|m| {
+        let mut template = crate::runtime::html::HtmlTemplateBuilder::new();
+        template.push_handler(
+            "click".into(),
+            Expr::Variable {
+                name: Symbol::empty(),
+            },
+        );
+        let action = Value::ActionClosure {
+            stmts: vec![ActionStmt::Do(*unresolved(m))],
+            env: Vec::new(),
+            service_net_id: crate::net::ServiceNetId::new("s"),
+        };
+        let html = template.build().render(&[action], &m.interner).unwrap();
+        Expr::Literal {
+            val: Value::Html(html),
+        }
+    })
+    .await;
+}

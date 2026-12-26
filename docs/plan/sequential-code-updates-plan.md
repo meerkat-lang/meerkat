@@ -93,7 +93,7 @@ through the CLI; the rest are from reading the code.
 | `graphs/effects.rs` `forward_reference` | Compares declaration positions (`Declared::at`) | E1 |
 | `graphs/effects.rs` `read` | Discards a def's own reads, as suited to reading an initialized cached value; that does not establish safety of later compute-on-read after dependencies change | E1 (check code activated by derived reads in the current view) |
 | `tt/check.rs` `type_of_member` | Fast path returns a member's type from `local_services` before inferring its declaration | E1 (seed with var types established by earlier steps) |
-| `update.rs` `try_apply` | Evaluates var initializers per update statement; results go to `self.values`, which later initializers cannot see | E2 |
+| `update.rs` `try_apply` | Evaluates var initializers per update statement, each as name resolution rewrote it in source order (#387), overwritten ones included; results go to `self.values`, which later initializers cannot see | E2 |
 | `update.rs` `try_apply`, `Manager::first_values` | Defs get values only after commit (`recompute_def`). A new def that lacks an input, such as a remote one that depends on the update's forwarded part, waits for propagation to deliver it (`await_first_values`) | I (local inputs), J (remote inputs) |
 | Kind changes | `var x0 = x; def x = x0 + y;` and `var d = d;` both fail with "dependency cycle detected" (ran) | E2 (def to var), H1/H2 (var to def) |
 | `node.rs` `static_checks` | Checks top-level actions, tests and watches against the final declarations | F |
@@ -325,6 +325,12 @@ unchanged. Test the checker directly without service creation, plus CLI
   transaction's write buffer: extract the buffer-and-cache part of
   `Manager::assign`, without its existence checks. Later initializers see it
   through ordinary lookup, including qualified reads and calls.
+- Evaluate each step's initializer as `Transaction::try_apply` resolves it
+  (#387): every declaration in source order, the overwritten ones included,
+  against the installed members and the steps before it, with function and
+  action bodies, and defs reading another service, seeing all the
+  transaction declares. Do not take initializers from the patched program:
+  it keeps only the last declaration of each member.
 - Install bindings and values together at commit. A failure discards staged
   state.
 - Invoke E1 against the protected environment before evaluation. Keep

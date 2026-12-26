@@ -31,7 +31,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 /// Commands for embedding and frontends, using this runtime's interner. No
 /// command borrows the Manager. An `Action` runs as soon as it arrives, beside
 /// any other; the others, sessionful, run one at a time per session, in the
-/// order they arrive.
+/// order they arrive. Code a command carries has been through name resolution,
+/// as the static checks leave a program (`Node::resolved_local_program`),
+/// except where a variant says otherwise.
 pub enum Command {
     /// Each statement commits separately, retaining this session's bindings and clock.
     Statements {
@@ -45,6 +47,8 @@ pub enum Command {
         env: Vec<(Symbol, Value)>,
     },
     /// A service declaration or code update, including its first-value wait.
+    /// An update or atomic block may be unresolved: its code update resolves
+    /// it against the declarations installed when it runs.
     Declaration(Stmt),
     /// A program's bootstrap before its own declarations: install `ast`, the
     /// program with everything it imports, register its `-i` `remotes`, and
@@ -56,7 +60,8 @@ pub enum Command {
         program: Vec<Stmt>,
         remotes: HashMap<String, String>,
     },
-    /// Raw REPL input, parsed with the runtime's interner. Each statement
+    /// Raw REPL input, parsed with the runtime's interner and resolved
+    /// against the services the node runs or reaches. Each statement
     /// commits separately, as in `Statements`, but a failure does not stop
     /// the ones after it. Results go to the session's `Output`, then a
     /// `Prompt`; the reply carries no values.
@@ -1122,8 +1127,26 @@ impl SessionTask {
     }
 
     /// Run one statement of REPL input, returning what it shows
-    async fn statement(&mut self, handle: &mut ManagerHandle, stmt: Stmt) -> Result<Shown, String> {
+    async fn statement(
+        &mut self,
+        handle: &mut ManagerHandle,
+        mut stmt: Stmt,
+    ) -> Result<Shown, String> {
         let line = |line: String| Ok(Shown::Output(Output::Line(line)));
+        // Resolved in the scope it runs in: only a statement or watch runs
+        // with the session's bindings; a service initializes, and a test
+        // block runs, without them
+        let locals = match &stmt {
+            Stmt::ActionStmt(_) | Stmt::Watch { .. } => Some(&self.env[..]),
+            Stmt::Service { .. } | Stmt::Test { .. } => Some(&[][..]),
+            Stmt::Atomic { .. }
+            | Stmt::Update { .. }
+            | Stmt::Connect { .. }
+            | Stmt::Import { .. } => None,
+        };
+        if let Some(locals) = locals {
+            handle.with(|m| m.resolve(std::slice::from_mut(&mut stmt), locals))?;
+        }
         match stmt {
             Stmt::Service { name, decls } => {
                 let label = handle.name(name);
@@ -1162,7 +1185,14 @@ impl SessionTask {
                     ));
                 }
                 let stmts = handle
-                    .with(|m| parse_file(&path, &mut m.interner))
+                    .with(|m| {
+                        // Only its services are created, so only they, and the
+                        // imports they may read, are resolved
+                        let mut stmts = parse_file(&path, &mut m.interner)?;
+                        stmts.retain(|s| matches!(s, Stmt::Import { .. } | Stmt::Service { .. }));
+                        m.resolve(&mut stmts, &[])?;
+                        Ok::<_, String>(stmts)
+                    })
                     .map_err(|e| format!("Import '{}': {}", path, e))?;
                 let mut loaded = Vec::new();
                 for stmt in stmts {

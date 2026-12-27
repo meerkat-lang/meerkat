@@ -502,3 +502,80 @@ async fn test_abort_response_reports_a_failed_abort_forward() {
     assert!(error.contains(REASON), "got: {error}");
     m.with(assert_aborted_locally);
 }
+
+/// Stand in for a participant that answers a `Commit` with an
+/// `AbortResponse`, and an `Abort` with a `CommitResponse`, both claiming
+/// success. Runs forever.
+async fn answer_with_the_wrong_response(net: &mut NetworkActor) {
+    loop {
+        let (reply_to, msg) = match net.recv_event().await {
+            Some(NetworkEvent::MessageReceived {
+                msg:
+                    MeerkatMessage::Commit {
+                        request_id,
+                        reply_to,
+                        ..
+                    },
+                ..
+            }) => (
+                reply_to,
+                MeerkatMessage::AbortResponse {
+                    request_id,
+                    success: true,
+                    error: None,
+                },
+            ),
+            Some(NetworkEvent::MessageReceived {
+                msg:
+                    MeerkatMessage::Abort {
+                        request_id,
+                        reply_to,
+                        ..
+                    },
+                ..
+            }) => (
+                reply_to,
+                MeerkatMessage::CommitResponse {
+                    request_id,
+                    success: true,
+                    error: None,
+                },
+            ),
+            Some(_) => continue,
+            None => panic!("the stand-in's network closed"),
+        };
+        reply(net, &reply_to, msg).await;
+    }
+}
+
+/// A participant's answer counts only if it answers the decision it was
+/// sent: the other decision's success says nothing about this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_decision_answered_with_the_wrong_response_fails() {
+    let (mut rc_net, rc_addr) = listening().await;
+    let (mut other_net, other_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
+
+    let (tid, (_, mv)) = m.with(|m| hold_participant_txn(m, &[&other_addr]));
+    let clock = HashMap::from([((m.sym("mid"), mv), 1)]);
+    let committed = tokio::select! {
+        c = m.commit_participant(&tid, &clock) => c,
+        () = answer_with_the_wrong_response(&mut other_net) => unreachable!(),
+    };
+    let err = committed.expect_err("an AbortResponse does not acknowledge a commit");
+    assert!(
+        err.to_string().contains("Unexpected reply to commit"),
+        "{err}"
+    );
+
+    let (tid, _) = m.with(|m| hold_participant_txn(m, &[&other_addr]));
+    let aborted = tokio::select! {
+        a = m.abort_participant(&tid) => a,
+        () = answer_with_the_wrong_response(&mut other_net) => unreachable!(),
+    };
+    let err = aborted.expect_err("a CommitResponse does not acknowledge an abort");
+    assert!(
+        err.to_string().contains("Unexpected reply to abort"),
+        "{err}"
+    );
+}

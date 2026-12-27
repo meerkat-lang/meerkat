@@ -74,7 +74,7 @@ impl ManagerHandle {
         clock: &VClock,
     ) -> Result<(), EvalError> {
         let participants = self.with(|m| m.freeze_participants(tid));
-        self.decide(participants, "commit", |m| m.commit_request(tid, clock))
+        self.decide(participants, |m| m.commit_request(tid, clock))
             .await
     }
 
@@ -131,9 +131,7 @@ impl ManagerHandle {
         participants: Vec<Address>,
         execution: TxnExecution,
     ) -> Result<(), EvalError> {
-        let result = self
-            .decide(participants, "abort", |m| m.abort_request(tid))
-            .await;
+        let result = self.decide(participants, |m| m.abort_request(tid)).await;
         self.with(|m| m.leave_and_remove_txn(tid, execution));
         result
     }
@@ -152,37 +150,44 @@ impl ManagerHandle {
         }
     }
 
-    /// Send each of `participants` the `Commit` or `Abort` (`what`) that
-    /// `request` builds, awaiting its acknowledgement, so that normally its
-    /// locks are released before this returns (and the process may exit).
-    /// Returns the first failure, in `participants`' order
+    /// Send each of `participants` the `Commit` or `Abort` that `request`
+    /// builds, awaiting its acknowledgement, so that normally its locks are
+    /// released before this returns (and the process may exit). Returns the
+    /// first failure, in `participants`' order
     ///
     /// Does not stop at a failure, or the later participants are left
     /// prepared and holding locks
     async fn decide(
         &mut self,
         participants: Vec<Address>,
-        what: &str,
         request: impl Fn(&Manager) -> (MeerkatMessage, u64),
     ) -> Result<(), EvalError> {
         let mut first_error = None;
         for addr in participants {
             let (msg, request_id) = self.with(|m| request(m));
+            let commit = matches!(msg, MeerkatMessage::Commit { .. });
+            let what = if commit { "commit" } else { "abort" };
             let timeout = format!("Timeout waiting for {what} acknowledgement");
-            let acknowledged = match self.rpc(addr.clone(), msg, request_id, timeout, None).await {
-                Ok(
-                    MeerkatMessage::CommitResponse { success, error, .. }
-                    | MeerkatMessage::AbortResponse { success, error, .. },
-                ) => success.then_some(()).ok_or_else(|| {
-                    EvalError::LocalDispatchFailed(
-                        error.unwrap_or_else(|| format!("Participant {what} failed")),
-                    )
-                }),
+            let reply = self.rpc(addr.clone(), msg, request_id, timeout, None).await;
+            let acknowledged = match reply {
+                Ok(MeerkatMessage::CommitResponse { success, error, .. }) if commit => {
+                    Ok((success, error))
+                }
+                Ok(MeerkatMessage::AbortResponse { success, error, .. }) if !commit => {
+                    Ok((success, error))
+                }
                 Ok(_) => Err(EvalError::LocalDispatchFailed(format!(
                     "Unexpected reply to {what}"
                 ))),
                 Err(e) => Err(e),
-            };
+            }
+            .and_then(|(success, error)| {
+                success.then_some(()).ok_or_else(|| {
+                    EvalError::LocalDispatchFailed(
+                        error.unwrap_or_else(|| format!("Participant {what} failed")),
+                    )
+                })
+            });
             if let Err(e) = acknowledged {
                 log::warn!("participant {} failed to {}: {}", addr.0, what, e);
                 first_error.get_or_insert(e);

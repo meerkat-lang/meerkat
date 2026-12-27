@@ -1134,3 +1134,447 @@ fn test_unknown_service_member_access_errors() {
     let res = check(&program, &mut classes);
     assert_eq!(res, Err(Error::UnboundVariable(ghost_svc)))
 }
+
+/// Verify that a one-element positional row is accepted for a one-column table
+#[test]
+fn test_insert_single_column_positional_row() {
+    let mut classes = Env::new(None);
+    let mut interner = Interner::new();
+    let name_s = interner.insert("s");
+    let name_t = interner.insert("t");
+    let col_a = interner.insert("a");
+    let program = vec![
+        Stmt::Service {
+            name: name_s,
+            decls: vec![Decl::TableDecl {
+                name: name_t,
+                fields: vec![Field {
+                    name: col_a,
+                    ty: TableType::Int,
+                }],
+            }],
+        },
+        Stmt::Test {
+            service_name: name_s,
+            stmts: vec![ActionStmt::Insert {
+                row: Expr::Tuple {
+                    val: vec![Expr::Literal {
+                        val: Value::Int { val: 7 },
+                    }],
+                },
+                table_name: name_t,
+            }],
+        },
+    ];
+    let res = check(&program, &mut classes);
+    assert!(
+        res.is_ok(),
+        "insert {{7}} into one-column table rejected: {:?}",
+        res
+    );
+}
+
+/// Type-check `insert row into t`, where `t` has the given columns. The insert
+/// is either in an `@test` block or inside a service action (`in_action`).
+fn check_insert(
+    interner: &mut Interner,
+    cols: Vec<(&str, TableType)>,
+    row: Expr,
+    in_action: bool,
+) -> Result<(), Error> {
+    let name_s = interner.insert("s");
+    let name_t = interner.insert("t");
+    let fields = cols
+        .into_iter()
+        .map(|(name, ty)| Field {
+            name: interner.insert(name),
+            ty,
+        })
+        .collect();
+    let mut decls = vec![Decl::TableDecl {
+        name: name_t,
+        fields,
+    }];
+    let stmts = vec![ActionStmt::Insert {
+        row,
+        table_name: name_t,
+    }];
+    let mut program = Vec::new();
+    if in_action {
+        decls.push(Decl::DefDecl {
+            name: interner.insert("go"),
+            ty: None,
+            is_pub: false,
+            val: Expr::Action(stmts),
+        });
+        program.push(Stmt::Service {
+            name: name_s,
+            decls,
+        });
+    } else {
+        program.push(Stmt::Service {
+            name: name_s,
+            decls,
+        });
+        program.push(Stmt::Test {
+            service_name: name_s,
+            stmts,
+        });
+    }
+    let mut classes = Env::new(None);
+    check(&program, &mut classes)
+}
+
+fn lit(val: Value) -> Expr {
+    Expr::Literal { val }
+}
+
+fn named(name: Symbol, value: Expr) -> Expr {
+    Expr::KeyVal {
+        name,
+        value: Box::new(value),
+    }
+}
+
+fn tuple(val: Vec<Expr>) -> Expr {
+    Expr::Tuple { val }
+}
+
+/// The Debug text of an `InvalidInsertRow` error, which carries the reason.
+/// Matched on the text so this module still compiles on commits without the variant.
+fn insert_reason(res: Result<(), Error>) -> String {
+    match res {
+        Err(e @ Error::InvalidInsertRow { .. }) => e.to_string(),
+        other => panic!("expected InvalidInsertRow, got {:?}", other),
+    }
+}
+
+/// Verify that every accepted row shape type checks, in a test block and in an action
+#[test]
+fn test_insert_accepts_valid_rows() {
+    let mut i = Interner::new();
+    let a = i.insert("a");
+    let b = i.insert("b");
+    let one = || vec![("a", TableType::Int)];
+    let two = || vec![("a", TableType::Int), ("b", TableType::Int)];
+    for in_action in [false, true] {
+        assert!(check_insert(&mut i, one(), lit(Value::Int { val: 7 }), in_action).is_ok());
+        assert!(check_insert(
+            &mut i,
+            one(),
+            tuple(vec![named(a, lit(Value::Int { val: 7 }))]),
+            in_action
+        )
+        .is_ok());
+        assert!(check_insert(
+            &mut i,
+            two(),
+            tuple(vec![lit(Value::Int { val: 7 }), lit(Value::Int { val: 8 })]),
+            in_action
+        )
+        .is_ok());
+        assert!(check_insert(
+            &mut i,
+            two(),
+            tuple(vec![
+                named(b, lit(Value::Int { val: 8 })),
+                named(a, lit(Value::Int { val: 7 })),
+            ]),
+            in_action
+        )
+        .is_ok());
+    }
+    // A one-element positional row is accepted for a one-column table in an action too
+    assert!(check_insert(&mut i, one(), tuple(vec![lit(Value::Int { val: 7 })]), true).is_ok());
+}
+
+/// Verify that a value of the wrong type for a column is rejected, in every row shape
+#[test]
+fn test_insert_rejects_type_mismatch() {
+    let mut i = Interner::new();
+    let a = i.insert("a");
+    let s = || Value::String {
+        val: "x".to_string(),
+    };
+    let one = || vec![("a", TableType::Int)];
+    let two = || vec![("a", TableType::Int), ("b", TableType::Int)];
+    let cases = [
+        check_insert(&mut i, one(), tuple(vec![lit(s())]), false),
+        check_insert(&mut i, one(), tuple(vec![named(a, lit(s()))]), false),
+        check_insert(&mut i, one(), lit(s()), false),
+        check_insert(
+            &mut i,
+            two(),
+            tuple(vec![lit(s()), lit(Value::Bool { val: true })]),
+            false,
+        ),
+        check_insert(&mut i, one(), tuple(vec![lit(s())]), true),
+    ];
+    for res in cases {
+        let r = insert_reason(res);
+        assert!(
+            r.contains("type mismatch: expected int, found string"),
+            "{}",
+            r
+        );
+        assert!(r.contains("column '"), "{}", r);
+    }
+}
+
+/// Verify that an empty row is accepted only for a table with no columns
+#[test]
+fn test_insert_empty_row() {
+    let mut i = Interner::new();
+    assert!(check_insert(&mut i, vec![], tuple(vec![]), false).is_ok());
+    assert!(check_insert(&mut i, vec![], tuple(vec![]), true).is_ok());
+    let r = insert_reason(check_insert(
+        &mut i,
+        vec![("a", TableType::Int)],
+        tuple(vec![]),
+        false,
+    ));
+    assert!(r.contains("expected 1 positional values, found 0"), "{}", r);
+}
+
+/// Verify that diagnostics render field names through the interner
+#[test]
+fn test_insert_reason_names_fields() {
+    let mut i = Interner::new();
+    let a = i.insert("a");
+    let res = check_insert(
+        &mut i,
+        vec![("a", TableType::Int), ("b", TableType::Int)],
+        tuple(vec![named(a, lit(Value::Int { val: 7 }))]),
+        false,
+    );
+    match res {
+        Err(Error::InvalidInsertRow { reason, .. }) => {
+            let msg = reason.render(&|s| i.get(s).to_string());
+            assert_eq!(msg, "missing field 'b'");
+        }
+        other => panic!("expected InvalidInsertRow, got {:?}", other),
+    }
+}
+
+/// Verify that a named row with a field the table does not have is rejected
+#[test]
+fn test_insert_rejects_unknown_field() {
+    let mut i = Interner::new();
+    let a = i.insert("a");
+    let b = i.insert("b");
+    let c = i.insert("c");
+    let one = || vec![("a", TableType::Int)];
+    let two = || vec![("a", TableType::Int), ("b", TableType::Int)];
+    let r = insert_reason(check_insert(
+        &mut i,
+        one(),
+        tuple(vec![named(b, lit(Value::Int { val: 7 }))]),
+        false,
+    ));
+    assert!(r.contains("unknown field"), "{}", r);
+    let r = insert_reason(check_insert(
+        &mut i,
+        two(),
+        tuple(vec![
+            named(a, lit(Value::Int { val: 7 })),
+            named(c, lit(Value::Int { val: 8 })),
+        ]),
+        true,
+    ));
+    assert!(r.contains("unknown field"), "{}", r);
+}
+
+/// Verify that a named row that leaves out a column is rejected
+#[test]
+fn test_insert_rejects_missing_field() {
+    let mut i = Interner::new();
+    let a = i.insert("a");
+    let r = insert_reason(check_insert(
+        &mut i,
+        vec![("a", TableType::Int), ("b", TableType::Int)],
+        tuple(vec![named(a, lit(Value::Int { val: 7 }))]),
+        false,
+    ));
+    assert!(r.contains("missing field"), "{}", r);
+}
+
+/// Verify that a named row that repeats a column is rejected
+#[test]
+fn test_insert_rejects_duplicate_field() {
+    let mut i = Interner::new();
+    let a = i.insert("a");
+    let r = insert_reason(check_insert(
+        &mut i,
+        vec![("a", TableType::Int)],
+        tuple(vec![
+            named(a, lit(Value::Int { val: 7 })),
+            named(a, lit(Value::Int { val: 8 })),
+        ]),
+        false,
+    ));
+    assert!(r.contains("duplicate field"), "{}", r);
+}
+
+/// Verify that a row mixing named and positional values is rejected
+#[test]
+fn test_insert_rejects_mixed_named_and_positional() {
+    let mut i = Interner::new();
+    let a = i.insert("a");
+    let r = insert_reason(check_insert(
+        &mut i,
+        vec![("a", TableType::Int), ("b", TableType::Int)],
+        tuple(vec![
+            named(a, lit(Value::Int { val: 7 })),
+            lit(Value::Int { val: 8 }),
+        ]),
+        false,
+    ));
+    assert!(r.contains("mixes named and positional"), "{}", r);
+}
+
+/// Verify that a positional row whose length differs from the column count is rejected
+#[test]
+fn test_insert_rejects_positional_arity_mismatch() {
+    let mut i = Interner::new();
+    let two = || vec![("a", TableType::Int), ("b", TableType::Int)];
+    let r = insert_reason(check_insert(
+        &mut i,
+        two(),
+        tuple(vec![lit(Value::Int { val: 7 })]),
+        false,
+    ));
+    assert!(r.contains("expected 2 positional values, found 1"), "{}", r);
+    let r = insert_reason(check_insert(
+        &mut i,
+        two(),
+        tuple(vec![
+            lit(Value::Int { val: 7 }),
+            lit(Value::Int { val: 8 }),
+            lit(Value::Int { val: 9 }),
+        ]),
+        true,
+    ));
+    assert!(r.contains("expected 2 positional values, found 3"), "{}", r);
+}
+
+/// A list literal is a positional row when its length and element types match the columns
+#[test]
+fn test_insert_accepts_and_rejects_list_rows() {
+    let mut i = Interner::new();
+    let one = || vec![("a", TableType::Int)];
+    let two = || vec![("a", TableType::Int), ("b", TableType::Int)];
+    let list = |vals: Vec<i32>| {
+        Expr::List(
+            vals.into_iter()
+                .map(|v| lit(Value::Int { val: v }))
+                .collect(),
+        )
+    };
+    for in_action in [false, true] {
+        assert!(check_insert(&mut i, two(), list(vec![1, 2]), in_action).is_ok());
+        assert!(check_insert(&mut i, one(), list(vec![7]), in_action).is_ok());
+        let r = insert_reason(check_insert(&mut i, two(), list(vec![1]), in_action));
+        assert!(r.contains("expected a row of type"), "{}", r);
+        let s = Value::String {
+            val: "x".to_string(),
+        };
+        let bad = Expr::List(vec![lit(Value::Int { val: 1 }), lit(s)]);
+        let r = insert_reason(check_insert(&mut i, two(), bad, in_action));
+        assert!(
+            r.contains("(position 2): type mismatch: expected int, found string"),
+            "{}",
+            r
+        );
+    }
+}
+
+/// Type-check a whole program from source, as the node does, and return the
+/// user-visible error text.
+fn check_source(src: &str) -> Result<(), String> {
+    let mut interner = Interner::new();
+    let mut ast = crate::runtime::parser::parse_string(src, &mut interner).expect("program parses");
+    crate::runtime::node::check_program(&mut ast)
+        .map(|_| ())
+        .map_err(|e| e.message(&interner))
+}
+
+/// A program with table `t` of the given columns and a test block running `stmts`.
+fn source_insert(cols: &str, stmts: &str) -> String {
+    format!("service s {{ table t {{ {cols} }}; }} @test(s) {{ {stmts} }}")
+}
+
+/// Verify that inferred rows (variables, calls and records) are accepted when their fields or values match the columns
+#[test]
+fn test_insert_accepts_inferred_rows() {
+    let two = "a: int, b: int,";
+    for stmts in [
+        "let r = {b: 2, a: 1}; insert r into t",
+        "let r = {1, 2}; insert r into t",
+        "let f = fn () => {1, 2}; insert f() into t",
+    ] {
+        assert_eq!(check_source(&source_insert(two, stmts)), Ok(()), "{stmts}");
+    }
+    assert_eq!(
+        check_source("service s { table t { }; } @test(s) { insert {} into t }"),
+        Ok(())
+    );
+    assert_eq!(
+        check_source("service s { table t { }; } @test(s) { insert [] into t }"),
+        Ok(())
+    );
+    assert_eq!(
+        check_source(&source_insert("a: int,", "let r = 7; insert r into t")),
+        Ok(())
+    );
+    assert_eq!(
+        check_source(&source_insert("a: int,", "let r = {a: 7}; insert r into t")),
+        Ok(())
+    );
+}
+
+/// Verify that inferred rows that do not fit the table report the mismatch by name and position
+#[test]
+fn test_insert_inferred_row_diagnostics() {
+    let prefix = "type check error: insert into table 't': ";
+    let two = "a: int, b: string,";
+    let cases = [
+        (
+            "let r = {1, 2}; insert r into t",
+            "column 'b' (position 2): type mismatch: expected string, found int.",
+        ),
+        (
+            "let r = {a: 1, b: 2}; insert r into t",
+            "column 'b': type mismatch: expected string, found int.",
+        ),
+        ("let r = {a: 1}; insert r into t", "missing field 'b'."),
+        (
+            "let r = {a: 1, b: \"x\", c: 2}; insert r into t",
+            "unknown field 'c'.",
+        ),
+        (
+            "let r = {a: 1, b: {x: 2}}; insert r into t",
+            "column 'b': type mismatch: expected string, found {x: int}.",
+        ),
+        (
+            "let r = [1]; insert r into t",
+            "expected a row of type {a: int, b: string}, found int list.",
+        ),
+        (
+            "let f = fn () => {1, 2, 3}; insert f() into t",
+            "expected 2 positional values, found 3.",
+        ),
+    ];
+    for (stmts, expected) in cases {
+        assert_eq!(
+            check_source(&source_insert(two, stmts)),
+            Err(format!("{prefix}{expected}")),
+            "{stmts}"
+        );
+    }
+    assert_eq!(
+        check_source(&source_insert("a: int,", "let r = \"x\"; insert r into t")),
+        Err(format!(
+            "{prefix}column 'a': type mismatch: expected int, found string."
+        ))
+    );
+}

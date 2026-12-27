@@ -170,24 +170,20 @@ impl ManagerHandle {
             let timeout = format!("Timeout waiting for {what} acknowledgement");
             let reply = self.rpc(addr.clone(), msg, request_id, timeout, None).await;
             let acknowledged = match reply {
-                Ok(MeerkatMessage::CommitResponse { success, error, .. }) if commit => {
-                    Ok((success, error))
+                Ok(MeerkatMessage::CommitResponse { success: true, .. }) if commit => Ok(()),
+                Ok(MeerkatMessage::CommitResponse { error, .. }) if commit => {
+                    Err(EvalError::LocalDispatchFailed(
+                        error.unwrap_or_else(|| "Participant commit failed".to_string()),
+                    ))
                 }
-                Ok(MeerkatMessage::AbortResponse { success, error, .. }) if !commit => {
-                    Ok((success, error))
+                Ok(MeerkatMessage::AbortResponse { error, .. }) if !commit => {
+                    error.map_or(Ok(()), |e| Err(EvalError::LocalDispatchFailed(e)))
                 }
                 Ok(_) => Err(EvalError::LocalDispatchFailed(format!(
                     "Unexpected reply to {what}"
                 ))),
                 Err(e) => Err(e),
-            }
-            .and_then(|(success, error)| {
-                success.then_some(()).ok_or_else(|| {
-                    EvalError::LocalDispatchFailed(
-                        error.unwrap_or_else(|| format!("Participant {what} failed")),
-                    )
-                })
-            });
+            };
             if let Err(e) = acknowledged {
                 log::warn!("participant {} failed to {}: {}", addr.0, what, e);
                 first_error.get_or_insert(e);

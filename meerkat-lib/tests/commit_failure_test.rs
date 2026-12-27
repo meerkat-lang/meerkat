@@ -144,7 +144,6 @@ async fn refuse_decisions(
                     got_decision.set(true);
                     let msg = MeerkatMessage::AbortResponse {
                         request_id,
-                        success: false,
                         error: Some(reason.to_string()),
                     };
                     reply(net, &reply_to, msg).await;
@@ -493,7 +492,6 @@ async fn test_abort_response_reports_a_failed_abort_forward() {
     assert!(got_abort.get(), "rc must be sent the abort");
     let MeerkatMessage::AbortResponse {
         request_id: 54,
-        success: false,
         error: Some(error),
     } = response
     else {
@@ -521,7 +519,6 @@ async fn answer_with_the_wrong_response(net: &mut NetworkActor) {
                 reply_to,
                 MeerkatMessage::AbortResponse {
                     request_id,
-                    success: true,
                     error: None,
                 },
             ),

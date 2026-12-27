@@ -670,7 +670,6 @@ async fn delivery_during_initialization_does_not_fail_its_batch() {
                         &reply_to,
                         MeerkatMessage::AbortResponse {
                             request_id,
-                            success: true,
                             error: None,
                         },
                     )
@@ -1539,7 +1538,7 @@ async fn abort_then_success(
                 reply,
                 MeerkatMessage::AbortResponse {
                     request_id: 9002,
-                    success: false,
+                    error: Some(_),
                     ..
                 }
             ),
@@ -1595,7 +1594,6 @@ async fn abort_then_success(
                         &reply_to,
                         MeerkatMessage::AbortResponse {
                             request_id,
-                            success: true,
                             error: None,
                         },
                     )
@@ -1983,7 +1981,7 @@ async fn abort_cleanup_waits_for_the_child_while_it_waits() {
             reply,
             MeerkatMessage::AbortResponse {
                 request_id: 9002,
-                success: true,
+                error: None,
                 ..
             }
         ),
@@ -2333,7 +2331,6 @@ async fn initialization_update_and_lock_request_lifetimes() {
                             &reply_to,
                             MeerkatMessage::AbortResponse {
                                 request_id,
-                                success: true,
                                 error: None,
                             },
                         )
@@ -2346,7 +2343,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                                 receive(&mut peer).await,
                                 MeerkatMessage::AbortResponse {
                                     request_id: 9002,
-                                    success: true,
+                                    error: None,
                                     ..
                                 }
                             ));
@@ -2659,7 +2656,6 @@ async fn update_aborts_before_retry_but_not_after_installation() {
                     &reply_to,
                     MeerkatMessage::AbortResponse {
                         request_id,
-                        success: true,
                         error: None,
                     },
                 )
@@ -3234,7 +3230,6 @@ async fn service_restored_after_a_failed_replacement_is_recomputed() {
                 } => {
                     let reply = MeerkatMessage::AbortResponse {
                         request_id,
-                        success: true,
                         error: None,
                     };
                     send(&mut owner, &reply_to, reply).await;
@@ -3775,7 +3770,6 @@ async fn failed_nested_request_preserves_callback_acquisitions() {
             {
                 let response = MeerkatMessage::AbortResponse {
                     request_id,
-                    success: true,
                     error: None,
                 };
                 send(&mut peer, &reply_to, response).await;
@@ -4177,7 +4171,7 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
             reply,
             MeerkatMessage::AbortResponse {
                 request_id: 9022,
-                success: true,
+                error: None,
                 ..
             }
         ),
@@ -4188,7 +4182,6 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
         &reply_to,
         MeerkatMessage::AbortResponse {
             request_id,
-            success: true,
             error: None,
         },
     )
@@ -4204,7 +4197,7 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
             reply,
             MeerkatMessage::AbortResponse {
                 request_id: 9020,
-                success: true,
+                error: None,
                 ..
             }
         ),

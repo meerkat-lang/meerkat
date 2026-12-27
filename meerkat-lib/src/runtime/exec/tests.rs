@@ -136,11 +136,7 @@ fn commit_response(msg: MeerkatMessage) -> Option<(u64, bool)> {
 
 fn abort_response(msg: MeerkatMessage) -> Option<(u64, bool)> {
     match msg {
-        MeerkatMessage::AbortResponse {
-            request_id,
-            success,
-            ..
-        } => Some((request_id, success)),
+        MeerkatMessage::AbortResponse { request_id, error } => Some((request_id, error.is_none())),
         _ => None,
     }
 }
@@ -297,7 +293,6 @@ async fn abort_of_a_suspended_participant() {
         &Address::new(ack_to),
         MeerkatMessage::AbortResponse {
             request_id,
-            success: true,
             error: None,
         },
     )
@@ -885,7 +880,6 @@ async fn failed_participant_leaves_its_participants_to_its_originators_abort() {
         &Address::new(ack_to),
         MeerkatMessage::AbortResponse {
             request_id,
-            success: true,
             error: None,
         },
     )

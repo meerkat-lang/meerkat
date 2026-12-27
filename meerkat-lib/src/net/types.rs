@@ -183,12 +183,12 @@ pub enum MeerkatMessage {
         reply_to: String,
     },
 
-    /// Acknowledgement that an `Abort` was applied (or failed) on a
-    /// participant: refused, because it is committing the transaction, or
-    /// not acknowledged by a node below
+    /// Acknowledgement that an `Abort` was applied on a participant, or
+    /// with `error`, why it failed: refused, because it is committing the
+    /// transaction, or not acknowledged by a node below. Unlike the other
+    /// responses, it has no `success` flag to contradict `error` (#178)
     AbortResponse {
         request_id: u64,
-        success: bool,
         error: Option<String>,
     },
 

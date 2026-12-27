@@ -241,7 +241,6 @@ async fn child_peer(net: &mut NetworkActor, child: &mut TestNode, served: &mut V
                     reply_to,
                     MeerkatMessage::AbortResponse {
                         request_id,
-                        success: true,
                         error: None,
                     },
                 )

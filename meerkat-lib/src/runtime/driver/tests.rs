@@ -270,7 +270,6 @@ async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
             &reply_to,
             MeerkatMessage::AbortResponse {
                 request_id: request_id_forwarded,
-                success: true,
                 error: None,
             },
         )
@@ -279,7 +278,7 @@ async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
             receive(&mut owner).await,
             MeerkatMessage::AbortResponse {
                 request_id: 901,
-                success: true,
+                error: None,
                 ..
             }
         ));

@@ -664,7 +664,6 @@ pub(crate) fn commit_response(request_id: u64, result: Result<(), String>) -> Me
 pub(crate) fn abort_response(request_id: u64, result: Result<(), String>) -> MeerkatMessage {
     MeerkatMessage::AbortResponse {
         request_id,
-        success: result.is_ok(),
         error: result.err(),
     }
 }

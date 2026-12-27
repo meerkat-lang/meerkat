@@ -280,7 +280,7 @@ impl TestNode {
             .await
     }
 
-    pub async fn abort_participant(&mut self, tid: &TxnId) {
+    pub async fn abort_participant(&mut self, tid: &TxnId) -> Result<(), EvalError> {
         let tid = tid.clone();
         self.run(|mut h| async move { h.abort_participant(&tid).await })
             .await

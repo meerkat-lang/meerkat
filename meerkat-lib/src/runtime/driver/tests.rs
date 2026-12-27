@@ -87,6 +87,17 @@ async fn receive(net: &mut NetworkActor) -> MeerkatMessage {
         }
     }
 }
+/// The next message `net` receives other than a `WaitParked` keepalive,
+/// which a node sends for a request it is still serving, such as an abort
+/// it is forwarding
+async fn receive_reply(net: &mut NetworkActor) -> MeerkatMessage {
+    loop {
+        match receive(net).await {
+            MeerkatMessage::WaitParked { .. } => {}
+            reply => return reply,
+        }
+    }
+}
 async fn send(net: &mut NetworkActor, to: &str, msg: MeerkatMessage) {
     let reply = net
         .handle_command(NetworkCommand::SendMessage {
@@ -181,9 +192,9 @@ async fn embedding_preserves_sessions_and_stops_between_commands() {
 
 // While a command waits on an RPC, the node keeps serving: another session's
 // command runs and a commit is answered at once. An abort of the suspended
-// transaction is acknowledged at once and wakes the waiting read with an
-// error, without waiting for the owner's reply; the reply arriving later is
-// dropped. Its participant, the owner, is sent the abort.
+// transaction wakes the waiting read with an error, without waiting for the
+// owner's reply; the reply arriving later is dropped. Its participant, the
+// owner, is sent the abort, and the node acknowledges once the owner has.
 #[tokio::test]
 async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
     let (net, _) = listening(false).await;
@@ -252,35 +263,36 @@ async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
                 reply_to: owner_addr.0.clone(),
             }))
             .unwrap();
-        // The acknowledgement and the abort forwarded to the owner travel on
-        // separate streams, so either may arrive first. The owner holds back
-        // its own acknowledgement: neither the node's, nor waking the read,
-        // waits for it
-        let mut acknowledged = false;
-        let mut forwarded = None;
-        while !(acknowledged && forwarded.is_some()) {
-            match receive(&mut owner).await {
-                MeerkatMessage::AbortResponse { request_id: 901 } => acknowledged = true,
-                MeerkatMessage::Abort {
-                    request_id, txn_id, ..
-                } if txn_id == tid => {
-                    assert!(forwarded.is_none(), "the abort was forwarded twice");
-                    forwarded = Some(request_id);
-                }
-                other => panic!("unexpected message: {other:?}"),
-            }
-        }
+        // The abort is forwarded to the owner, and waking the read does not
+        // wait for the owner's acknowledgement; the node's own does
+        let MeerkatMessage::Abort {
+            request_id: request_id_forwarded,
+            txn_id,
+            ..
+        } = receive_reply(&mut owner).await
+        else {
+            panic!("forwarded abort")
+        };
+        assert_eq!(txn_id, tid);
         let result = request.await.unwrap();
         assert!(result.is_err(), "{result:?}");
-        let request_id_forwarded = forwarded.unwrap();
         send(
             &mut owner,
             &reply_to,
             MeerkatMessage::AbortResponse {
                 request_id: request_id_forwarded,
+                error: None,
             },
         )
         .await;
+        assert!(matches!(
+            receive_reply(&mut owner).await,
+            MeerkatMessage::AbortResponse {
+                request_id: 901,
+                error: None,
+                ..
+            }
+        ));
         // The owner's late reply is dropped, and the session goes on
         handle
             .deliver(message(MeerkatMessage::LookupError {

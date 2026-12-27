@@ -372,7 +372,7 @@ async fn read_back_write_survives_a_later_lock_wait() {
             while !other.with(|m| waiting(m)) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
-            other.abort_participant(&younger).await;
+            other.abort_participant(&younger).await.unwrap();
         };
         tokio::join!(h.execute_action(a_svc, &stmts), release).0
     });
@@ -668,7 +668,10 @@ async fn delivery_during_initialization_does_not_fail_its_batch() {
                     send(
                         &mut owner,
                         &reply_to,
-                        MeerkatMessage::AbortResponse { request_id },
+                        MeerkatMessage::AbortResponse {
+                            request_id,
+                            error: None,
+                        },
                     )
                     .await;
                 }
@@ -1135,7 +1138,7 @@ fn registration_lifecycle() {
         let execution = manager.enter_txn(&tid);
         assert_eq!(manager.txns[&tid].active_execs(), 2);
         // An abort while it runs marks it, and leaves it to its executions
-        assert!(manager.abort_txn(&tid).is_none());
+        assert!(matches!(manager.abort_txn(&tid), Ok(None)));
         assert_eq!(manager.txns[&tid].state, TxnState::Aborted);
         assert!(manager.finish_txn(&tid, Ok(())).is_err());
         drop(execution);
@@ -1445,8 +1448,12 @@ async fn idle_participant_wait_preserves_prior_work() {
         assert_eq!(pending.read_cache, prior_read_cache);
         assert!(executing(m, &tid));
     });
-    // The abort ends the wait; the request then fails its transaction
-    manager.abort_participant(&tid).await;
+    // The abort ends the wait; the request then fails its transaction. The
+    // made-up prior participant never acknowledges the abort forwarded to it
+    manager
+        .abort_participant(&tid)
+        .await
+        .expect_err("remote:1234 cannot be reached");
     let aborted = serving(&mut manager, request).await.unwrap();
     assert!(
         matches!(aborted, Err(EvalError::RunningTransaction(_))),
@@ -1474,6 +1481,18 @@ async fn receive(net: &mut NetworkActor) -> MeerkatMessage {
     }
 }
 
+/// The next message `net` receives other than a `WaitParked` keepalive,
+/// which a node sends every `KEEPALIVE_INTERVAL` for a request it is still
+/// serving, such as an abort it is forwarding
+async fn receive_reply(net: &mut NetworkActor) -> MeerkatMessage {
+    loop {
+        match receive(net).await {
+            MeerkatMessage::WaitParked { .. } => {}
+            reply => return reply,
+        }
+    }
+}
+
 async fn send(net: &mut NetworkActor, to: &str, msg: MeerkatMessage) {
     let result = net
         .handle_command(NetworkCommand::SendMessage {
@@ -1489,7 +1508,7 @@ async fn send(net: &mut NetworkActor, to: &str, msg: MeerkatMessage) {
 /// the late success is ignored, and an unrelated request is served meanwhile.
 /// In the late-abort case it probes the boundary after local commit, which
 /// this change deliberately leaves under the existing #191 behavior: the abort
-/// is acknowledged at once and the commit goes on. Returns the transaction ID
+/// is refused at once and the commit goes on. Returns the transaction ID
 /// The transaction, and, for an early abort, the participant's success to
 /// send once the originator has failed, too late
 async fn abort_then_success(
@@ -1524,10 +1543,17 @@ async fn abort_then_success(
             panic!("expected commit")
         };
         send(peer, &reply_to, abort).await;
-        // Acknowledged at once, while the commit waits on this participant
+        // Refused at once, while the commit waits on this participant
         let reply = receive(peer).await;
         assert!(
-            matches!(reply, MeerkatMessage::AbortResponse { request_id: 9002 }),
+            matches!(
+                reply,
+                MeerkatMessage::AbortResponse {
+                    request_id: 9002,
+                    error: Some(_),
+                    ..
+                }
+            ),
             "{reply:?}"
         );
         send(
@@ -1555,16 +1581,22 @@ async fn abort_then_success(
         )
         .await;
         send(peer, &reply_to, abort).await;
-        // Each travels on its own stream, so they arrive in any order: the
-        // unrelated read, the acknowledgement, and the abort forwarded to
-        // this participant once
+        // Each travels on its own stream, so the unrelated read arrives in
+        // any order with the abort forwarded to this participant once. The
+        // acknowledgement comes only once that forwarded abort is answered
         let (mut read, mut acknowledged, mut forwarded) = (false, false, false);
         while !(read && acknowledged && forwarded) {
-            match receive(peer).await {
+            match receive_reply(peer).await {
                 MeerkatMessage::LookupResponse {
                     request_id: 9001, ..
                 } => read = true,
-                MeerkatMessage::AbortResponse { request_id: 9002 } => acknowledged = true,
+                MeerkatMessage::AbortResponse {
+                    request_id: 9002,
+                    error: None,
+                } => {
+                    assert!(forwarded, "acknowledged before its forwarding");
+                    acknowledged = true;
+                }
                 MeerkatMessage::Abort {
                     request_id,
                     reply_to,
@@ -1576,7 +1608,10 @@ async fn abort_then_success(
                     send(
                         peer,
                         &reply_to,
-                        MeerkatMessage::AbortResponse { request_id },
+                        MeerkatMessage::AbortResponse {
+                            request_id,
+                            error: None,
+                        },
                     )
                     .await;
                 }
@@ -1600,7 +1635,7 @@ async fn ask<const N: usize>(
     send(probe, &to.0, msg).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            reply = receive(probe) => reply,
+            reply = receive_reply(probe) => reply,
             _ = join_all(nodes.into_iter().map(TestNode::serve)) => unreachable!(),
         }
     })
@@ -1615,7 +1650,7 @@ async fn receive_besides_aborts(
     aborts: &mut Vec<MeerkatMessage>,
 ) -> MeerkatMessage {
     loop {
-        match receive(peer).await {
+        match receive_reply(peer).await {
             abort @ MeerkatMessage::Abort { .. } => aborts.push(abort),
             msg => return msg,
         }
@@ -1680,7 +1715,7 @@ async fn abort_wakes_a_waiting_originator_but_cannot_undo_its_commit() {
             // Discard the unrelated read's snapshot as the other originator would.
             let tids: Vec<_> = origin.with(|m| m.txns.keys().cloned().collect());
             for tid in tids {
-                origin.abort_participant(&tid).await;
+                origin.abort_participant(&tid).await.unwrap();
             }
         }
         assert!(origin.with(|m| m.txns.is_empty()));
@@ -1702,7 +1737,7 @@ fn aborted_execution_never_retries() {
     let mut manager = Manager::default();
     let tid = TxnId::new(1);
     let execution = manager.enter_txn(&tid);
-    assert!(manager.abort_txn(&tid).is_none());
+    assert!(matches!(manager.abort_txn(&tid), Ok(None)));
     assert!(matches!(
         manager.finish_txn::<()>(&tid, Err(EvalError::WaitDieAbort("conflict".into()))),
         Err(EvalError::RunningTransaction(_))
@@ -1782,7 +1817,7 @@ async fn abort_ends_each_kind_of_waiting_request() {
         };
         settle(&mut node, |m| m.waits_for_lock(&tid)).await;
         node.with(|m| assert!(executing(m, &tid)));
-        node.abort_participant(&tid).await;
+        node.abort_participant(&tid).await.unwrap();
         let result = serving(&mut node, request).await.unwrap();
         assert!(
             matches!(result, Err(EvalError::RunningTransaction(_))),
@@ -1794,14 +1829,14 @@ async fn abort_ends_each_kind_of_waiting_request() {
 }
 
 /// Abort, from its originator, a participant whose execution waits on a real
-/// child waiting for a lock. The abort is acknowledged before its
-/// cleanup: while the child's node is not yet served, the participant has
-/// acknowledged, released its own locks and woken its execution, but its
+/// child waiting for a lock. While the child's node is not yet served, the
+/// participant has released its own locks and woken its execution, but its
 /// entry stays `Aborted` until the child acknowledges the abort it forwards,
 /// so a racing lock request, read or `Commit` is refused. The child's abort
-/// then ends its wait, and no lock release is needed for any of it to finish
+/// then ends its wait, the participant acknowledges its own, and no lock
+/// release is needed for any of it to finish
 #[tokio::test]
-async fn abort_ack_precedes_cleanup_while_child_waits() {
+async fn abort_cleanup_waits_for_the_child_while_it_waits() {
     let (mut origin, origin_address) = test_node("s").await;
     let (mut a, a_address) = test_node("a").await;
     let (mut b, b_address) = test_node("b").await;
@@ -1850,18 +1885,14 @@ async fn abort_ack_precedes_cleanup_while_child_waits() {
         msg: abort,
     };
     a.inbox().send(from_origin).unwrap();
-    let reply = tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            reply = receive(&mut probe) => reply,
-            _ = join_all([&mut origin, &mut a].map(TestNode::serve)) => unreachable!(),
+            () = a.wait_until(|m| m.txns[&tid].state == TxnState::Aborted) => {}
+            () = origin.serve() => unreachable!(),
         }
     })
     .await
-    .expect("no reply");
-    assert!(
-        matches!(reply, MeerkatMessage::AbortResponse { request_id: 9002 }),
-        "{reply:?}"
-    );
+    .expect("the abort did not reach the participant");
     a.with(|m| {
         let entry = &m.txns[&tid];
         assert_eq!(entry.state, TxnState::Aborted);
@@ -1917,7 +1948,7 @@ async fn abort_ack_precedes_cleanup_while_child_waits() {
                 error
             } if error.contains("aborting")
         ),
-        "acknowledgement did not leave the forwarding execution active: {reply:?}"
+        "the abort did not leave the forwarding execution active: {reply:?}"
     );
     // A racing commit is refused, not answered as for an absent transaction
     let commit = MeerkatMessage::Commit {
@@ -1958,6 +1989,20 @@ async fn abort_ack_precedes_cleanup_while_child_waits() {
     for node in [&mut b, &mut a] {
         settle(node, |m| !m.txns.contains_key(&tid)).await;
     }
+    let reply = tokio::time::timeout(Duration::from_secs(5), receive_reply(&mut probe))
+        .await
+        .expect("the abort was not acknowledged");
+    assert!(
+        matches!(
+            reply,
+            MeerkatMessage::AbortResponse {
+                request_id: 9002,
+                error: None,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
     // Nothing remains to grant once the holder releases
     b.with(|m| {
         assert!(m.waiters.is_empty());
@@ -2076,7 +2121,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                         // Its originator, as this test stands in for one,
                         // aborts it: a failed participant leaves its own
                         // participants to that abort
-                        h.abort_participant(&tid).await;
+                        h.abort_participant(&tid).await.unwrap();
                         result
                     }
                 }
@@ -2195,12 +2240,15 @@ async fn initialization_update_and_lock_request_lifetimes() {
                         },
                     )
                     .await;
-                    // Acknowledged at once, waking the request this node has
-                    // yet to answer, which reports the abort
-                    assert!(matches!(
-                        receive_besides_aborts(&mut peer, &mut aborts).await,
-                        MeerkatMessage::AbortResponse { request_id: 9002 }
-                    ));
+                    // Forwarded to this participant at once, waking the
+                    // request this node has yet to answer, which reports the
+                    // abort. Acknowledged once the forwarded abort is
+                    let forwarded = receive_reply(&mut peer).await;
+                    assert!(
+                        matches!(&forwarded, MeerkatMessage::Abort { txn_id, .. } if *txn_id == tid),
+                        "{entry:?}/{outcome:?}: {forwarded:?}"
+                    );
+                    aborts.push(forwarded);
                     // A doomed transaction rejects further lock requests.
                     send(
                         &mut peer,
@@ -2257,7 +2305,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                 send(&mut peer, &reply_to, reply).await;
                 let cleanup = match aborts.pop() {
                     Some(abort) => abort,
-                    None => receive(&mut peer).await,
+                    None => receive_reply(&mut peer).await,
                 };
                 assert!(aborts.is_empty(), "the abort was forwarded twice");
                 match cleanup {
@@ -2287,7 +2335,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                         )
                         .await;
                         assert!(matches!(
-                            receive(&mut peer).await,
+                            receive_reply(&mut peer).await,
                             MeerkatMessage::LockResponse {
                                 request_id: 9005,
                                 success: false,
@@ -2297,9 +2345,25 @@ async fn initialization_update_and_lock_request_lifetimes() {
                         send(
                             &mut peer,
                             &reply_to,
-                            MeerkatMessage::AbortResponse { request_id },
+                            MeerkatMessage::AbortResponse {
+                                request_id,
+                                error: None,
+                            },
                         )
                         .await;
+                        if matches!(
+                            outcome,
+                            Outcome::AbortThenSuccess | Outcome::AbortThenWaitDie
+                        ) {
+                            assert!(matches!(
+                                receive_reply(&mut peer).await,
+                                MeerkatMessage::AbortResponse {
+                                    request_id: 9002,
+                                    error: None,
+                                    ..
+                                }
+                            ));
+                        }
                     }
                     MeerkatMessage::Commit {
                         request_id,
@@ -2414,7 +2478,10 @@ async fn initialization_update_and_lock_request_lifetimes() {
                 .unwrap();
                 assert!(matches!(
                     reply,
-                    MeerkatMessage::AbortResponse { request_id: 9003 }
+                    MeerkatMessage::AbortResponse {
+                        request_id: 9003,
+                        ..
+                    }
                 ));
             }
         }
@@ -2568,7 +2635,10 @@ async fn update_aborts_before_retry_but_not_after_installation() {
                 .await;
                 assert!(matches!(
                     receive(&mut peer).await,
-                    MeerkatMessage::AbortResponse { request_id: 9010 }
+                    MeerkatMessage::AbortResponse {
+                        request_id: 9010,
+                        error: None,
+                    }
                 ));
                 // No new reservations may arrive during abort cleanup.
                 send(
@@ -2600,7 +2670,10 @@ async fn update_aborts_before_retry_but_not_after_installation() {
                 send(
                     &mut peer,
                     &reply_to,
-                    MeerkatMessage::AbortResponse { request_id },
+                    MeerkatMessage::AbortResponse {
+                        request_id,
+                        error: None,
+                    },
                 )
                 .await;
             }
@@ -3171,7 +3244,10 @@ async fn service_restored_after_a_failed_replacement_is_recomputed() {
                     reply_to,
                     ..
                 } => {
-                    let reply = MeerkatMessage::AbortResponse { request_id };
+                    let reply = MeerkatMessage::AbortResponse {
+                        request_id,
+                        error: None,
+                    };
                     send(&mut owner, &reply_to, reply).await;
                 }
                 other => panic!("unexpected message: {other:?}"),
@@ -3260,16 +3336,9 @@ async fn updates_from_two_peers_under_one_request_id_are_admitted_apart() {
         assert!(m.admitted_updates.is_empty());
     });
     for peer in [&mut first, &mut second] {
-        let reply = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match receive(peer).await {
-                    MeerkatMessage::WaitParked { .. } => {}
-                    reply => break reply,
-                }
-            }
-        })
-        .await
-        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), receive_reply(peer))
+            .await
+            .unwrap();
         assert!(
             matches!(
                 &reply,
@@ -3574,16 +3643,9 @@ async fn shutdown_answers_held_updates_before_closing() {
     tokio::time::advance(REPLY_TIMEOUT).await;
     tokio::time::resume();
     run.await;
-    let reply = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            match receive(&mut peer).await {
-                MeerkatMessage::WaitParked { .. } => {}
-                reply => break reply,
-            }
-        }
-    })
-    .await
-    .expect("the held update went unanswered");
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut peer))
+        .await
+        .expect("the held update went unanswered");
     assert!(
         matches!(&reply, MeerkatMessage::UpdateServiceResponse { request_id: 31, error: Some(error) }
             if error.contains("has not received consistent inputs yet")),
@@ -3708,14 +3770,17 @@ async fn failed_nested_request_preserves_callback_acquisitions() {
                 ..
             } = receive(&mut peer).await
             {
-                let response = MeerkatMessage::AbortResponse { request_id };
+                let response = MeerkatMessage::AbortResponse {
+                    request_id,
+                    error: None,
+                };
                 send(&mut peer, &reply_to, response).await;
             }
         }
     };
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            () = node.abort_participant(&tid) => {},
+            r = node.abort_participant(&tid) => r.unwrap(),
             _ = dependency.serve() => unreachable!(),
             _ = answer_aborts => unreachable!(),
         }
@@ -4043,10 +4108,11 @@ async fn committing_transaction_refuses_callbacks() {
 }
 
 /// A peer's abort of an idle participant with a participant of its own is
-/// acknowledged at once, and forwarded once by the runtime. Until that
-/// forwarding finishes, the entry stays `Aborted`, with the forwarding as its
-/// only execution: a racing `Commit` is refused, and a repeated `Abort` is
-/// acknowledged without forwarding again. The entry is then removed
+/// forwarded once by the runtime, its requester kept alive meanwhile, and
+/// acknowledged once that forwarding is.
+/// Until then, the entry stays `Aborted`, with the forwarding as its only
+/// execution: a racing `Commit` is refused, and a repeated `Abort` is
+/// acknowledged at once without forwarding again. The entry is then removed
 #[tokio::test]
 async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
     let (mut node, address) = test_node("s").await;
@@ -4064,11 +4130,7 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
         txn_id: tid.clone(),
         reply_to: above_addr.0.clone(),
     };
-    let reply = ask(&mut above, &address, abort(9020), [&mut node]).await;
-    assert!(
-        matches!(reply, MeerkatMessage::AbortResponse { request_id: 9020 }),
-        "{reply:?}"
-    );
+    send(&mut above, &address.0, abort(9020)).await;
     let forwarded = tokio::time::timeout(
         Duration::from_secs(5),
         serving(&mut node, receive(&mut below)),
@@ -4087,6 +4149,8 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
     node.with(|m| {
         assert_eq!(m.txns[&tid].state, TxnState::Aborted);
         assert_eq!(m.txns[&tid].active_execs(), 1);
+        // Kept alive while it forwards
+        assert!(m.served.contains(&(above_addr.0.clone(), 9020)));
     });
     let commit = MeerkatMessage::Commit {
         request_id: 9021,
@@ -4108,16 +4172,43 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
     );
     let reply = ask(&mut above, &address, abort(9022), [&mut node]).await;
     assert!(
-        matches!(reply, MeerkatMessage::AbortResponse { request_id: 9022 }),
+        matches!(
+            reply,
+            MeerkatMessage::AbortResponse {
+                request_id: 9022,
+                error: None,
+                ..
+            }
+        ),
         "{reply:?}"
     );
     send(
         &mut below,
         &reply_to,
-        MeerkatMessage::AbortResponse { request_id },
+        MeerkatMessage::AbortResponse {
+            request_id,
+            error: None,
+        },
     )
     .await;
-    settle(&mut node, |m| m.txns.is_empty()).await;
+    let reply = tokio::time::timeout(
+        Duration::from_secs(5),
+        serving(&mut node, receive_reply(&mut above)),
+    )
+    .await
+    .expect("the abort was not acknowledged");
+    assert!(
+        matches!(
+            reply,
+            MeerkatMessage::AbortResponse {
+                request_id: 9020,
+                error: None,
+                ..
+            }
+        ),
+        "{reply:?}"
+    );
+    settle(&mut node, |m| m.txns.is_empty() && m.served.is_empty()).await;
     let more = tokio::time::timeout(
         Duration::from_millis(200),
         serving(&mut node, receive(&mut below)),

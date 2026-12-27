@@ -1487,3 +1487,94 @@ fn test_insert_accepts_and_rejects_list_rows() {
         );
     }
 }
+
+/// Type-check a whole program from source, as the node does, and return the
+/// user-visible error text.
+fn check_source(src: &str) -> Result<(), String> {
+    let mut interner = Interner::new();
+    let mut ast = crate::runtime::parser::parse_string(src, &mut interner).expect("program parses");
+    crate::runtime::node::check_program(&mut ast)
+        .map(|_| ())
+        .map_err(|e| e.message(&interner))
+}
+
+/// A program with table `t` of the given columns and a test block running `stmts`.
+fn source_insert(cols: &str, stmts: &str) -> String {
+    format!("service s {{ table t {{ {cols} }}; }} @test(s) {{ {stmts} }}")
+}
+
+/// Verify that inferred rows (variables, calls and records) are accepted when their fields or values match the columns
+#[test]
+fn test_insert_accepts_inferred_rows() {
+    let two = "a: int, b: int,";
+    for stmts in [
+        "let r = {b: 2, a: 1}; insert r into t",
+        "let r = {1, 2}; insert r into t",
+        "let f = fn () => {1, 2}; insert f() into t",
+    ] {
+        assert_eq!(check_source(&source_insert(two, stmts)), Ok(()), "{stmts}");
+    }
+    assert_eq!(
+        check_source("service s { table t { }; } @test(s) { insert {} into t }"),
+        Ok(())
+    );
+    assert_eq!(
+        check_source("service s { table t { }; } @test(s) { insert [] into t }"),
+        Ok(())
+    );
+    assert_eq!(
+        check_source(&source_insert("a: int,", "let r = 7; insert r into t")),
+        Ok(())
+    );
+    assert_eq!(
+        check_source(&source_insert("a: int,", "let r = {a: 7}; insert r into t")),
+        Ok(())
+    );
+}
+
+/// Verify that inferred rows that do not fit the table report the mismatch by name and position
+#[test]
+fn test_insert_inferred_row_diagnostics() {
+    let prefix = "type check error: insert into table 't': ";
+    let two = "a: int, b: string,";
+    let cases = [
+        (
+            "let r = {1, 2}; insert r into t",
+            "column 'b' (position 2): type mismatch: expected string, found int.",
+        ),
+        (
+            "let r = {a: 1, b: 2}; insert r into t",
+            "column 'b': type mismatch: expected string, found int.",
+        ),
+        ("let r = {a: 1}; insert r into t", "missing field 'b'."),
+        (
+            "let r = {a: 1, b: \"x\", c: 2}; insert r into t",
+            "unknown field 'c'.",
+        ),
+        (
+            "let r = {a: 1, b: {x: 2}}; insert r into t",
+            "column 'b': type mismatch: expected string, found {x: int}.",
+        ),
+        (
+            "let r = [1]; insert r into t",
+            "expected a row of type {a: int, b: string}, found int list.",
+        ),
+        (
+            "let f = fn () => {1, 2, 3}; insert f() into t",
+            "expected 2 positional values, found 3.",
+        ),
+    ];
+    for (stmts, expected) in cases {
+        assert_eq!(
+            check_source(&source_insert(two, stmts)),
+            Err(format!("{prefix}{expected}")),
+            "{stmts}"
+        );
+    }
+    assert_eq!(
+        check_source(&source_insert("a: int,", "let r = \"x\"; insert r into t")),
+        Err(format!(
+            "{prefix}column 'a': type mismatch: expected int, found string."
+        ))
+    );
+}

@@ -554,6 +554,41 @@ pub(crate) fn format_action_stmt(
     }
 }
 
+/// Format an action statement so it can be parsed again as part of an action.
+///
+/// `format_action_stmt` is also used by AST display code, so keep this source
+/// serializer separate: the parser requires terminators on several statement
+/// forms, while `for` and `insert` statements have none of their own.
+fn format_action_stmt_source(
+    stmt: &crate::runtime::ast::ActionStmt,
+    interner: &Interner,
+) -> String {
+    use crate::runtime::ast::ActionStmt;
+
+    match stmt {
+        ActionStmt::Assert(_, source) => format!("assert({source});"),
+        ActionStmt::For {
+            var,
+            iterable,
+            body,
+        } => {
+            let body = body
+                .iter()
+                .map(|stmt| format_action_stmt_source(stmt, interner))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "for {} in {} {{ {} }}",
+                interner.get(*var),
+                format_expr(iterable, interner),
+                body
+            )
+        }
+        ActionStmt::Insert { .. } => format_action_stmt(stmt, interner),
+        _ => format!("{};", format_action_stmt(stmt, interner)),
+    }
+}
+
 /// Format an `Expr` into a valid Meerkat source code string
 ///
 /// Args:
@@ -643,9 +678,9 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         Expr::Action(stmts) => {
             let stmts_str: Vec<String> = stmts
                 .iter()
-                .map(|s| format!("{:?}", format_action_stmt(s, interner)))
+                .map(|stmt| format_action_stmt_source(stmt, interner))
                 .collect();
-            format!("Action([{}])", stmts_str.join(", "))
+            format!("action {{ {} }}", stmts_str.join(" "))
         }
         Expr::MemberAccess {
             service_name,
@@ -980,6 +1015,30 @@ mod tests {
                 "{source} -> {formatted}"
             );
         }
+    }
+
+    #[test]
+    fn action_expression_round_trips_every_statement_form() {
+        let mut interner = Interner::new();
+        let source = "action { let local: int = 1; do consume(local); assert ((local>0)); local = local + 1; insert {value: local} into items for item in source { let nested = item; nested = nested + 1; do consume(nested); assert(nested > 0); insert nested into items for inner in source { do consume(inner); } } local; }";
+        let expected = parse_formatted_expression(source, &mut interner);
+        let rendered = format_expr(&expected, &interner);
+
+        assert!(rendered.starts_with("action {"), "{rendered}");
+        assert_eq!(
+            parse_formatted_expression(&rendered, &mut interner),
+            expected,
+            "{source} -> {rendered}"
+        );
+
+        let html_source = "(<button>{action { do consume(); }}</button>)";
+        let expected_html = parse_formatted_expression(html_source, &mut interner);
+        let rendered_html = format_expr(&expected_html, &interner);
+        assert_eq!(
+            parse_formatted_expression(&rendered_html, &mut interner),
+            expected_html,
+            "{html_source} -> {rendered_html}"
+        );
     }
 
     #[test]

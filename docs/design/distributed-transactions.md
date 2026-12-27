@@ -60,12 +60,12 @@ so it can later be written to storage at the points the protocol needs.
    participant votes, and the locks it holds keep the checks valid until the
    decision. Checks that read code on other nodes are protected by definition
    read locks ("Commit cannot fail").
-5. **Code updates finalize, freeze, then prepare.** Their final checks and
-   final def evaluations need the state after the last step, so they run in
-   a finalization phase while participants are still Active. The
-   participant set is then frozen, and an explicit `Prepare` collects votes.
-   Data transactions keep implicit votes until durability is implemented
-   ("Code updates as prepare work", "Implicit votes and an explicit
+5. **Every transaction ends with an explicit `Prepare`.** Execution ends,
+   the participant set is frozen, and `Prepare` collects votes. Code updates
+   first run a finalization phase, because their final checks and final def
+   evaluations need the state after the last step. A data transaction with
+   one remote participant skips the extra round trip through the last-agent
+   shortcut ("Code updates as prepare work", "Implicit votes and an explicit
    prepare").
 6. **Participants are discovered as the transaction runs** and reported
    upward with each reply ("Discovering participants"). A participant that
@@ -119,10 +119,8 @@ reliable delivery of the decision.
   prepared writes and locks. Other participants may already have committed,
   so atomicity can't be kept. Until durable prepared state exists, that case
   is detected and reported as a fault (an **unknown** reply to `Commit`), not
-  recovered. Under implicit votes a data participant votes with its first
-  successful reply, so for a data transaction a restart anywhere in the rest
-  of its execution counts as a restart after voting ("Implicit votes and an
-  explicit prepare").
+  recovered. Because every participant votes only at `Prepare`, a restart
+  at any point during execution is a restart before voting.
 - **Designed for, built later:** durability. A node can restart, restore its
   state from storage and continue, including a coordinator that restarts
   partway through delivering a decision.
@@ -164,10 +162,10 @@ earlier step. A sequence that visits owner A, then B, then A again works the
 same way as a data transaction that calls back into a node it has already
 called.
 
-**An explicit prepare round.** Unlike an action's reply, a step's reply can't
-be the owner's vote. [Sequential code updates](sequential-code-updates.md)
-requires work that needs the update's final view, after every step on every
-node:
+**Finalization, then prepare.** No reply to work is a vote: every
+transaction votes at an explicit `Prepare`. Code updates need one more phase
+before it. [Sequential code updates](sequential-code-updates.md) requires
+work that needs the update's final view, after every step on every node:
 - each def the update introduces or replaces, and whose binding survives to
   the final view, is evaluated against that view, and the update aborts if
   that fails ("A def step"). A def that a later step replaces again, or turns
@@ -213,19 +211,41 @@ enlistment closes:
    read-only participant releases.
 
 A data transaction has no finalization. Its execution ends when the
-originator's action returns, and from then on the same freeze applies. Under
-implicit votes, a successful reply to work is a data participant's vote, so
-it is Prepared whenever it is idle. Further work before the freeze makes it
-Active again, and a failure then aborts the whole transaction ("Implicit
-votes and an explicit prepare").
+originator's action returns. The same freeze then applies, and the
+coordinator sends `Prepare` to every participant, or uses the shortcut below
+when there is one remote participant. A data participant stays Active until
+`Prepare`, so data and code share one move from Active to Prepared.
 
-Data participants are never told about the freeze, so it rests on two rules.
-A work request that fails or times out aborts the transaction. So every work
-request either got its reply before the originator's action returned, or the
-transaction aborted, and the only work that can arrive after the decision
-repeats a request already answered. A participant answers a repeated request
-id under a transaction with the reply it recorded, and doesn't execute it
-again. Request ids stay unique across restarts through incarnations (#397).
+Two rules keep late work out before `Prepare` arrives. A work request that
+fails or times out aborts the transaction, so every work request either got
+its reply before execution ended or the transaction aborted. A participant
+answers a repeated request id under a transaction with the reply it
+recorded, and doesn't execute it again, so a duplicate can't add writes.
+Request ids stay unique across restarts through incarnations (#397).
+
+**One remote participant: the last-agent shortcut.** The shortcut needs no
+prediction of which call is a participant's last, which first-class functions
+would make impossible. It is chosen after execution has ended, when the
+coordinator knows the whole participant set from the replies. If exactly one
+node besides the coordinator took part:
+- The coordinator keeps its own part ready to commit and sends that node a
+  `Prepare` marked "decide". The marked message carries what `Commit` would,
+  including `V_new`, computed from the histories reported with the work
+  replies.
+- The node, the last agent, decides. If it holds idle Active state, it
+  commits at once and answers **committed**. Otherwise it records Aborted and
+  answers **aborted**.
+- The coordinator commits or aborts its own part to match.
+
+That is one message and its reply, as for a plain `Commit`, so the shortcut
+adds no round trip, and a restart at the participant still aborts the
+transaction cleanly. The decision now rests with the participant, which
+brings two small rules. If the reply is lost, the coordinator repeats the
+message and holds its own part meanwhile, and the participant answers from
+its outcome record. The participant keeps that record until the coordinator
+acknowledges it. With durability, the coordinator also saves its own
+prepared record before sending. With no remote participant, the coordinator
+just commits locally.
 
 **Clocks for finalized def values.** A def value computed during
 finalization is installed at commit with the clock it would have had if
@@ -357,14 +377,17 @@ Data transactions must not pay for code updates:
 
 | Possible cost | How data transactions avoid it |
 |---|---|
-| The finalize and prepare rounds | Only code updates use them, until durability. Data transactions keep implicit votes. |
+| The finalization round | Only code updates use it. |
 | Definition read locks and the code lock | Only code updates, service creation and voting dependents take them. A data transaction's own reads of defs already take the existing transactional read locks. |
 | Larger messages and buffers | An enum of write kinds. Serde encodes only the variant in use. |
 | Reporting participants with votes | A few bytes per participant. |
 | Dispatch at commit | One match on the write kind. |
 
 Outcome records, retries and status queries are costs of reliable 2PC, not
-of sharing it. The costs of durability are kept down by the standard
+of sharing it. So is the `Prepare` round, chosen for its own sake ("Implicit
+votes and an explicit prepare"). A data transaction pays it only with two or
+more remote participants. The last-agent shortcut covers one, and a local
+transaction sends nothing. The costs of durability are kept down by the standard
 optimizations under "Designing for durability", and none of them depends on
 the write kind.
 
@@ -376,9 +399,8 @@ Each node keeps an explicit state for each transaction it is part of:
 
 - **Active:** executing, or idle between calls without having voted. It may
   abort on its own, and a crash simply discards it.
-- **Prepared:** voted yes, explicitly or, in a data transaction, with its
-  last reply. Holds its locks and buffered state, and waits for the
-  decision. It can't decide on its own.
+- **Prepared:** voted yes at `Prepare`. Holds its locks and buffered state,
+  and waits for the decision. It can't decide on its own.
 - **Committing / Aborting:** applying the decision and, for a sub-coordinator,
   delivering it.
 - **Committed / Aborted record:** a small outcome record kept after the
@@ -545,17 +567,21 @@ records. Passing these tests is not evidence of safety across code versions.
 
 ### Messages
 
-The protocol consolidates into four groups:
+The protocol consolidates into these groups:
 
 - **Work under a transaction:** lookup, action, lock, and code-update step
-  requests. Each carries the `txn_id` and the coordinator's address.
-- **One vote response:** done or refused, the error, history, writes, and
-  the participants below. This matches what #178 asks for.
+  requests. Each carries the `txn_id`, a request id, and the coordinator's
+  address.
+- **One response to work and to `Prepare`:** done or refused, the error,
+  history, writes, the participants below with their incarnations, and the
+  responder's incarnation. This matches what #178 asks for. Only a reply to
+  `Prepare` is a vote.
 - **`Finalize`**, used by code updates: final evaluations and checks, while
   participants are still Active. Its reply reports errors and the
   participants added.
-- **`Prepare`**, used by code updates now and possibly by every transaction
-  once durability lands. Its reply is the same vote response.
+- **`Prepare`**, used by every transaction. Marked "decide", it is the
+  last-agent shortcut: it carries the `Commit` payload, its reply is
+  **committed** or **aborted**, and the coordinator acknowledges that reply.
 - **Registering an interface dependency** with an owner, and withdrawing it
   ("Discovering participants").
 - **`Commit`, `Abort`, and a status query.** A **committed** status reply
@@ -692,15 +718,22 @@ votes are attractive, especially when a participant is usually called once
 per transaction. With fast networks and slow storage, an explicit prepare
 wins. Group commit amortizes forced writes across concurrent transactions in
 either shape. A hybrid marks the request the coordinator knows to be a
-participant's last, so that the participant prepares with that reply.
+participant's last, so that the participant prepares with that reply. With
+first-class functions, which request is a participant's last is generally
+unknown until execution ends, so the hybrid is not pursued.
 
-**Decision:** code updates use an explicit `Prepare` from the start, because
-their final evaluations and checks need a point after which no more work
-arrives ("Code updates as prepare work").
-Data transactions keep implicit votes until durability is implemented. Then
-decide, with measurements, whether they also use `Prepare`, use the hybrid,
-or keep implicit votes. Flat delivery makes `Prepare` one parallel round from
-the coordinator. Under a tree it would travel down one level at a time.
+**Decision:** every transaction uses an explicit `Prepare`, starting now.
+Code updates need it because their final evaluations and checks need a point
+after which no more work arrives ("Code updates as prepare work"). Data
+transactions use it, before durability, for the last two rows of the table:
+a participant that restarts during execution is caught before the decision,
+and data and code share one state machine. Keeping things simple at this
+stage outweighs the round trip. The last-agent shortcut removes that round
+trip when there is one remote participant, chosen once execution has ended
+and the participant set is known. Flat delivery makes `Prepare` one parallel
+round from the coordinator. Under a tree it would travel down one level at a
+time. Which state durability saves may open further optimizations ([the
+roadmap](../plan/roadmap.md), "Usable language goals").
 
 ### Requirements on the in-memory design now
 
@@ -871,8 +904,8 @@ step 3, and report the decision phase separately from execution.
 runs the type checker again when the update commits, against the
 declarations installed by then. This design moves that check to
 finalization, under locks that keep it valid until the decision. That
-section should be updated when #180 lands, and can point here now. Its "Service classes"
-section updates every instance of a class. Each instance is then an owner
+section should be updated when #180 lands, and can point here now. Its
+"Service classes" section updates every instance of a class. Each instance is then an owner
 that must take part, which raises the question of disconnected instances
 ("Open questions"). Its other sections are unaffected.
 
@@ -917,14 +950,17 @@ update history it says replay needs comes from the log described here.
   locks longer, a failed intermediate node blocks its subtree, cycles need
   spanning-tree rules, and every intermediate node needs a log and recovery.
   Kept for DVM boundaries only, as interposition.
-- **An explicit prepare phase for data transactions now.** It costs a round
-  trip on every data transaction with more than one remote participant. In
-  return it catches a participant that restarts during execution, removes
-  the move from Prepared back to Active, and gives data and code one state
-  machine ("Implicit votes and an explicit prepare"). With one remote
-  participant, the last-agent form of one-phase commit gets the same benefit
-  without the extra round trip. Deferred for now, with the message already in
-  place for code updates (open question 5).
+- **Implicit votes for data transactions until durability,** as today, with
+  `Prepare` only for code updates. This saves a round trip on data
+  transactions with two or more remote participants. But a participant that
+  restarts during execution would have voted already, so the restart shows
+  up as a fault at `Commit`, possibly after others have committed. Each
+  participant would also move from Prepared back to Active when more work
+  arrives, a path code updates don't use. Rejected in favor of one simpler
+  state machine ("Implicit votes and an explicit prepare").
+- **Preparing with the reply to a participant's last request** (the
+  hybrid). With first-class functions, the last request isn't known until
+  execution ends.
 - **Running remote work on the server instead of in the browser.** A browser
   could keep its own writes in local-only transactions, as in the first stage
   of disconnected operation, and run any action that touches server state on
@@ -980,22 +1016,11 @@ update history it says replay needs comes from the log described here.
 4. **Exactly which locks final checks take:** definition read locks,
    and whether a per-node code lock is still needed for anything ("Commit
    cannot fail").
-5. **Implicit votes or an explicit prepare for data transactions,** decided
-   with measurements when durability lands. Implicit votes stay until then,
-   to keep the round trip off data transactions. The case for an explicit
-   prepare sooner is simplicity, not only durability. With implicit votes, a
-   successful reply to an intermediate action is treated as a promise, so a
-   data participant moves between Active and Prepared as work arrives, and
-   the shared state machine has a path that code updates don't use. An
-   explicit prepare would give both kinds one transition from Active to
-   Prepared. It would also narrow the restart window: under implicit votes,
-   a participant that restarts at any point after its first reply leaves a
-   fault at `Commit`, while `Prepare` would find the missing state and abort
-   cleanly. With one remote participant, the last-agent form of one-phase
-   commit gives that benefit at no extra round trip; with more, a hybrid
-   that prepares on a request known to be the last can save some. The
-   comparison should set these costs against measured latency, rather than
-   assume the benefit appears only with durability.
+5. **Which state is durable,** decided when durability is designed ([the
+   roadmap](../plan/roadmap.md), "Usable language goals"). State that need
+   not survive a restart needs no forced write, which may open optimizations
+   beyond the last-agent shortcut. Measure the cost of the `Prepare` round
+   after step 3 of "Order of work", and revisit it then if it matters.
 6. **Reachability across future DVM boundaries,** which decides where
    interposition is required.
 7. **Updates to a service class whose instances may be disconnected**
@@ -1013,9 +1038,10 @@ update history it says replay needs comes from the log described here.
    Active participants, refusal of work for aborted transactions, replies to
    repeated requests from recorded replies, and the distinct `Prepare` and
    decision responses.
-3. Reporting participants with votes, the coordinator's address in requests,
-   and flat, parallel delivery (which also addresses the one-at-a-time
-   commits in #385).
+3. Reporting participants with replies, the coordinator's address in
+   requests, an explicit `Prepare` for data transactions with the last-agent
+   shortcut, and flat, parallel delivery (which also addresses the
+   one-at-a-time commits in #385).
 4. The decision as an obligation: retry, status queries from Prepared and
    idle Active participants with the `Commit` payload in a committed reply,
    the shutdown contract, and the caller-visible outcome. Extend
@@ -1029,8 +1055,7 @@ update history it says replay needs comes from the log described here.
    voting participants. Update the "Coordination" section of
    [Design for code updates](code-updates.md) to match.
 7. Later:
-   - durability (log, checkpoint, recovery), and the choice between implicit
-     votes and an explicit prepare;
+   - durability (log, checkpoint, recovery), and which state it saves;
    - interposition at DVM boundaries;
    - durable browser nodes;
    - the stages of disconnected operation.
@@ -1073,7 +1098,15 @@ that the services involved still work, not just that an error was logged.
    asking. Every write carries the same `V_new`, no def publishes a mixture
    of old and new inputs, and a later duplicate `Commit` is harmless. Once
    durability exists, repeat this after the coordinator recovers.
-6. **Work delayed past a commit.** After the coordinator decides commit and
+6. **The last-agent shortcut.** In a data transaction with one remote
+   participant, restart that participant during execution: the transaction
+   aborts, with no fault and nothing committed at the coordinator. Then drop
+   the participant's **committed** reply: the coordinator repeats the
+   message, gets **committed** from the outcome record, and commits its own
+   part. Also run the same transaction through a function value that reaches
+   a second node only on some runs, and check that the shortcut is used only
+   when one remote node actually took part.
+7. **Work delayed past a commit.** After the coordinator decides commit and
    one participant has committed, deliver a delayed work request, or a
    repeat of one already answered, to another participant. The request is
    refused or answered from its recorded reply. The decision stands, every

@@ -455,8 +455,9 @@ impl Display for Value {
 }
 
 /// Display adapter that pairs a runtime [`Value`] with an [`Interner`] so
-/// record field names, closure parameter names, and nested closure environment
-/// keys resolve to source identifiers instead of `Symbol(n)`.
+/// record fields, closure parameters and bodies, return types, action
+/// statements, and nested closure environment keys resolve to source
+/// identifiers instead of `Symbol(n)`.
 pub struct ValueDisplay<'a> {
     value: &'a Value,
     interner: &'a Interner,
@@ -474,8 +475,9 @@ fn format_param(param: &Param, interner: Option<&Interner>) -> String {
 }
 
 impl Value {
-    /// Format this value with human-readable record field names, closure parameter names, and
-    /// closure environment keys from `interner`.
+    /// Format this value with source names in record fields, closure parameters
+    /// and bodies, return types, action statements, and nested closure
+    /// environments.
     pub fn display<'a>(&'a self, interner: &'a Interner) -> ValueDisplay<'a> {
         ValueDisplay {
             value: self,
@@ -515,17 +517,31 @@ fn format_value(
                 .map(|param| format_param(param, interner))
                 .collect();
             let env_str = format_env_entries(env, interner);
+            let body_str = interner.map_or_else(
+                || body.to_string(),
+                |interner| crate::runtime::update::format_expr(body, interner),
+            );
             if let Some(ref ty) = return_ty {
+                let return_ty_str = interner.map_or_else(
+                    || ty.to_string(),
+                    |interner| ty.display(interner).to_string(),
+                );
                 write!(
                     f,
                     "fn({}) -> {}[{:?}]{{{}}}",
                     params_str.join(","),
-                    ty,
+                    return_ty_str,
                     env_str,
-                    body
+                    body_str
                 )
             } else {
-                write!(f, "fn({})[{:?}]{{{}}}", params_str.join(","), env_str, body)
+                write!(
+                    f,
+                    "fn({})[{:?}]{{{}}}",
+                    params_str.join(","),
+                    env_str,
+                    body_str
+                )
             }
         }
         Value::ActionClosure {
@@ -534,10 +550,20 @@ fn format_value(
             service_net_id,
         } => {
             let env_str = format_env_entries(env, interner);
+            let stmts_str = interner.map_or_else(
+                || format!("{:?}", stmts),
+                |interner| {
+                    stmts
+                        .iter()
+                        .map(|stmt| crate::runtime::update::format_action_stmt(stmt, interner))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                },
+            );
             write!(
                 f,
-                "action[{:?}][{}]{{{:?}}}",
-                env_str, service_net_id.0, stmts
+                "action[{:?}][{}]{{{}}}",
+                env_str, service_net_id.0, stmts_str
             )
         }
         Value::List { vals } => {
@@ -930,12 +956,63 @@ mod tests {
             return_ty: None,
         };
 
-        assert!(
-            closure
-                .display(&interner)
-                .to_string()
-                .starts_with("fn(input: int)"),
-            "closure display should resolve parameter symbols through the interner"
+        assert_eq!(
+            closure.display(&interner).to_string(),
+            "fn(input: int)[[]]{input}"
+        );
+    }
+
+    #[test]
+    fn value_display_resolves_symbols_inside_html_closure_bodies() {
+        let mut interner = Interner::new();
+        let service_name = interner.insert("fixture");
+
+        let template = crate::runtime::parser::parse_template(
+            "<button onclick=\"{click}\">{label}</button>",
+            &mut interner,
+        )
+        .unwrap();
+
+        let closure = Value::Closure {
+            params: Vec::new(),
+            body: Box::new(Expr::Html(template)),
+            env: Vec::new(),
+            service_name,
+            return_ty: None,
+        };
+
+        assert_eq!(
+            closure.display(&interner).to_string(),
+            "fn()[[]]{(<button onclick=\"{click}\">{label}</button>)}"
+        );
+    }
+
+    #[test]
+    fn value_display_resolves_action_statement_symbols_and_types() {
+        let mut interner = Interner::new();
+        let result = interner.insert("result");
+        let input = interner.insert("input");
+        let payload = interner.insert("payload");
+        let service = interner.insert("service");
+        let action = Value::ActionClosure {
+            stmts: vec![ActionStmt::Let {
+                name: result,
+                ty: Some(Type::Record(
+                    crate::runtime::tt::RecordType::new(vec![(
+                        payload,
+                        Type::UnresolvedService(service),
+                    )])
+                    .unwrap(),
+                )),
+                expr: Expr::Variable { name: input },
+            }],
+            env: Vec::new(),
+            service_net_id: ServiceNetId::new("service-net-id"),
+        };
+
+        assert_eq!(
+            action.display(&interner).to_string(),
+            "action[[]][service-net-id]{let result: {payload: unresolved_service(service)} = input}"
         );
     }
 }

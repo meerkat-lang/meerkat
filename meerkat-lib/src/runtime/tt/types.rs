@@ -196,18 +196,132 @@ impl RecordType {
     pub fn field_type(&self, name: Symbol) -> Option<&Type> {
         self.0.iter().find(|(n, _)| *n == name).map(|(_, ty)| ty)
     }
+
+    /// Format this record type with its source field names resolved by
+    /// `interner`.
+    pub fn display<'a>(&'a self, interner: &'a Interner) -> RecordTypeDisplay<'a> {
+        RecordTypeDisplay {
+            record_type: self,
+            interner,
+        }
+    }
+}
+
+/// Display adapter that resolves record field symbols through an interner.
+pub struct RecordTypeDisplay<'a> {
+    record_type: &'a RecordType,
+    interner: &'a Interner,
+}
+
+impl std::fmt::Display for RecordTypeDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write_record_type(self.record_type, Some(self.interner), f)
+    }
+}
+
+/// Display adapter that resolves every symbol nested in a type through an
+/// interner.
+pub struct TypeDisplay<'a> {
+    ty: &'a Type,
+    interner: &'a Interner,
+}
+
+impl std::fmt::Display for TypeDisplay<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write_type(self.ty, Some(self.interner), f)
+    }
+}
+
+impl Type {
+    /// Format this type with its source identifiers resolved by `interner`.
+    pub fn display<'a>(&'a self, interner: &'a Interner) -> TypeDisplay<'a> {
+        TypeDisplay { ty: self, interner }
+    }
+}
+
+fn write_record_type(
+    record_type: &RecordType,
+    interner: Option<&Interner>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    write!(f, "{{")?;
+    for (i, (name, ty)) in record_type.fields().iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        match interner {
+            Some(interner) => write!(f, "{}: ", interner.get(*name))?,
+            None => write!(f, "{:?}: ", name)?,
+        }
+        write_type(ty, interner, f)?;
+    }
+    write!(f, "}}")
+}
+
+fn write_tuple_type(
+    tuple_type: &TupleType,
+    interner: Option<&Interner>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    write!(f, "(")?;
+    for (i, ty) in tuple_type.iter().enumerate() {
+        if i > 0 {
+            write!(f, ", ")?;
+        }
+        write_type(ty, interner, f)?;
+    }
+    write!(f, ")")
+}
+
+fn write_type(
+    ty: &Type,
+    interner: Option<&Interner>,
+    f: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    match ty {
+        Type::Int => write!(f, "int"),
+        Type::String => write!(f, "string"),
+        Type::Bool => write!(f, "bool"),
+        Type::Unit => write!(f, "unit"),
+        Type::Tuple(tuple_type) => write_tuple_type(tuple_type, interner, f),
+        Type::Record(record_type) => write_record_type(record_type, interner, f),
+        Type::Func(left, right) => {
+            // Function types are right-associative, so a function on the left
+            // needs parentheses to preserve its tree.
+            match left.as_ref() {
+                Type::Func(..) => {
+                    write!(f, "(")?;
+                    write_type(left, interner, f)?;
+                    write!(f, ") -> ")?;
+                }
+                Type::Unit => write!(f, "() -> ")?,
+                _ => {
+                    write_type(left, interner, f)?;
+                    write!(f, " -> ")?;
+                }
+            }
+            write_type(right, interner, f)
+        }
+        Type::List(item_type) => {
+            if matches!(item_type.as_ref(), Type::Func(..)) {
+                write!(f, "(")?;
+                write_type(item_type, interner, f)?;
+                write!(f, ") list")
+            } else {
+                write_type(item_type, interner, f)?;
+                write!(f, " list")
+            }
+        }
+        Type::UnresolvedService(service) => match interner {
+            Some(interner) => write!(f, "unresolved_service({})", interner.get(*service)),
+            None => write!(f, "unresolved_service({:?})", service),
+        },
+    }
 }
 
 impl std::fmt::Display for RecordType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{{")?;
-        for (i, (name, ty)) in self.0.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            write!(f, "{:?}: {}", name, ty)?;
-        }
-        write!(f, "}}")
+        write_record_type(self, None, f)
     }
 }
 
@@ -256,14 +370,7 @@ impl std::fmt::Display for TupleType {
     /// Returns:
     ///     `std::fmt::Result`: The result of formatting
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "(")?;
-        for (i, t) in self.0.iter().enumerate() {
-            if i > 0 {
-                write!(f, ", ")?;
-            }
-            write!(f, "{}", t)?;
-        }
-        write!(f, ")")
+        write_tuple_type(self, None, f)
     }
 }
 
@@ -280,7 +387,7 @@ impl Param {
     /// Format this parameter with its source identifier resolved by `interner`.
     pub fn format_with_interner(&self, interner: &Interner) -> String {
         match &self.ty {
-            Some(ty) => format!("{}: {}", interner.get(self.name), ty),
+            Some(ty) => format!("{}: {}", interner.get(self.name), ty.display(interner)),
             None => interner.get(self.name).to_string(),
         }
     }
@@ -298,38 +405,7 @@ impl std::fmt::Display for Type {
     /// Returns:
     ///     `std::fmt::Result`: The result of the formatting operation
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Type::Int => write!(f, "int"),
-            Type::String => write!(f, "string"),
-            Type::Bool => write!(f, "bool"),
-            Type::Unit => write!(f, "unit"),
-            Type::Tuple(ts) => write!(f, "{}", ts),
-            Type::Record(fields) => write!(f, "{}", fields),
-            Type::Func(t1, t2) => {
-                // Determine if the left-hand side is a function type
-                // to preserve right-associativity during formatting
-                match t1.as_ref() {
-                    Type::Func(..) => {
-                        write!(f, "({}) -> {}", t1, t2)
-                    }
-                    Type::Unit => write!(f, "() -> {}", t2),
-                    Type::Int
-                    | Type::String
-                    | Type::Bool
-                    | Type::Record(_)
-                    | Type::Tuple(_)
-                    | Type::List(_)
-                    | Type::UnresolvedService(_) => {
-                        write!(f, "{} -> {}", t1, t2)
-                    }
-                }
-            }
-            Type::List(t) => match t.as_ref() {
-                Type::Func(..) => write!(f, "({}) list", t),
-                _ => write!(f, "{} list", t),
-            },
-            Type::UnresolvedService(s) => write!(f, "unresolved_service({:?})", s),
-        }
+        write_type(self, None, f)
     }
 }
 
@@ -391,6 +467,46 @@ mod tests {
             Box::new(Type::Int),
         );
         assert_eq!(ty7.to_string(), "(unit, unit) -> int");
+    }
+
+    #[test]
+    fn interner_aware_type_display_resolves_nested_symbols() {
+        let mut interner = Interner::new();
+        let field = interner.insert("owner");
+        let service = interner.insert("worker");
+        let record = RecordType::new(vec![(
+            field,
+            Type::List(Box::new(Type::UnresolvedService(service))),
+        )])
+        .unwrap();
+
+        assert_eq!(
+            record.display(&interner).to_string(),
+            "{owner: unresolved_service(worker) list}"
+        );
+        let ty = Type::Func(
+            Box::new(Type::Record(record.clone())),
+            Box::new(Type::List(Box::new(Type::UnresolvedService(service)))),
+        );
+        assert_eq!(
+            ty.display(&interner).to_string(),
+            "{owner: unresolved_service(worker) list} -> unresolved_service(worker) list"
+        );
+        assert_eq!(
+            ty.to_string(),
+            format!(
+                "{{{:?}: unresolved_service({:?}) list}} -> unresolved_service({:?}) list",
+                field, service, service
+            )
+        );
+
+        let tuple = Type::Tuple(
+            TupleType::new(vec![Type::UnresolvedService(service), Type::Record(record)]).unwrap(),
+        );
+        assert_eq!(
+            tuple.display(&interner).to_string(),
+            "(unresolved_service(worker), {owner: unresolved_service(worker) list})"
+        );
     }
 
     /// Verify that `TupleType` enforces arity constraints

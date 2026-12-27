@@ -341,6 +341,15 @@ impl Transaction {
             .collect();
         let graphs = manager.graphs_of(&ast, services, &staged);
         manager.check_graphs(&graphs)?;
+        // The owner parses the forwarded source. Validate it before committing
+        // any local declarations or values.
+        let mut remote_updates = Vec::new();
+        for (svc_name, decls) in declared(&self.updates) {
+            if let Some(addr) = manager.remote_services.get(svc_name).cloned() {
+                let source = checked_update_source(*svc_name, decls, &manager.interner)?;
+                remote_updates.push((*svc_name, addr, source));
+            }
+        }
         // Whether it may commit is checked before anything is installed.
         // `commit` is synchronous and only errors before mutating local state,
         // so entering `Committing` afterwards lets `apply` abort participants
@@ -353,7 +362,6 @@ impl Transaction {
         // yielding; their checked graphs are still the ones to install
         manager.install_graphs(graphs);
         manager.retry_deferred_deliveries();
-        let mut forwarded = Vec::new();
         for (svc_name, decls) in declared(&self.updates) {
             if manager.services.contains_key(svc_name) {
                 for decl in decls {
@@ -374,18 +382,21 @@ impl Transaction {
                     }
                 }
             }
-            if let Some(addr) = manager.remote_services.get(svc_name).cloned() {
-                let svc_str = manager.interner.get(*svc_name).to_string();
+        }
+        let forwarded = remote_updates
+            .into_iter()
+            .map(|(svc_name, addr, source)| {
+                let svc_str = manager.interner.get(svc_name).to_string();
                 let msg = MeerkatMessage::UpdateServiceRequest {
                     request_id: Manager::next_request_id(),
                     txn_id: Some(tid.clone()),
                     service_name: svc_str.clone(),
-                    source: format_update_source(*svc_name, decls, &manager.interner),
+                    source,
                     reply_to: manager.local_reply_addr(),
                 };
-                forwarded.push((svc_str, addr, msg));
-            }
-        }
+                (svc_str, addr, msg)
+            })
+            .collect();
         Ok((introduced, forwarded))
     }
 
@@ -507,14 +518,17 @@ impl Transaction {
 }
 
 /// Format an `ActionStmt` into a valid Meerkat string, resolving symbols with the interner.
-fn format_action_stmt(stmt: &crate::runtime::ast::ActionStmt, interner: &Interner) -> String {
+pub(crate) fn format_action_stmt(
+    stmt: &crate::runtime::ast::ActionStmt,
+    interner: &Interner,
+) -> String {
     use crate::runtime::ast::ActionStmt;
     match stmt {
         ActionStmt::Let { name, ty, expr } => {
             let name_str = interner.get(*name);
             let expr_str = format_expr(expr, interner);
             if let Some(t) = ty {
-                format!("let {}: {} = {}", name_str, t, expr_str)
+                format!("let {}: {} = {}", name_str, t.display(interner), expr_str)
             } else {
                 format!("let {} = {}", name_str, expr_str)
             }
@@ -551,6 +565,41 @@ fn format_action_stmt(stmt: &crate::runtime::ast::ActionStmt, interner: &Interne
     }
 }
 
+/// Format an action statement so it can be parsed again as part of an action.
+///
+/// `format_action_stmt` is also used by AST display code, so keep this source
+/// serializer separate: the parser requires terminators on several statement
+/// forms, while `for` and `insert` statements have none of their own.
+fn format_action_stmt_source(
+    stmt: &crate::runtime::ast::ActionStmt,
+    interner: &Interner,
+) -> String {
+    use crate::runtime::ast::ActionStmt;
+
+    match stmt {
+        ActionStmt::Assert(expr, _) => format!("assert({});", format_expr(expr, interner)),
+        ActionStmt::For {
+            var,
+            iterable,
+            body,
+        } => {
+            let body = body
+                .iter()
+                .map(|stmt| format_action_stmt_source(stmt, interner))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "for {} in {} {{ {} }}",
+                interner.get(*var),
+                format_expr(iterable, interner),
+                body
+            )
+        }
+        ActionStmt::Insert { .. } => format_action_stmt(stmt, interner),
+        _ => format!("{};", format_action_stmt(stmt, interner)),
+    }
+}
+
 /// Format an `Expr` into a valid Meerkat source code string
 ///
 /// Args:
@@ -572,7 +621,12 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             | Value::Record { .. }
             | Value::Range { .. } => val.display(interner).to_string(),
         },
-        Expr::Html(_) => "<html>".to_string(),
+        Expr::Html(template) => {
+            format!(
+                "({})",
+                template.format_with(|expr| format_expr(expr, interner))
+            )
+        }
         Expr::Tuple { val } => {
             let elems: Vec<String> = val.iter().map(|e| format_expr(e, interner)).collect();
             format!("{{{}}}", elems.join(", "))
@@ -613,7 +667,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
                 format!(
                     "fn({}) -> {}[{}]",
                     params_str.join(", "),
-                    ty,
+                    ty.display(interner),
                     format_expr(body, interner)
                 )
             } else {
@@ -635,9 +689,9 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         Expr::Action(stmts) => {
             let stmts_str: Vec<String> = stmts
                 .iter()
-                .map(|s| format!("{:?}", format_action_stmt(s, interner)))
+                .map(|stmt| format_action_stmt_source(stmt, interner))
                 .collect();
-            format!("Action([{}])", stmts_str.join(", "))
+            format!("action {{ {} }}", stmts_str.join(" "))
         }
         Expr::MemberAccess {
             service_name,
@@ -762,7 +816,7 @@ pub fn format_decl(decl: &Decl, interner: &Interner) -> String {
             let name_str = interner.get(*name);
             let val_str = format_expr(val, interner);
             if let Some(t) = ty {
-                format!("var {}: {} = {};", name_str, t, val_str)
+                format!("var {}: {} = {};", name_str, t.display(interner), val_str)
             } else {
                 format!("var {} = {};", name_str, val_str)
             }
@@ -777,7 +831,13 @@ pub fn format_decl(decl: &Decl, interner: &Interner) -> String {
             let name_str = interner.get(*name);
             let val_str = format_expr(val, interner);
             if let Some(t) = ty {
-                format!("{}def {}: {} = {};", prefix, name_str, t, val_str)
+                format!(
+                    "{}def {}: {} = {};",
+                    prefix,
+                    name_str,
+                    t.display(interner),
+                    val_str
+                )
             } else {
                 format!("{}def {} = {};", prefix, name_str, val_str)
             }
@@ -803,6 +863,21 @@ pub fn format_update_source(service_name: Symbol, decls: &[Decl], interner: &Int
     format!("update {} {{\n  {}\n}}", svc_str, decl_strs.join("\n  "))
 }
 
+fn checked_update_source(
+    service_name: Symbol,
+    decls: &[Decl],
+    interner: &Interner,
+) -> Result<String, EvalError> {
+    let source = format_update_source(service_name, decls, interner);
+    crate::runtime::parser::parse_string(&source, &mut interner.clone()).map_err(|error| {
+        EvalError::RuntimeError(format!(
+            "Cannot forward update for '{}': {error}",
+            interner.get(service_name)
+        ))
+    })?;
+    Ok(source)
+}
+
 /// The services `updates` declares, each with its declarations
 fn declared(updates: &[Stmt]) -> impl Iterator<Item = (&Symbol, &Vec<Decl>)> {
     updates.iter().filter_map(|stmt| match stmt {
@@ -820,6 +895,7 @@ mod tests {
     use crate::runtime::ast::Expr;
     use crate::runtime::interner::Interner;
     use crate::runtime::testing::TestNode;
+    use crate::runtime::tt::{RecordType, Type};
     use crate::runtime::txn::VarLock;
 
     fn parse_formatted_expression(source: &str, interner: &mut Interner) -> Expr {
@@ -835,6 +911,43 @@ mod tests {
             panic!("expected an expression declaration");
         };
         val
+    }
+
+    #[test]
+    fn format_decl_resolves_symbols_in_type_annotations() {
+        let mut interner = Interner::new();
+        let variable = interner.insert("value");
+        let field = interner.insert("payload");
+        let service = interner.insert("worker");
+        let ty =
+            Type::Record(RecordType::new(vec![(field, Type::UnresolvedService(service))]).unwrap());
+        let value = Expr::Literal {
+            val: Value::Int { val: 1 },
+        };
+
+        assert_eq!(
+            format_decl(
+                &Decl::VarDecl {
+                    name: variable,
+                    ty: Some(ty.clone()),
+                    val: value.clone(),
+                },
+                &interner,
+            ),
+            "var value: {payload: unresolved_service(worker)} = 1;"
+        );
+        assert_eq!(
+            format_decl(
+                &Decl::DefDecl {
+                    name: variable,
+                    ty: Some(ty),
+                    val: value,
+                    is_pub: true,
+                },
+                &interner,
+            ),
+            "pub def value: {payload: unresolved_service(worker)} = 1;"
+        );
     }
 
     #[test]
@@ -928,6 +1041,88 @@ mod tests {
                 "{source} -> {formatted}"
             );
         }
+    }
+
+    #[test]
+    fn action_expression_round_trips_every_statement_form() {
+        let mut interner = Interner::new();
+        let source = "action { let local: int = 1; do consume(local); assert(local > 0); local = local + 1; insert {value: local} into items for item in source { let nested = item; nested = nested + 1; do consume(nested); assert(nested > 0); insert nested into items for inner in source { do consume(inner); } } local; }";
+        let expected = parse_formatted_expression(source, &mut interner);
+        let rendered = format_expr(&expected, &interner);
+
+        assert!(rendered.starts_with("action {"), "{rendered}");
+        assert_eq!(
+            parse_formatted_expression(&rendered, &mut interner),
+            expected,
+            "{source} -> {rendered}"
+        );
+
+        let html_source = "(<button>{action { do consume(); }}</button>)";
+        let expected_html = parse_formatted_expression(html_source, &mut interner);
+        let rendered_html = format_expr(&expected_html, &interner);
+        assert_eq!(
+            parse_formatted_expression(&rendered_html, &mut interner),
+            expected_html,
+            "{html_source} -> {rendered_html}"
+        );
+    }
+
+    #[test]
+    fn assertion_source_uses_the_expression_instead_of_diagnostic_text() {
+        let mut interner = Interner::new();
+        let expr = parse_formatted_expression("local > 0", &mut interner);
+        for diagnostic in ["", "a diagnostic message", "local); do evil(); assert(true"] {
+            let stmt =
+                crate::runtime::ast::ActionStmt::Assert(expr.clone(), diagnostic.to_string());
+            let rendered = format_action_stmt_source(&stmt, &interner);
+            assert_eq!(rendered, "assert(local > 0);");
+            let parsed =
+                parse_formatted_expression(&format!("action {{ {rendered} }}"), &mut interner);
+            let Expr::Action(stmts) = parsed else {
+                panic!("expected an action");
+            };
+            let [crate::runtime::ast::ActionStmt::Assert(parsed_expr, text)] = stmts.as_slice()
+            else {
+                panic!("expected a single assertion");
+            };
+            assert_eq!(parsed_expr, &expr);
+            assert_eq!(text, "local > 0");
+        }
+    }
+
+    #[test]
+    fn forwarded_source_is_checked_against_the_assertion_limit() {
+        let mut interner = Interner::new();
+        let service = interner.insert("worker");
+        let name = interner.insert("run");
+        let source = format!(
+            "action {{ assert([{}] == []); }}",
+            vec!["1+1"; 1200].join(",")
+        );
+        let value = parse_formatted_expression(&source, &mut interner);
+        let decl = Decl::DefDecl {
+            name,
+            ty: None,
+            val: value,
+            is_pub: false,
+        };
+        let rendered = format_update_source(service, std::slice::from_ref(&decl), &interner);
+        let error = crate::runtime::parser::parse_string(&rendered, &mut interner.clone())
+            .expect_err("formatted assertion should exceed the parser limit");
+        assert!(
+            error.contains("Assertion text exceeds maximum length"),
+            "{error}"
+        );
+        assert!(checked_update_source(service, &[decl], &interner).is_err());
+
+        let value = parse_formatted_expression("action { assert(1 > 0); }", &mut interner);
+        let decl = Decl::DefDecl {
+            name,
+            ty: None,
+            val: value,
+            is_pub: false,
+        };
+        assert!(checked_update_source(service, &[decl], &interner).is_ok());
     }
 
     #[test]

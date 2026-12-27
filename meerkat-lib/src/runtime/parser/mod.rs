@@ -144,11 +144,13 @@ pub fn parse_repl(input: &str, interner: &mut Interner) -> ReplParseResult {
 /// offset where the attribute begins, so the caller can strip it from the
 /// literal text and treat the following `{expr}` as an event handler rather
 /// than interpolated content. Only names beginning with `on` qualify.
-fn trailing_event_attr(text: &str) -> Option<(String, usize)> {
+fn trailing_event_attr(text: &str) -> Option<(String, usize, Option<char>)> {
     let bytes = text.as_bytes();
     let mut i = bytes.len();
     // optional opening quote right before the `{`
+    let mut quote = None;
     if i > 0 && (bytes[i - 1] == b'"' || bytes[i - 1] == b'\'') {
+        quote = Some(bytes[i - 1] as char);
         i -= 1;
     }
     // require an `=`
@@ -173,7 +175,7 @@ fn trailing_event_attr(text: &str) -> Option<(String, usize)> {
         pb.is_ascii_whitespace() || pb == b'<'
     };
     if boundary_ok && name.len() > 2 && name.starts_with("on") {
-        Some((name.to_string(), i))
+        Some((name.to_string(), i, quote))
     } else {
         None
     }
@@ -192,7 +194,7 @@ pub fn parse_template(
             // #153: detect an event-attribute prefix so the following
             // interpolation becomes a handler, not rendered content.
             let handler_event = trailing_event_attr(&text);
-            if let Some((_, start)) = &handler_event {
+            if let Some((_, start, _)) = &handler_event {
                 text.truncate(*start);
             }
             builder.push_text(std::mem::take(&mut text).as_str());
@@ -228,7 +230,7 @@ pub fn parse_template(
             }
             let expr = parse_expr_fragment(frag.trim(), interner)?;
             match handler_event {
-                Some((event, _)) => builder.push_handler(event, expr),
+                Some((event, _, quote)) => builder.push_handler_with_quote(event, quote, expr),
                 None => builder.push_expr(expr),
             }
         } else {

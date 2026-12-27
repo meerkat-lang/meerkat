@@ -90,9 +90,8 @@ pub(crate) enum HtmlPart {
     /// attribute name (e.g. "onclick"); `expr` evaluates to an action value.
     Handler {
         event: String,
-        /// Original source quote. `format_with` emits this opening quote; the
-        /// closing quote stays in the following text part because
-        /// `parse_template` leaves it there.
+        /// Quote around the handler in the source, if any. `format_with` emits
+        /// it on both sides, and it is never part of the surrounding text.
         quote: Option<char>,
         expr: Box<Expr>,
     },
@@ -158,6 +157,9 @@ impl HtmlTemplate {
                     formatted.push('{');
                     formatted.push_str(&format_expr(expr));
                     formatted.push('}');
+                    if let Some(quote) = quote {
+                        formatted.push(*quote);
+                    }
                 }
             }
         }
@@ -265,8 +267,7 @@ impl HtmlTemplateBuilder {
         self.push_handler_with_quote(event, None, expr);
     }
 
-    /// Append a handler expression, preserving its opening source quote. The
-    /// closing quote is stored in the following text part by `parse_template`.
+    /// Append a handler expression, preserving the quote around it in the source.
     pub(crate) fn push_handler_with_quote(
         &mut self,
         event: String,

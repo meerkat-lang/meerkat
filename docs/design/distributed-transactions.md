@@ -894,7 +894,16 @@ update history it says replay needs comes from the log described here.
    and whether a per-node code lock is still needed for anything ("Commit
    cannot fail").
 5. **Implicit votes or an explicit prepare for data transactions,** decided
-   with measurements when durability lands.
+   with measurements when durability lands. Implicit votes stay until then,
+   to keep the round trip off data transactions. The case for an explicit
+   prepare sooner is simplicity, not only durability. With implicit votes, a
+   successful reply to an intermediate action is treated as a promise, so a
+   data participant moves between Active and Prepared as work arrives, and
+   the shared state machine has a path that code updates don't use. An
+   explicit prepare would give both kinds one transition from Active to
+   Prepared. The comparison should set that engineering cost against
+   measured latency, rather than assume the benefit appears only with
+   durability.
 6. **Reachability across future DVM boundaries,** which decides where
    interposition is required.
 7. **Updates to a service class whose instances may be disconnected**

@@ -230,7 +230,18 @@ pub fn parse_template(
             }
             let expr = parse_expr_fragment(frag.trim(), interner)?;
             match handler_event {
-                Some((event, _, quote)) => builder.push_handler_with_quote(event, quote, expr),
+                Some((event, _, quote)) => {
+                    // The quotes belong to the handler, so the closing one must
+                    // not end up in the following literal text.
+                    if let Some(quote) = quote {
+                        if chars.next_if(|&(_, c)| c == quote).is_none() {
+                            return Err(format!(
+                                "Parse error: expected closing {quote} after {event} handler in html literal"
+                            ));
+                        }
+                    }
+                    builder.push_handler_with_quote(event, quote, expr);
+                }
                 None => builder.push_expr(expr),
             }
         } else {
@@ -470,6 +481,48 @@ mod tests {
             "onclick= prefix should be stripped from literal text: {}",
             printed
         );
+    }
+
+    /// #393: neither quote of a quoted handler attribute is rendered, and
+    /// formatting the template restores both.
+    #[test]
+    fn test_quoted_event_attr_consumes_both_quotes() {
+        use crate::ast::Value;
+        for (source, markup) in [
+            (
+                "<button onclick=\"{bump}\">go</button>",
+                "<button >go</button>",
+            ),
+            (
+                "<button onclick='{bump}' class=\"wide\">go</button>",
+                "<button  class=\"wide\">go</button>",
+            ),
+        ] {
+            let mut interner = Interner::new();
+            let template = parse_template(source, &mut interner).unwrap();
+            let html = template
+                .render(&[Value::Int { val: 1 }], &interner)
+                .expect("the handler has a value");
+            assert_eq!(html.as_str(), markup);
+
+            let formatted =
+                crate::runtime::update::format_expr(&crate::ast::Expr::Html(template), &interner);
+            assert_eq!(formatted, format!("({source})"));
+        }
+    }
+
+    /// #393: a quoted handler must end with the quote it started with.
+    #[test]
+    fn test_quoted_event_attr_requires_matching_closing_quote() {
+        for source in [
+            "<button onclick=\"{bump}>go</button>",
+            "<button onclick=\"{bump}'>go</button>",
+            "<button onclick='{bump}",
+        ] {
+            let mut interner = Interner::new();
+            let error = parse_template(source, &mut interner).unwrap_err();
+            assert!(error.contains("expected closing"), "unexpected: {error}");
+        }
     }
 
     /// #39: an unterminated interpolation is an error, not a panic.

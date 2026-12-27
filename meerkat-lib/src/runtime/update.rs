@@ -570,7 +570,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             | Value::ActionClosure { .. }
             | Value::List { .. }
             | Value::Record { .. }
-            | Value::Range { .. } => val.to_string(),
+            | Value::Range { .. } => val.display(interner).to_string(),
         },
         Expr::Html(_) => "<html>".to_string(),
         Expr::Tuple { val } => {
@@ -597,26 +597,29 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
         Expr::If { cond, expr1, expr2 } => format!(
             "if {} then {} else {}",
             format_expr(cond, interner),
-            format_expr(expr1, interner),
-            format_expr(expr2, interner)
+            format_if_branch(expr1, interner),
+            format_if_branch(expr2, interner)
         ),
         Expr::Func {
             params,
             body,
             return_ty,
         } => {
-            let params_str: Vec<String> = params.iter().map(|p| p.to_string()).collect();
+            let params_str: Vec<String> = params
+                .iter()
+                .map(|param| param.format_with_interner(interner))
+                .collect();
             if let Some(ref ty) = return_ty {
                 format!(
                     "fn({}) -> {}[{}]",
-                    params_str.join(","),
+                    params_str.join(", "),
                     ty,
                     format_expr(body, interner)
                 )
             } else {
                 format!(
-                    "fn({})[{}]",
-                    params_str.join(","),
+                    "fn({}) => {}",
+                    params_str.join(", "),
                     format_expr(body, interner)
                 )
             }
@@ -701,8 +704,20 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
 
 fn format_operator_operand(expr: &Expr, interner: &Interner) -> String {
     let source = format_expr(expr, interner);
-    // Preserve the tree when a nested binary operation or `if` is parsed again.
-    if matches!(expr, Expr::Binop { .. } | Expr::If { .. }) {
+    // Preserve the tree when a lower-precedence expression is parsed again.
+    if matches!(
+        expr,
+        Expr::Binop { .. } | Expr::If { .. } | Expr::Func { .. }
+    ) {
+        format!("({source})")
+    } else {
+        source
+    }
+}
+
+fn format_if_branch(expr: &Expr, interner: &Interner) -> String {
+    let source = format_expr(expr, interner);
+    if matches!(expr, Expr::Func { .. }) {
         format!("({source})")
     } else {
         source
@@ -715,7 +730,7 @@ fn format_field_value(expr: &Expr, interner: &Interner) -> String {
     // `{xs: (0..n)}` must not become `{(xs: 0)..n}`.
     if matches!(
         expr,
-        Expr::Range { .. } | Expr::Map { .. } | Expr::Fold { .. } | Expr::Func { .. }
+        Expr::Range { .. } | Expr::Map { .. } | Expr::Fold { .. }
     ) {
         format!("({})", format_expr(expr, interner))
     } else {
@@ -893,6 +908,79 @@ mod tests {
             let expression = parse_formatted_expression(source, &mut interner);
             assert_eq!(format_expr(&expression, &interner), source);
         }
+    }
+
+    #[test]
+    fn function_source_round_trips_parameter_names_from_the_interner() {
+        let mut interner = Interner::new();
+        for source in [
+            "fn(input: int) => input",
+            "fn(input: int, fallback) => input",
+            "fn(input) => input",
+        ] {
+            let expression = parse_formatted_expression(source, &mut interner);
+            let formatted = format_expr(&expression, &interner);
+
+            assert_eq!(formatted, source);
+            assert_eq!(
+                parse_formatted_expression(&formatted, &mut interner),
+                expression,
+                "{source} -> {formatted}"
+            );
+        }
+    }
+
+    #[test]
+    fn function_operands_keep_their_tree_after_source_round_trip() {
+        let mut interner = Interner::new();
+        for source in [
+            "(fn(x: int) => x)(5)",
+            "(fn(x: int) => x) + 1",
+            "!(fn(x: int) => x)",
+        ] {
+            let expected = parse_formatted_expression(source, &mut interner);
+            let rendered = format_expr(&expected, &interner);
+            assert_eq!(
+                parse_formatted_expression(&rendered, &mut interner),
+                expected,
+                "{source} -> {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn function_if_branches_keep_their_tree_after_source_round_trip() {
+        let mut interner = Interner::new();
+        let source = "if true then (fn(x: int) => x) else (fn(y: int) => y)";
+        let expected = parse_formatted_expression(source, &mut interner);
+        let rendered = format_expr(&expected, &interner);
+
+        assert_eq!(
+            parse_formatted_expression(&rendered, &mut interner),
+            expected,
+            "{source} -> {rendered}"
+        );
+    }
+
+    #[test]
+    fn closure_literal_source_uses_parameter_names_from_the_interner() {
+        let mut interner = Interner::new();
+        let param_name = interner.insert("input");
+        let service_name = interner.insert("fixture");
+        let closure = Value::Closure {
+            params: vec![crate::runtime::tt::Param {
+                name: param_name,
+                ty: Some(crate::runtime::tt::Type::Int),
+            }],
+            body: Box::new(Expr::Variable { name: param_name }),
+            env: Vec::new(),
+            service_name,
+            return_ty: None,
+        };
+
+        assert!(
+            format_expr(&Expr::Literal { val: closure }, &interner).starts_with("fn(input: int)")
+        );
     }
 
     #[test]

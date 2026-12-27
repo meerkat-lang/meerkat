@@ -566,7 +566,7 @@ fn format_action_stmt_source(
     use crate::runtime::ast::ActionStmt;
 
     match stmt {
-        ActionStmt::Assert(_, source) => format!("assert({source});"),
+        ActionStmt::Assert(expr, _) => format!("assert({});", format_expr(expr, interner)),
         ActionStmt::For {
             var,
             iterable,
@@ -1020,7 +1020,7 @@ mod tests {
     #[test]
     fn action_expression_round_trips_every_statement_form() {
         let mut interner = Interner::new();
-        let source = "action { let local: int = 1; do consume(local); assert ((local>0)); local = local + 1; insert {value: local} into items for item in source { let nested = item; nested = nested + 1; do consume(nested); assert(nested > 0); insert nested into items for inner in source { do consume(inner); } } local; }";
+        let source = "action { let local: int = 1; do consume(local); assert(local > 0); local = local + 1; insert {value: local} into items for item in source { let nested = item; nested = nested + 1; do consume(nested); assert(nested > 0); insert nested into items for inner in source { do consume(inner); } } local; }";
         let expected = parse_formatted_expression(source, &mut interner);
         let rendered = format_expr(&expected, &interner);
 
@@ -1039,6 +1039,29 @@ mod tests {
             expected_html,
             "{html_source} -> {rendered_html}"
         );
+    }
+
+    #[test]
+    fn assertion_source_uses_the_expression_instead_of_diagnostic_text() {
+        let mut interner = Interner::new();
+        let expr = parse_formatted_expression("local > 0", &mut interner);
+        for diagnostic in ["", "a diagnostic message", "local); do evil(); assert(true"] {
+            let stmt =
+                crate::runtime::ast::ActionStmt::Assert(expr.clone(), diagnostic.to_string());
+            let rendered = format_action_stmt_source(&stmt, &interner);
+            assert_eq!(rendered, "assert(local > 0);");
+            let parsed =
+                parse_formatted_expression(&format!("action {{ {rendered} }}"), &mut interner);
+            let Expr::Action(stmts) = parsed else {
+                panic!("expected an action");
+            };
+            let [crate::runtime::ast::ActionStmt::Assert(parsed_expr, text)] = stmts.as_slice()
+            else {
+                panic!("expected a single assertion");
+            };
+            assert_eq!(parsed_expr, &expr);
+            assert_eq!(text, "local > 0");
+        }
     }
 
     #[test]

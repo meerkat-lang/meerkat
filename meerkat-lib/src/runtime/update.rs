@@ -341,6 +341,15 @@ impl Transaction {
             .collect();
         let graphs = manager.graphs_of(&ast, services, &staged);
         manager.check_graphs(&graphs)?;
+        // The owner parses the forwarded source. Reject an unparseable
+        // serialization before committing any local declarations or values.
+        let mut remote_updates = Vec::new();
+        for (svc_name, decls) in declared(&self.updates) {
+            if let Some(addr) = manager.remote_services.get(svc_name).cloned() {
+                let source = checked_update_source(*svc_name, decls, &manager.interner)?;
+                remote_updates.push((*svc_name, addr, source));
+            }
+        }
         // Whether it may commit is checked before anything is installed.
         // `commit` is synchronous and only errors before mutating local state,
         // so entering `Committing` afterwards lets `apply` abort participants
@@ -353,7 +362,6 @@ impl Transaction {
         // yielding; their checked graphs are still the ones to install
         manager.install_graphs(graphs);
         manager.retry_deferred_deliveries();
-        let mut forwarded = Vec::new();
         for (svc_name, decls) in declared(&self.updates) {
             if manager.services.contains_key(svc_name) {
                 for decl in decls {
@@ -374,18 +382,21 @@ impl Transaction {
                     }
                 }
             }
-            if let Some(addr) = manager.remote_services.get(svc_name).cloned() {
-                let svc_str = manager.interner.get(*svc_name).to_string();
+        }
+        let forwarded = remote_updates
+            .into_iter()
+            .map(|(svc_name, addr, source)| {
+                let svc_str = manager.interner.get(svc_name).to_string();
                 let msg = MeerkatMessage::UpdateServiceRequest {
                     request_id: Manager::next_request_id(),
                     txn_id: Some(tid.clone()),
                     service_name: svc_str.clone(),
-                    source: format_update_source(*svc_name, decls, &manager.interner),
+                    source,
                     reply_to: manager.local_reply_addr(),
                 };
-                forwarded.push((svc_str, addr, msg));
-            }
-        }
+                (svc_str, addr, msg)
+            })
+            .collect();
         Ok((introduced, forwarded))
     }
 
@@ -852,6 +863,21 @@ pub fn format_update_source(service_name: Symbol, decls: &[Decl], interner: &Int
     format!("update {} {{\n  {}\n}}", svc_str, decl_strs.join("\n  "))
 }
 
+fn checked_update_source(
+    service_name: Symbol,
+    decls: &[Decl],
+    interner: &Interner,
+) -> Result<String, EvalError> {
+    let source = format_update_source(service_name, decls, interner);
+    crate::runtime::parser::parse_string(&source, &mut interner.clone()).map_err(|error| {
+        EvalError::RuntimeError(format!(
+            "Cannot forward update for '{}': {error}",
+            interner.get(service_name)
+        ))
+    })?;
+    Ok(source)
+}
+
 /// The services `updates` declares, each with its declarations
 fn declared(updates: &[Stmt]) -> impl Iterator<Item = (&Symbol, &Vec<Decl>)> {
     updates.iter().filter_map(|stmt| match stmt {
@@ -1062,6 +1088,41 @@ mod tests {
             assert_eq!(parsed_expr, &expr);
             assert_eq!(text, "local > 0");
         }
+    }
+
+    #[test]
+    fn forwarded_source_is_checked_against_the_assertion_limit() {
+        let mut interner = Interner::new();
+        let service = interner.insert("worker");
+        let name = interner.insert("run");
+        let source = format!(
+            "action {{ assert([{}] == []); }}",
+            vec!["1+1"; 1200].join(",")
+        );
+        let value = parse_formatted_expression(&source, &mut interner);
+        let decl = Decl::DefDecl {
+            name,
+            ty: None,
+            val: value,
+            is_pub: false,
+        };
+        let rendered = format_update_source(service, std::slice::from_ref(&decl), &interner);
+        let error = crate::runtime::parser::parse_string(&rendered, &mut interner.clone())
+            .expect_err("formatted assertion should exceed the parser limit");
+        assert!(
+            error.contains("Assertion text exceeds maximum length"),
+            "{error}"
+        );
+        assert!(checked_update_source(service, &[decl], &interner).is_err());
+
+        let value = parse_formatted_expression("action { assert(1 > 0); }", &mut interner);
+        let decl = Decl::DefDecl {
+            name,
+            ty: None,
+            val: value,
+            is_pub: false,
+        };
+        assert!(checked_update_source(service, &[decl], &interner).is_ok());
     }
 
     #[test]

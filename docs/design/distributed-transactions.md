@@ -60,12 +60,17 @@ so it can later be written to storage at the points the protocol needs.
    participant votes, and the locks it holds keep the checks valid until the
    decision. Checks that read code on other nodes are protected by definition
    read locks ("Commit cannot fail").
-5. **Code updates use an explicit prepare round now.** Their final checks
-   and final def evaluations need the state after the last step. Data
-   transactions keep implicit votes until durability is implemented ("Code
-   updates as prepare work", "Implicit votes and an explicit prepare").
+5. **Code updates finalize, freeze, then prepare.** Their final checks and
+   final def evaluations need the state after the last step, so they run in
+   a finalization phase while participants are still Active. The
+   participant set is then frozen, and an explicit `Prepare` collects votes.
+   Data transactions keep implicit votes until durability is implemented
+   ("Code updates as prepare work", "Implicit votes and an explicit
+   prepare").
 6. **Participants are discovered as the transaction runs** and reported
-   upward with each vote ("Discovering participants").
+   upward with each reply ("Discovering participants"). A participant that
+   is never reported, or never hears the decision, asks the coordinator
+   ("The decision as an obligation").
 7. **The decision is delivered flat,** and the coordinator retries until
    every participant acknowledges it ("The decision protocol").
 8. **Interposition is the extension point for DVM boundaries** ("DVM
@@ -166,20 +171,42 @@ node:
   graphs stay complete and acyclic.
 
 A later step on another node can change the inputs of an earlier owner's
-def, so this work can't run with the owner's own steps. After the last step,
-the coordinator sends `Prepare` to every participant in parallel. Each owner
-runs its final evaluations and checks against the final view, then votes.
-That vote is the point after which its commit cannot fail. A participant that
-only holds locks or buffered data writes answers `Prepare` at once.
+def, so this work can't run with the owner's own steps. It runs in a
+**finalization** phase, kept separate from the vote, in the manner of the
+phase in which System.Transactions lets participants still do work before
+enlistment closes:
 
-Final evaluation can read a member on a node that no step contacted, and
-that node joins the transaction during prepare. Each vote reports the
-participants it added, as every vote response does. The coordinator sends
-`Prepare` to each newly reported participant, and repeats until a round adds
-none. It decides only once every participant it knows of has voted after its
-last work in the transaction. A participant reached during prepare only
-serves reads and takes locks, so it votes at once, but it must be Prepared,
-never Active, when `Commit` arrives.
+1. **Finalize.** After the last step, the coordinator sends `Finalize` to
+   every owner and voting dependent ("Discovering participants"), in
+   parallel. Each runs its final evaluations and checks against the final
+   view. Participants stay Active throughout, so a final evaluation on one
+   owner may read through another, taking locks and adding participants, as
+   any execution may. Finalization writes nothing that another node's view
+   can see, because final def values go into the owner's own buffer, so the
+   order in which owners finalize doesn't matter. Each reply reports the
+   participants it added. A participant first reached here has no steps to
+   finalize. If an owner's checks fail, the coordinator aborts.
+2. **Freeze.** Once every `Finalize` has been answered, execution of the
+   transaction is over and its participant set is fixed. A participant
+   refuses any later request to do work under the transaction, and a refusal
+   aborts the transaction.
+3. **Prepare.** The coordinator sends `Prepare` to every participant in
+   the frozen set, in parallel. Prepare does no work: it turns an Active
+   participant into a Prepared one (and, with durability, saves its prepared
+   record), and the participant votes. After that vote its commit cannot
+   fail. A participant that holds no Active state for the transaction votes
+   no: it restarted and lost its work, or already aborted. Its reply also
+   carries its incarnation ("Requirements on the in-memory design now"). Because the set is frozen, every vote follows that participant's
+   last work, and the read-only optimization ("Presumed abort") is safe: no
+   final evaluation can still need a lock that a read-only participant
+   releases.
+
+A data transaction has no finalization. Its execution ends when the
+originator's action returns, and from then on the same freeze applies. Under
+implicit votes, a successful reply to work is a data participant's vote, so
+it is Prepared whenever it is idle. Further work before the freeze makes it
+Active again, and a failure then aborts the whole transaction ("Implicit
+votes and an explicit prepare").
 
 This also removes the interim exception in sequential code updates
 ("Atomicity and failure"). A new def whose inputs depend on the update's
@@ -202,8 +229,8 @@ update runs the static checks and `check_graphs` again when it installs
 (`install` in `update.rs`), because another update or a new service may have
 committed while its initializers waited ([Design for code
 updates](code-updates.md), "Coordination"). Under this design those checks
-run at prepare. Locks held from then until the decision guarantee that
-nothing the checks read can change in between.
+run during finalization, before any vote. Locks held from then until the
+decision guarantee that nothing the checks read can change in between.
 
 Locking on one node is not enough. The draft semantics (§6, after Theorem 8)
 gives the example: two patches `f := g` and `g := f`, each acyclic on its own,
@@ -214,7 +241,7 @@ the code it depends on in turn. The semantics' answer (§3.3.1), which
 to protect definition reads as well as value reads:
 
 - An update write-locks each member it declares, as today.
-- A prepare-time check takes **definition read locks** on the declarations it
+- A final check takes **definition read locks** on the declarations it
   reads, on whichever node they live. In the example, the check of `f := g`
   read-locks `g`'s definition, which conflicts with the other update's write
   lock on `g`. Wait-die then orders the two updates.
@@ -223,33 +250,66 @@ A per-node **code lock** remains a possible simplification for state local
 to one node that has no member to lock, such as service creation. Code
 updates and service creation take it; data transactions never do.
 Implementation settles exactly which locks the checks need. The requirement
-is that every input to the prepare-time checks is covered by a lock held
+is that every input to the final checks is covered by a lock held
 until the decision.
 
 Any correct fix for #180 needs this, shared layer or not.
 
 ### Discovering participants
 
-Participants are still discovered while the transaction runs. Each response
-that carries a vote also reports the participants below the responding node.
-That responding node can be a leaf, or a node that called others; today
-`ActionResponse` reports `history` and `writes` the same way. When the
-transaction decides, the originator knows every participant.
+Participants are still discovered while the transaction runs. Each reply to
+work, and each vote, also reports the participants below the responding
+node, with the incarnation each replied from. That responding node can be a
+leaf, or a node that called others; today `ActionResponse` reports `history`
+and `writes` the same way. When the transaction decides, the coordinator
+knows every participant whose reply arrived.
+
+A reply can be lost after the node below it has joined. If B reads C and
+B's reply never arrives, C holds locks under a transaction the coordinator
+doesn't know it is part of. C is cleaned up by asking the coordinator, as
+every participant may ("The decision as an obligation"). That costs nothing
+in the common case. Making each participant register with the coordinator
+directly would also close the gap, at the price of an extra message per
+participant on every data transaction ("Alternatives considered").
 
 **Dependents vote on code updates.** A code update must not break running
-code that depends on it. An owner knows its remote dependents, because they
-subscribed through `RequestUpdates`, and reports them with its step replies.
-The coordinator includes them in the `Prepare` round. Each dependent checks
-its own code against the update's final view of the services it reads,
-holding definition read locks on the declarations it checks. It votes, but
-writes nothing. For now this is absolute: every dependent votes. Later the
-rule becomes scoped:
+code that depends on it. Reactive subscriptions (`RequestUpdates`) don't
+identify every such dependent. They record the members a def reads for its
+value. A stored function such as `fn () => s.x + 1`, or an action that
+writes `s.x`, depends on `x`'s type and on its being a writable var, without
+subscribing to it. The effects analysis already tells these apart: reads
+latent in a function body are attributed to the code that applies it, not
+to the member that holds it (`meerkat-lib/src/runtime/graphs/effects.rs`).
+
+So a node that loads code depending on a remote service **registers an
+interface dependency** with the service's owner. It names each member the
+code reads or writes, directly or latently, and the kind and type the code
+expects. This is the service type listener that #166 proposes. Registration
+is itself a transaction on the owner: it takes definition read locks on the
+members it names. A code update holds write locks on the members it
+changes, so registration and update validation are serialized. A client
+can't start depending on a member between the update enumerating its
+dependents and the decision without either being checked or waiting for the
+update to finish. A registration also checks its code against the interface
+it finds, so it is never accepted against an interface that is about to be
+replaced. If per-member locks make that argument hard to get right at first,
+registration and code updates can take a coarser per-service lock instead,
+refined once contention is measured.
+
+An owner reports its registered dependents of the members an update changes
+with its step replies. The coordinator includes them in finalization
+("Code updates as prepare work"). Each dependent checks its own code against
+the update's final view of the services it depends on, holding definition
+read locks on the declarations it checks. It votes, but writes nothing. For
+now this is absolute: every dependent votes. That puts compatibility ahead of
+availability, because an unreachable dependent blocks the update. It suits
+the initial closed setting. Later the rule becomes scoped:
 - only dependents inside the updating DVM's boundary vote;
 - a disconnected node doesn't vote.
 
 A node that didn't vote revalidates when it next connects, and a runtime type
 error is then possible (#295, #321). The scoped rule only changes which
-subscribers an owner reports.
+registered dependents an owner reports.
 
 ### Costs stay with the kind that needs them
 
@@ -257,7 +317,7 @@ Data transactions must not pay for code updates:
 
 | Possible cost | How data transactions avoid it |
 |---|---|
-| The prepare round | Only code updates use it, until durability. Data transactions keep implicit votes. |
+| The finalize and prepare rounds | Only code updates use them, until durability. Data transactions keep implicit votes. |
 | Definition read locks and the code lock | Only code updates, service creation and voting dependents take them. A data transaction's own reads of defs already take the existing transactional read locks. |
 | Larger messages and buffers | An enum of write kinds. Serde encodes only the variant in use. |
 | Reporting participants with votes | A few bytes per participant. |
@@ -274,10 +334,11 @@ the write kind.
 
 Each node keeps an explicit state for each transaction it is part of:
 
-- **Active:** executing, or idle between calls. A crash or abort here simply
-  discards it.
-- **Prepared:** voted yes. Holds its locks and buffered state, and waits for
-  the decision. It can't decide on its own.
+- **Active:** executing, or idle between calls without having voted. It may
+  abort on its own, and a crash simply discards it.
+- **Prepared:** voted yes, explicitly or, in a data transaction, with its
+  last reply. Holds its locks and buffered state, and waits for the
+  decision. It can't decide on its own.
 - **Committing / Aborting:** applying the decision and, for a sub-coordinator,
   delivering it.
 - **Committed / Aborted record:** a small outcome record kept after the
@@ -292,12 +353,17 @@ Replies to a decision, following the proposal in #191's comment from #213:
 
 | State at the participant | Reply to `Commit` | Reply to `Abort` |
 |---|---|---|
+| Active | **refused** (never voted; a fault) | discard, record, then **done** |
 | Prepared | apply, then **done** | discard, then **done** |
 | Committing (applying locally) | wait until applied, then **done** | **refused** (committed) |
 | Committed record | **done** | **refused** (committed) |
 | Aborting (discarding locally) | **refused** (aborted) | wait until discarded, then **done** |
 | Aborted record | **refused** (aborted) | **done** |
 | Unknown | **unknown** | **done** (presumed abort) |
+
+On abort, the coordinator sends `Abort` to every participant it knows of,
+Active ones included. A node with an Aborted record refuses later work under
+that transaction, so a delayed request can't bring the attempt back.
 
 A repeat that arrives while the participant is still applying the decision
 locally waits for that to finish before answering **done**. Otherwise the
@@ -333,20 +399,31 @@ reachability, interposition handles it.
 ### The decision as an obligation
 
 Before the first decision message goes out, the coordinator records the
-decision and the participants that haven't acknowledged yet. It retries,
+decision and the participants that haven't acknowledged yet. A commit
+decision is recorded with the whole payload of `Commit`, including the
+transaction's clock `V_new`, because a participant may learn the outcome
+only from a status reply. It retries,
 with backoff, until each one answers done, covered, or refused. An
 **unknown** answer to `Commit` is a fault to report, not success: the
 participant has lost state it voted on, as in a restart after voting.
 
-A participant that stays Prepared past a deadline sends a status query to the
-coordinator and applies the answer:
+A participant that holds a transaction past a deadline, Prepared or idle and
+Active, sends a status query to the coordinator, whose address every work
+request carries. It applies the answer:
 
 | Coordinator's answer | Meaning | Participant |
 |---|---|---|
-| **committed** | decided commit | commits |
+| **committed**, with the `Commit` payload | decided commit | commits, as if it had received `Commit` |
 | **aborted** | decided abort | aborts |
-| **pending** | the transaction is still running or undecided | stays Prepared, asks again later |
-| **unknown** | the coordinator has no record of it | see below |
+| **pending** | the transaction is still running or undecided | keeps its state, asks again later |
+| **unknown** | the coordinator has no record of it | if Active, aborts; if Prepared, see below |
+
+The status query is also how an unreported participant is cleaned up: C,
+reached through a B whose reply was lost, asks, gets **aborted** or
+**unknown**, and releases its locks. A **committed** reply can't reach a
+participant that never voted, because the coordinator commits only after
+every participant it knows of has voted, and an unreported participant's
+reply never reached it.
 
 The coordinator answers **pending** for every transaction it still holds and
 hasn't decided, including one waiting for other participants' votes. Presumed
@@ -412,6 +489,12 @@ implementation matches the semantics here:
 
 `mid_view` in #191 is the example to test both cases against.
 
+This argument covers transactions over a fixed graph, which is what §7
+assumes. It says nothing about propagation across a code change. Safety
+there rests on #295's restrictions and on the combined formalization of code
+and value events that [Sequential code updates](sequential-code-updates.md)
+records. Passing these tests is not evidence of safety across code versions.
+
 ### Messages
 
 The protocol consolidates into four groups:
@@ -420,9 +503,15 @@ The protocol consolidates into four groups:
   requests. Each carries the `txn_id` and the coordinator's address.
 - **One vote response:** done or refused, the error, history, writes, and
   the participants below. This matches what #178 asks for.
+- **`Finalize`**, used by code updates: final evaluations and checks, while
+  participants are still Active. Its reply reports errors and the
+  participants added.
 - **`Prepare`**, used by code updates now and possibly by every transaction
   once durability lands. Its reply is the same vote response.
-- **`Commit`, `Abort`, and a status query.**
+- **Registering an interface dependency** with an owner, and withdrawing it
+  ("Discovering participants").
+- **`Commit`, `Abort`, and a status query.** A **committed** status reply
+  carries the same payload as `Commit`.
 - **One decision response:** done, covered, unknown, or refused, plus the
   responder's incarnation.
 
@@ -490,8 +579,9 @@ the autonomy the boundary exists to provide.
 
 Presumed abort comes from R*, and is the usual variant of 2PC:
 
-- The coordinator writes its commit decision to storage before the first
-  `Commit` goes out. It writes nothing for an abort.
+- The coordinator writes its commit decision, with the payload of `Commit`,
+  to storage before the first `Commit` goes out. It writes nothing for an
+  abort.
 - A participant writes its prepared state to storage before voting yes.
 - A participant writes its commit to storage before acknowledging `Commit`.
   After the acknowledgements the coordinator may forget the transaction, so
@@ -553,7 +643,8 @@ either shape. A hybrid marks the request the coordinator knows to be a
 participant's last, so that the participant prepares with that reply.
 
 **Decision:** code updates use an explicit `Prepare` from the start, because
-their final evaluations and checks need it ("Code updates as prepare work").
+their final evaluations and checks need a point after which no more work
+arrives ("Code updates as prepare work").
 Data transactions keep implicit votes until durability is implemented. Then
 decide, with measurements, whether they also use `Prepare`, use the hybrid,
 or keep implicit votes. Flat delivery makes `Prepare` one parallel round from
@@ -575,13 +666,32 @@ These cost little now. Without them, durability would mean a redesign:
 3. **The coordinator is a field of the transaction, not assumed to be the
    originator.** Originators include browsers, which today get a new identity
    on reload (#372), and CLI or `@test` runs that exit. A transaction that
-   touches a server should be coordinated by a server. The originator hands
-   the decision to a durable server participant at commit.
+   touches a server should be coordinated by a server. The coordinator is
+   fixed before any other node joins the transaction, and never changes:
+   every work request names it, and participants send status queries to it.
+   A browser that starts a transaction coordinates it while it stays local.
+   Before its first remote request, it registers the transaction with its
+   server, which becomes the coordinator. That avoids a protocol for moving
+   authority mid-transaction.
 4. **Node incarnations.** A node's incarnation number changes on every
    restart. Peers can then tell "never saw this transaction" from "restarted
-   and lost it". Decision and status responses carry it, and it also fixes
-   request ids that repeat after a restart (#397). With durability, a
-   recovered node's answers stay correct across the restart.
+   and lost it". Every response a participant sends under a transaction
+   carries it: replies to work (lookups, actions, locks, steps,
+   finalization), votes, and decision and status replies. The coordinator
+   records each participant's incarnation at first contact. Until the
+   participant has voted, a reply to work or a vote from another incarnation
+   aborts the transaction. Otherwise, in a
+   sequence that visits A, then B, then A again, A could restart after its
+   first step, recreate the transaction on the second visit, and vote with
+   only the later step's work, so the commit would silently drop the first.
+   A delayed reply from the earlier incarnation then arrives for an aborted
+   transaction and is ignored. Sub-coordinators pass up their participants' incarnations with the
+   participant sets they report. Incarnations also fix request ids that
+   repeat after a restart (#397). After the vote, a decision reply from a
+   later incarnation is expected once durability lands, because the
+   prepared record survives the restart. Before durability, such a reply
+   reports lost state (**unknown**). Work that was never prepared is lost on
+   restart either way, and the check before the vote catches it.
 5. **Code is durable state.** Code updates go in the same log as data
    commits. Recovery replays committed records over the last checkpoint. That
    also gives replay the ordered update history that
@@ -628,9 +738,10 @@ are two separate problems.
   Either elect one node with the Web Locks API, or run the node in a
   SharedWorker and make the tabs its clients.
 - **Recovery before serving**, as outlined above.
-- **Coordinator handoff:** a browser may be gone for days with its storage
-  intact. A transaction that touches a server is coordinated by a server. A
-  browser coordinates only transactions that stay on it.
+- **A server coordinates:** a browser may be gone for days with its storage
+  intact. A transaction that touches a server is coordinated by a server,
+  chosen before the transaction leaves the browser. A browser coordinates
+  only transactions that stay on it.
 
 ### Disconnected operation (staged)
 
@@ -663,15 +774,15 @@ those atomic steps when messages are lost and nodes fail, so that the
 atomicity the semantics assumes holds in practice. The two agree on these
 points:
 - Concurrent transactions are serialized by locks: shared locks on source
-  dependencies and on definition dependencies (§3.3.1, §7.2). Prepare-time
-  checks use definition read locks for this reason ("Commit cannot fail").
+  dependencies and on definition dependencies (§3.3.1, §7.2). Final checks
+  use definition read locks for this reason ("Commit cannot fail").
 - One clock `V_new` stamps every write of a transaction (§7.2). The
   coordinator computes it from the histories participants report with their
   votes, and sends it with `Commit`, as today.
 - Version fencing of propagated values (§5–6) is separate from vector clocks
   (§7). It stays code-specific and happens after commit (#295).
 - Two patches can each be acyclic while their merge is cyclic (§6, after
-  Theorem 8). This is why prepare-time checks must lock what they read on
+  Theorem 8). This is why final checks must lock what they read on
   every node, not just on the owner's.
 
 The semantics models code installation and initialization as separate
@@ -691,8 +802,8 @@ step 3, and report the decision phase separately from execution.
 
 **[Design for code updates](code-updates.md).** Its "Coordination" section
 runs the type checker again when the update commits, against the
-declarations installed by then. This design moves that check to prepare,
-under locks that keep it valid until the decision. That section should be
+declarations installed by then. This design moves that check to
+finalization, under locks that keep it valid until the decision. That section should be
 updated when #180 lands, and can point here now. Its "Service classes"
 section updates every instance of a class. Each instance is then an owner
 that must take part, which raises the question of disconnected instances
@@ -706,7 +817,7 @@ requirements are met as follows:
 - staged state belongs to the transaction and is served to reads by other
   nodes ("Write sets with kinds");
 - every participant must be able to commit before the update is published
-  (the `Prepare` round, "Code updates as prepare work");
+  (finalization and the `Prepare` round, "Code updates as prepare work");
 - restarting before the decision discards the whole attempt's staged state
   (presumed abort);
 - definition reads are locked like value reads ("Commit cannot fail").
@@ -742,6 +853,14 @@ update history it says replay needs comes from the log described here.
 - **An explicit prepare phase for data transactions now.** It costs a round
   trip on every data transaction, for a benefit that appears only with
   durability. Deferred, with the message already in place for code updates.
+- **Participants register directly with the coordinator** when they join,
+  so that a lost reply can't hide one. This costs a message per participant
+  on every data transaction. Status queries from idle participants clean up
+  the rare orphan at no cost in the common case.
+- **Handing coordination to a server at commit.** Participants would not
+  know which node answers status queries, and moving that authority needs a
+  protocol of its own. Fixing the coordinator before the transaction leaves
+  its originator avoids both.
 - **Presumed commit, or presuming nothing.** Presumed commit saves the
   acknowledgement for commits, but makes the coordinator force a record
   before the vote. Presumed abort suits Meerkat, where aborts from wait-die
@@ -768,9 +887,10 @@ update history it says replay needs comes from the log described here.
    locks at each node's commit"). Whether `forward_commit`'s current rule
    guards anything besides transactional reads.
 3. **How long outcome records are kept.** They must outlive every possible
-   redelivery and retry. With a durable coordinator log, the coordinator can
+   redelivery and retry, and every delayed work request they are there to
+   refuse. With a durable coordinator log, the coordinator can
    drop a record once every participant has acknowledged.
-4. **Exactly which locks prepare-time checks take:** definition read locks,
+4. **Exactly which locks final checks take:** definition read locks,
    and whether a per-node code lock is still needed for anything ("Commit
    cannot fail").
 5. **Implicit votes or an explicit prepare for data transactions,** decided
@@ -785,21 +905,25 @@ update history it says replay needs comes from the log described here.
 
 ## Order of work
 
-1. Node incarnations, including seeding request ids (#397).
+1. Node incarnations on every reply under a transaction, checked from first
+   contact, including seeding request ids (#397).
 2. Explicit transaction states at each node: a Prepared state, outcome
-   records, and the distinct decision responses.
+   records, `Abort` for Active participants, refusal of work for aborted
+   transactions, and the distinct decision responses.
 3. Reporting participants with votes, the coordinator's address in requests,
    and flat, parallel delivery (which also addresses the one-at-a-time
    commits in #385).
-4. The decision as an obligation: retry, status query, the shutdown contract,
-   and the caller-visible outcome. Extend `commit_failure_test.rs` as #191's
-   item 7 describes.
+4. The decision as an obligation: retry, status queries from Prepared and
+   idle Active participants with the `Commit` payload in a committed reply,
+   the shutdown contract, and the caller-visible outcome. Extend
+   `commit_failure_test.rs` as #191's item 7 describes.
 5. Release locks at each node's commit, after the glitch-freedom
    verification and its tests.
 6. #180 on the shared layer: write-set kinds including staged code, the
-   `Prepare` round, checks moved into prepare under definition read locks,
-   code-update steps evaluated by their owners (unit J of #390), and
-   dependents as voting participants. Update the "Coordination" section of
+   finalize, freeze and prepare phases, checks moved into finalization under
+   definition read locks, code-update steps evaluated by their owners (unit J
+   of #390), interface-dependency registration (#166), and dependents as
+   voting participants. Update the "Coordination" section of
    [Design for code updates](code-updates.md) to match.
 7. Later:
    - durability (log, checkpoint, recovery), and the choice between implicit
@@ -808,10 +932,54 @@ update history it says replay needs comes from the log described here.
    - durable browser nodes;
    - the stages of disconnected operation.
 
+## Acceptance scenarios
+
+Each scenario forces its interleaving with explicit barriers or readiness
+signals, not sleeps. Each checks what can be observed afterward, including
+that the services involved still work, not just that an error was logged.
+
+1. **Latent dependents and registration races.** A node keeps a remote
+   function that reads a member and an action that writes it, with no
+   reactive subscription to that member. An update that changes the
+   member's type or kind incompatibly is rejected, or updates those clients
+   atomically. Separately, pause a new client's registration while an update
+   enumerates its dependents. In either commit order, no node is left with
+   ill-typed code.
+2. **Work after another participant is ready.** Pause B's final evaluation
+   until A has finished its own, then let B read through A to an input on C
+   that nothing had touched. The decision accounts for the extra work, locks,
+   history and participant. Once the read-only optimization exists, run
+   another transaction that writes two of those inputs concurrently, and
+   check that releasing an early read lock never lets a final evaluation see
+   a mixture of old and new.
+3. **Restart between steps.** Stage a change at A, visit B, restart A, then
+   visit A again before prepare. The whole attempt aborts, and B's staged
+   change is not committed. Cover a `Prepare` that finds no state, and
+   delayed replies from A's earlier incarnation.
+4. **An unreported Active participant.** A step at B takes a lock on C, and
+   B's reply is dropped before C is reported. The coordinator aborts. Once
+   communication resumes, C releases its state and a conflicting transaction
+   completes. The delayed work, delivered afterward, doesn't recreate the
+   attempt.
+5. **Commit learned only through a status query.** Drop `Commit` to one
+   participant while another applies it, and let the first resolve only by
+   asking. Every write carries the same `V_new`, no def publishes a mixture
+   of old and new inputs, and a later duplicate `Commit` is harmless. Once
+   durability exists, repeat this after the coordinator recovers.
+
+These add to the tests already proposed: delayed `Commit` delivery,
+transactional compute-on-read, and glitch freedom ("Releasing locks at each
+node's commit"). Before more type or kind changes are allowed, #295's
+scenarios for delayed old values and retained inputs are required too.
+
 ## Effect on existing issues
 
-- **#191:** the scope grows from "coordinator alive, in memory" to "built for
-  durability". The issue's note that durability is out of scope "so we do
+- **#191:** the milestone in steps 1–6 of "Order of work" assumes the
+  coordinator stays alive and does not cover a participant that restarts
+  after voting, which #191's original scope includes. That case needs
+  durability. #191's acceptance criteria should name the narrower milestone
+  and the durability follow-up. The design's scope still grows from
+  "coordinator alive, in memory" to "built for durability". The issue's note that durability is out of scope "so we do
   not accidentally design for it here" is superseded: the design now
   deliberately prepares for it, though it still doesn't implement it. Item 2's
   reliance on `Commit` being idempotent for an unknown transaction is

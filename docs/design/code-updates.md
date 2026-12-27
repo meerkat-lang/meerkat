@@ -110,6 +110,9 @@ canceled, and error messages are reported to the developer.  It runs again
 when the update commits, against the declarations installed by then: another
 update or a new service may have committed while this one's initializers
 waited, and the update installs its own declarations into theirs.
+[Distributed transactions](distributed-transactions.md) proposes moving this
+second check to before participants vote, under locks that keep it valid
+until the commit decision (#180, #191).
 
 ## Errors due to code update races
 

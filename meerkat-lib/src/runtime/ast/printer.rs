@@ -50,7 +50,7 @@ impl<'a> AstPrinter<'a> {
     ///     `String`: The formatted type string representation
     pub fn format_type_opt(&self, ty: &Option<Type>) -> String {
         match ty {
-            Some(t) => format!("Some({})", t),
+            Some(t) => format!("Some({})", t.display(self.interner)),
             None => "None".to_string(),
         }
     }
@@ -289,7 +289,11 @@ impl<'a> AstPrinter<'a> {
                     .iter()
                     .map(|p| {
                         if let Some(ref t) = p.ty {
-                            format!("{}: {}", self.format_symbol(p.name), t)
+                            format!(
+                                "{}: {}",
+                                self.format_symbol(p.name),
+                                t.display(self.interner)
+                            )
                         } else {
                             self.format_symbol(p.name)
                         }
@@ -423,7 +427,11 @@ impl<'a> AstPrinter<'a> {
                     .iter()
                     .map(|p| {
                         if let Some(ref t) = p.ty {
-                            format!("{}: {}", self.format_symbol(p.name), t)
+                            format!(
+                                "{}: {}",
+                                self.format_symbol(p.name),
+                                t.display(self.interner)
+                            )
                         } else {
                             self.format_symbol(p.name)
                         }
@@ -468,5 +476,27 @@ impl<'a> AstPrinter<'a> {
                 println!("Range: {}..{}", start, end);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::tt::RecordType;
+
+    #[test]
+    fn format_type_opt_resolves_symbols_from_the_interner() {
+        let mut interner = Interner::new();
+        let field = interner.insert("payload");
+        let service = interner.insert("worker");
+        let ty = Some(Type::Record(
+            RecordType::new(vec![(field, Type::UnresolvedService(service))]).unwrap(),
+        ));
+        let printer = AstPrinter::new(&interner);
+
+        assert_eq!(
+            printer.format_type_opt(&ty),
+            "Some({payload: unresolved_service(worker)})"
+        );
     }
 }

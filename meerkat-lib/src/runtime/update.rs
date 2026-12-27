@@ -770,7 +770,7 @@ pub fn format_decl(decl: &Decl, interner: &Interner) -> String {
             let name_str = interner.get(*name);
             let val_str = format_expr(val, interner);
             if let Some(t) = ty {
-                format!("var {}: {} = {};", name_str, t, val_str)
+                format!("var {}: {} = {};", name_str, t.display(interner), val_str)
             } else {
                 format!("var {} = {};", name_str, val_str)
             }
@@ -785,7 +785,13 @@ pub fn format_decl(decl: &Decl, interner: &Interner) -> String {
             let name_str = interner.get(*name);
             let val_str = format_expr(val, interner);
             if let Some(t) = ty {
-                format!("{}def {}: {} = {};", prefix, name_str, t, val_str)
+                format!(
+                    "{}def {}: {} = {};",
+                    prefix,
+                    name_str,
+                    t.display(interner),
+                    val_str
+                )
             } else {
                 format!("{}def {} = {};", prefix, name_str, val_str)
             }
@@ -828,6 +834,7 @@ mod tests {
     use crate::runtime::ast::Expr;
     use crate::runtime::interner::Interner;
     use crate::runtime::testing::TestNode;
+    use crate::runtime::tt::{RecordType, Type};
     use crate::runtime::txn::VarLock;
 
     fn parse_formatted_expression(source: &str, interner: &mut Interner) -> Expr {
@@ -843,6 +850,43 @@ mod tests {
             panic!("expected an expression declaration");
         };
         val
+    }
+
+    #[test]
+    fn format_decl_resolves_symbols_in_type_annotations() {
+        let mut interner = Interner::new();
+        let variable = interner.insert("value");
+        let field = interner.insert("payload");
+        let service = interner.insert("worker");
+        let ty =
+            Type::Record(RecordType::new(vec![(field, Type::UnresolvedService(service))]).unwrap());
+        let value = Expr::Literal {
+            val: Value::Int { val: 1 },
+        };
+
+        assert_eq!(
+            format_decl(
+                &Decl::VarDecl {
+                    name: variable,
+                    ty: Some(ty.clone()),
+                    val: value.clone(),
+                },
+                &interner,
+            ),
+            "var value: {payload: unresolved_service(worker)} = 1;"
+        );
+        assert_eq!(
+            format_decl(
+                &Decl::DefDecl {
+                    name: variable,
+                    ty: Some(ty),
+                    val: value,
+                    is_pub: true,
+                },
+                &interner,
+            ),
+            "pub def value: {payload: unresolved_service(worker)} = 1;"
+        );
     }
 
     #[test]

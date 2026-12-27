@@ -455,8 +455,9 @@ impl Display for Value {
 }
 
 /// Display adapter that pairs a runtime [`Value`] with an [`Interner`] so
-/// record field names, closure parameter names, and nested closure environment
-/// keys resolve to source identifiers instead of `Symbol(n)`.
+/// record fields, closure parameters and bodies, return types, action
+/// statements, and nested closure environment keys resolve to source
+/// identifiers instead of `Symbol(n)`.
 pub struct ValueDisplay<'a> {
     value: &'a Value,
     interner: &'a Interner,
@@ -474,8 +475,9 @@ fn format_param(param: &Param, interner: Option<&Interner>) -> String {
 }
 
 impl Value {
-    /// Format this value with human-readable record field names, closure parameter names, and
-    /// closure environment keys from `interner`.
+    /// Format this value with source names in record fields, closure parameters
+    /// and bodies, return types, action statements, and nested closure
+    /// environments.
     pub fn display<'a>(&'a self, interner: &'a Interner) -> ValueDisplay<'a> {
         ValueDisplay {
             value: self,

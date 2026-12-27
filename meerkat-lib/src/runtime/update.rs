@@ -507,14 +507,17 @@ impl Transaction {
 }
 
 /// Format an `ActionStmt` into a valid Meerkat string, resolving symbols with the interner.
-fn format_action_stmt(stmt: &crate::runtime::ast::ActionStmt, interner: &Interner) -> String {
+pub(crate) fn format_action_stmt(
+    stmt: &crate::runtime::ast::ActionStmt,
+    interner: &Interner,
+) -> String {
     use crate::runtime::ast::ActionStmt;
     match stmt {
         ActionStmt::Let { name, ty, expr } => {
             let name_str = interner.get(*name);
             let expr_str = format_expr(expr, interner);
             if let Some(t) = ty {
-                format!("let {}: {} = {}", name_str, t, expr_str)
+                format!("let {}: {} = {}", name_str, t.display(interner), expr_str)
             } else {
                 format!("let {} = {}", name_str, expr_str)
             }
@@ -613,7 +616,7 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
                 format!(
                     "fn({}) -> {}[{}]",
                     params_str.join(", "),
-                    ty,
+                    ty.display(interner),
                     format_expr(body, interner)
                 )
             } else {

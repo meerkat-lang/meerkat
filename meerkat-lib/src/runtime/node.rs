@@ -81,7 +81,8 @@ impl StaticError {
             ),
             StaticError::Types(tt::check::Error::TypeMismatch { expected, found }) => format!(
                 "type check error: type mismatch: expected {}, found {}.",
-                expected, found
+                expected.display(interner),
+                found.display(interner)
             ),
             StaticError::Types(tt::check::Error::CannotInferType) => {
                 "type check error: cannot infer type.".to_string()
@@ -859,7 +860,7 @@ mod tests {
     use crate::ast::{ActionStmt, BinOp, Decl, Expr, Value};
     use crate::runtime::parser::parse_string;
     use crate::runtime::testing::TestNode;
-    use crate::runtime::tt::Type;
+    use crate::runtime::tt::{RecordType, Type};
 
     /// Start `source` the way the CLI does: static checks, then the program
     /// those checks resolved.
@@ -1223,6 +1224,28 @@ mod tests {
         assert_eq!(
             res,
             Error::Message("Target service 'unknown_s' for update not found".to_string())
+        );
+    }
+
+    #[test]
+    fn format_static_type_mismatch_resolves_record_and_service_names() {
+        let mut node = Node::new();
+        let field = node.interner.insert("owner");
+        let service = node.interner.insert("worker");
+        let expected = Type::Record(RecordType::new(vec![(field, Type::Int)]).unwrap());
+        let found = Type::UnresolvedService(service);
+
+        let error = tt::check::Error::TypeMismatch {
+            expected: Box::new(expected),
+            found: Box::new(found),
+        };
+
+        assert_eq!(
+            node.format_static_error(StaticError::Types(error)),
+            Error::Message(
+                "type check error: type mismatch: expected {owner: int}, found unresolved_service(worker)."
+                    .to_string()
+            )
         );
     }
 

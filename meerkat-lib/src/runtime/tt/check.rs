@@ -207,28 +207,58 @@ fn insert_column_error(
     }
 }
 
-/// Whether `ty` is a record with exactly the table's column names and types, in any order.
-fn is_row_of(ty: &Type, table: &RecordType) -> bool {
+/// Explain why an inferred row type does not fit the table, or `Ok` if it does.
+/// The row is already inferred, so its component types are compared directly.
+fn inferred_row_mismatch(ty: &Type, table: &RecordType) -> Result<(), InsertRowReason> {
     match ty {
         Type::Record(r) => {
-            r.fields().len() == table.fields().len()
-                && table
-                    .fields()
-                    .iter()
-                    .all(|(n, t)| r.field_type(*n) == Some(t))
+            if let Some((n, _)) = r
+                .fields()
+                .iter()
+                .find(|(n, _)| table.field_type(*n).is_none())
+            {
+                return Err(InsertRowReason::UnknownField(*n));
+            }
+            for (column, col_ty) in table.fields() {
+                match r.field_type(*column) {
+                    None => return Err(InsertRowReason::MissingField(*column)),
+                    Some(found) if found != col_ty => {
+                        return Err(InsertRowReason::ColumnType {
+                            column: *column,
+                            position: None,
+                            expected: Box::new(col_ty.clone()),
+                            found: Box::new(found.clone()),
+                        })
+                    }
+                    Some(_) => {}
+                }
+            }
+            Ok(())
         }
-        _ => false,
-    }
-}
-
-/// Whether `ty` is a tuple with one element per column, in column order.
-fn is_positional_row_of(ty: &Type, table: &RecordType) -> bool {
-    match ty {
         Type::Tuple(ts) => {
-            ts.len() == table.fields().len()
-                && ts.iter().zip(table.fields()).all(|(t, (_, c))| t == c)
+            let columns = table.fields();
+            if ts.len() != columns.len() {
+                return Err(InsertRowReason::PositionalArity {
+                    expected: columns.len(),
+                    found: ts.len(),
+                });
+            }
+            for (i, (found, (column, col_ty))) in ts.iter().zip(columns).enumerate() {
+                if found != col_ty {
+                    return Err(InsertRowReason::ColumnType {
+                        column: *column,
+                        position: Some(i + 1),
+                        expected: Box::new(col_ty.clone()),
+                        found: Box::new(found.clone()),
+                    });
+                }
+            }
+            Ok(())
         }
-        _ => false,
+        _ => Err(InsertRowReason::RowType {
+            expected: Box::new(Type::Record(table.clone())),
+            found: Box::new(ty.clone()),
+        }),
     }
 }
 
@@ -633,12 +663,6 @@ impl<'a, 'b> Context<'a, 'b> {
                 }
             }
             _ => {
-                let row_err = |ty: Type| {
-                    insert_err(InsertRowReason::RowType {
-                        expected: Box::new(Type::Record(table.clone())),
-                        found: Box::new(ty),
-                    })
-                };
                 // A list literal is a positional row when its length and element types
                 // fit the columns, as the runtime accepts it. Failed attempts restore the
                 // scope depth so they do not leak depth counts into later checks.
@@ -678,7 +702,9 @@ impl<'a, 'b> Context<'a, 'b> {
                         Err(check_err) => {
                             self.depth = depth;
                             match self.infer(row, env, 1) {
-                                Ok(ty) if is_row_of(&ty, &table) => return Ok(()),
+                                Ok(ty) if inferred_row_mismatch(&ty, &table).is_ok() => {
+                                    return Ok(())
+                                }
                                 _ => {
                                     return Err(insert_column_error(
                                         table_name, *column, None, check_err,
@@ -689,11 +715,7 @@ impl<'a, 'b> Context<'a, 'b> {
                     }
                 }
                 let ty = self.infer(row, env, 1)?;
-                if is_row_of(&ty, &table) || is_positional_row_of(&ty, &table) {
-                    Ok(())
-                } else {
-                    Err(row_err(ty))
-                }
+                inferred_row_mismatch(&ty, &table).map_err(|reason| insert_err(reason))
             }
         }
     }

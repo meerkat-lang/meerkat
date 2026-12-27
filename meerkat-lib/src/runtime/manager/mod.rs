@@ -2859,6 +2859,9 @@ impl Manager {
             } => {
                 let begun = self.abort_txn(&txn_id);
                 if let Ok(Some((participants, execution))) = begun {
+                    // Kept alive meanwhile, or forwarding that outlasts the
+                    // reply timeout would be answered to nobody
+                    self.start_serving(&reply_to, request_id);
                     return Some(Work::ForwardAbort {
                         request_id,
                         reply_to,

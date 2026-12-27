@@ -65,13 +65,13 @@ async fn reply(net: &mut NetworkActor, reply_to: &str, msg: MeerkatMessage) {
 }
 
 /// Stand in for `rc`: accept a composed action, refuse every `Commit` and
-/// `Abort` with `reason` after recording in `got_decision` that it arrived,
+/// `Abort` with `reason`, recording in `got_commit` that a `Commit` arrived,
 /// and so go on serving reads of and subscriptions to the `gc = 1` it had
 /// committed before. Runs forever.
 async fn refuse_decisions(
     net: &mut NetworkActor,
     reason: &str,
-    got_decision: &Cell<bool>,
+    got_commit: &Cell<bool>,
     read_clock: &[ClockEntry],
 ) {
     loop {
@@ -128,7 +128,7 @@ async fn refuse_decisions(
                     reply_to,
                     ..
                 } => {
-                    got_decision.set(true);
+                    got_commit.set(true);
                     let msg = MeerkatMessage::CommitResponse {
                         request_id,
                         success: false,
@@ -141,7 +141,6 @@ async fn refuse_decisions(
                     reply_to,
                     ..
                 } => {
-                    got_decision.set(true);
                     let msg = MeerkatMessage::AbortResponse {
                         request_id,
                         error: Some(reason.to_string()),
@@ -429,16 +428,16 @@ async fn test_participant_reports_a_failed_abort_forward_and_still_aborts() {
     let mut m = middle_node(&mut rc_net, &rc_addr).await;
     let (tid, _) = m.with(|m| hold_participant_txn(m, &[&rc_addr]));
 
-    let got_abort = Cell::new(false);
+    let got_commit = Cell::new(false);
     let aborted = tokio::select! {
         biased;
         a = m.abort_participant(&tid) => a,
-        _ = refuse_decisions(&mut rc_net, REASON, &got_abort, &[]) => {
+        _ = refuse_decisions(&mut rc_net, REASON, &got_commit, &[]) => {
             unreachable!("the stand-in for rc runs forever")
         }
     };
 
-    assert!(got_abort.get(), "rc must be sent the abort");
+    assert!(!got_commit.get(), "an abort must not commit");
     let err = aborted.expect_err("a refused abort below must be reported upward");
     assert!(
         err.to_string().contains(REASON),
@@ -467,7 +466,7 @@ async fn test_abort_response_reports_a_failed_abort_forward() {
         })
         .unwrap();
 
-    let got_abort = Cell::new(false);
+    let got_commit = Cell::new(false);
     let received = async {
         loop {
             match client.recv_event().await {
@@ -481,7 +480,7 @@ async fn test_abort_response_reports_a_failed_abort_forward() {
         tokio::select! {
             msg = received => msg,
             () = m.serve() => unreachable!("serving runs forever"),
-            _ = refuse_decisions(&mut rc_net, REASON, &got_abort, &[]) => {
+            _ = refuse_decisions(&mut rc_net, REASON, &got_commit, &[]) => {
                 unreachable!("the stand-in for rc runs forever")
             }
         }
@@ -489,7 +488,7 @@ async fn test_abort_response_reports_a_failed_abort_forward() {
     .await
     .expect("the abort must be answered");
 
-    assert!(got_abort.get(), "rc must be sent the abort");
+    assert!(!got_commit.get(), "an abort must not commit");
     let MeerkatMessage::AbortResponse {
         request_id: 54,
         error: Some(error),

@@ -4106,7 +4106,8 @@ async fn committing_transaction_refuses_callbacks() {
 }
 
 /// A peer's abort of an idle participant with a participant of its own is
-/// forwarded once by the runtime, and acknowledged once that forwarding is.
+/// forwarded once by the runtime, its requester kept alive meanwhile, and
+/// acknowledged once that forwarding is.
 /// Until then, the entry stays `Aborted`, with the forwarding as its only
 /// execution: a racing `Commit` is refused, and a repeated `Abort` is
 /// acknowledged at once without forwarding again. The entry is then removed
@@ -4146,6 +4147,8 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
     node.with(|m| {
         assert_eq!(m.txns[&tid].state, TxnState::Aborted);
         assert_eq!(m.txns[&tid].active_execs(), 1);
+        // Kept alive while it forwards
+        assert!(m.served.contains(&(above_addr.0.clone(), 9020)));
     });
     let commit = MeerkatMessage::Commit {
         request_id: 9021,
@@ -4203,7 +4206,7 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
         ),
         "{reply:?}"
     );
-    settle(&mut node, |m| m.txns.is_empty()).await;
+    settle(&mut node, |m| m.txns.is_empty() && m.served.is_empty()).await;
     let more = tokio::time::timeout(
         Duration::from_millis(200),
         serving(&mut node, receive(&mut below)),

@@ -109,7 +109,7 @@ impl ManagerHandle {
             } => {
                 let result = self.forward_abort(&tid, participants, execution).await;
                 let response = abort_response(request_id, result.map_err(|e| e.to_string()));
-                self.with(|m| m.send_oneway(Address::new(&reply_to), response));
+                self.with(|m| m.finish_serving((reply_to, request_id), response));
             }
         }
     }

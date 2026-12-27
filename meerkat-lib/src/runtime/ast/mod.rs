@@ -961,6 +961,31 @@ mod tests {
     }
 
     #[test]
+    fn value_display_resolves_symbols_inside_html_closure_bodies() {
+        let mut interner = Interner::new();
+        let service_name = interner.insert("fixture");
+
+        let template = crate::runtime::parser::parse_template(
+            "<button onclick=\"{click}\">{label}</button>",
+            &mut interner,
+        )
+        .unwrap();
+
+        let closure = Value::Closure {
+            params: Vec::new(),
+            body: Box::new(Expr::Html(template)),
+            env: Vec::new(),
+            service_name,
+            return_ty: None,
+        };
+
+        assert_eq!(
+            closure.display(&interner).to_string(),
+            "fn()[[]]{(<button onclick=\"{click}\">{label}</button>)}"
+        );
+    }
+
+    #[test]
     fn value_display_resolves_action_statement_symbols_and_types() {
         let mut interner = Interner::new();
         let result = interner.insert("result");

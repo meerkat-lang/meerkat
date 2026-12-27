@@ -575,7 +575,12 @@ pub fn format_expr(expr: &Expr, interner: &Interner) -> String {
             | Value::Record { .. }
             | Value::Range { .. } => val.display(interner).to_string(),
         },
-        Expr::Html(_) => "<html>".to_string(),
+        Expr::Html(template) => {
+            format!(
+                "({})",
+                template.format_with(|expr| format_expr(expr, interner))
+            )
+        }
         Expr::Tuple { val } => {
             let elems: Vec<String> = val.iter().map(|e| format_expr(e, interner)).collect();
             format!("{{{}}}", elems.join(", "))

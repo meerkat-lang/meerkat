@@ -90,6 +90,7 @@ pub(crate) enum HtmlPart {
     /// attribute name (e.g. "onclick"); `expr` evaluates to an action value.
     Handler {
         event: String,
+        quote: Option<char>,
         expr: Box<Expr>,
     },
 }
@@ -131,6 +132,36 @@ impl HtmlTemplate {
         })
     }
 
+    /// Format the template while delegating interpolated expressions.
+    ///
+    /// Event-handler attributes retain their original quote style.
+    pub(crate) fn format_with(&self, mut format_expr: impl FnMut(&Expr) -> String) -> String {
+        let mut formatted = String::new();
+
+        for part in &self.parts {
+            match part {
+                HtmlPart::Text(text) => formatted.push_str(text),
+                HtmlPart::Expr(expr) => {
+                    formatted.push('{');
+                    formatted.push_str(&format_expr(expr));
+                    formatted.push('}');
+                }
+                HtmlPart::Handler { event, quote, expr } => {
+                    formatted.push_str(event);
+                    formatted.push('=');
+                    if let Some(quote) = quote {
+                        formatted.push(*quote);
+                    }
+                    formatted.push('{');
+                    formatted.push_str(&format_expr(expr));
+                    formatted.push('}');
+                }
+            }
+        }
+
+        formatted
+    }
+
     /// #39: Print this template's AST structure via the given printer.
     ///
     /// The html module owns how a template is displayed, so the internal
@@ -145,7 +176,7 @@ impl HtmlTemplate {
                     println!("Text: {:?}", t);
                 }
                 HtmlPart::Expr(e) => printer.print_expr(e, indent),
-                HtmlPart::Handler { event, expr } => {
+                HtmlPart::Handler { event, expr, .. } => {
                     printer.print_indent(indent);
                     println!("Handler({}):", event);
                     printer.print_expr(expr, indent + 1);
@@ -228,8 +259,19 @@ impl HtmlTemplateBuilder {
 
     /// #153: append an event handler bound to an `on*` attribute.
     pub fn push_handler(&mut self, event: String, expr: Expr) {
+        self.push_handler_with_quote(event, None, expr);
+    }
+
+    /// Append a handler expression, preserving an optional source quote.
+    pub(crate) fn push_handler_with_quote(
+        &mut self,
+        event: String,
+        quote: Option<char>,
+        expr: Expr,
+    ) {
         self.parts.push(HtmlPart::Handler {
             event,
+            quote,
             expr: Box::new(expr),
         });
     }

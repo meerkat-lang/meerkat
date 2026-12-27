@@ -104,7 +104,7 @@ impl Setup {
                 while !other.with(|m| m.waits_for_lock(&watched)) {
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
-                other.abort_participant(&aborted).await;
+                other.abort_participant(&aborted).await.unwrap();
             };
             tokio::join!(h.execute_action_participant(mid, &stmts, &[], tid), release).0
         });
@@ -236,8 +236,15 @@ async fn child_peer(net: &mut NetworkActor, child: &mut TestNode, served: &mut V
                     },
                 ..
             }) => {
-                child.abort_participant(&txn_id).await;
-                (reply_to, MeerkatMessage::AbortResponse { request_id })
+                child.abort_participant(&txn_id).await.unwrap();
+                (
+                    reply_to,
+                    MeerkatMessage::AbortResponse {
+                        request_id,
+                        success: true,
+                        error: None,
+                    },
+                )
             }
             Ok(_) => continue,
             Err(_) => {

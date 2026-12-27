@@ -5,6 +5,7 @@ use crate::net::{Address, MeerkatMessage};
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::EvalError;
 use crate::runtime::txn::{TxnExecution, TxnId, VClock};
+use crate::runtime::Manager;
 
 impl ManagerHandle {
     /// Commit a transaction on this node and on every participant. Publish the
@@ -34,15 +35,12 @@ impl ManagerHandle {
                 return Err(e);
             }
         };
-        let error = if writes {
+        if writes {
             let changed = self.with(|m| m.install_writes(tid, &clock));
-            self.commit_stamped(tid, &clock, changed).await
+            self.commit_stamped(tid, &clock, changed).await?;
         } else {
             // Read-only participants need only the Commit that releases their locks.
-            self.commit_participants(tid, &VClock::new()).await
-        };
-        if let Some(error) = error {
-            return Err(error);
+            self.commit_participants(tid, &VClock::new()).await?;
         }
         if let Some(session_clock) = session_clock {
             *session_clock = clock;
@@ -58,36 +56,26 @@ impl ManagerHandle {
         tid: &TxnId,
         clock: &VClock,
         changed: Vec<(Symbol, Symbol)>,
-    ) -> Option<EvalError> {
-        let error = self.commit_participants(tid, clock).await;
+    ) -> Result<(), EvalError> {
+        let result = self.commit_participants(tid, clock).await;
         self.with(|m| {
             for (service, var) in changed {
                 m.propagate(service, var);
             }
         });
-        error
+        result
     }
 
     /// Send `Commit`, carrying the transaction's `clock`, to every participant
-    /// of `tid`, returning the first failure in the set's iteration order,
-    /// which is arbitrary
-    ///
-    /// Does not stop at a failure, or the later participants are left
-    /// prepared and holding locks
+    /// of `tid` (`decide`)
     pub(crate) async fn commit_participants(
         &mut self,
         tid: &TxnId,
         clock: &VClock,
-    ) -> Option<EvalError> {
+    ) -> Result<(), EvalError> {
         let participants = self.with(|m| m.freeze_participants(tid));
-        let mut first_error = None;
-        for addr in participants {
-            if let Err(e) = self.send_commit(addr.clone(), tid, clock).await {
-                log::warn!("participant {} failed to commit: {}", addr.0, e);
-                first_error.get_or_insert(e);
-            }
-        }
-        first_error
+        self.decide(participants, "commit", |m| m.commit_request(tid, clock))
+            .await
     }
 
     /// Participant side: apply and release a held transaction on `Commit`,
@@ -118,87 +106,88 @@ impl ManagerHandle {
         clock: &VClock,
         changed: Vec<(Symbol, Symbol)>,
     ) -> Result<(), EvalError> {
-        let error = self.commit_stamped(tid, clock, changed).await;
+        let result = self.commit_stamped(tid, clock, changed).await;
         self.with(|m| {
             m.release_all_locks(tid);
             m.txns.remove(tid);
         });
-        error.map_or(Ok(()), Err)
+        result
     }
 
-    /// Tell every participant of `tid` to abort, once
+    /// Tell every participant of `tid` to abort, once. A failure is only
+    /// logged: the caller is already reporting the failure that made it
+    /// abort, and retrying the abort is #191
     pub(crate) async fn abort_participants(&mut self, tid: &TxnId) {
         if let Some((participants, execution)) = self.with(|m| m.begin_abort(tid)) {
-            self.forward_abort(tid, participants, execution).await;
+            let _ = self.forward_abort(tid, participants, execution).await;
         }
     }
 
-    /// Send `tid`'s abort to `participants`, then leave the execution that
-    /// kept its entry `Aborted` meanwhile
+    /// Send `tid`'s abort to `participants` (`decide`), then leave the
+    /// execution that kept its entry `Aborted` meanwhile
     pub(crate) async fn forward_abort(
         &mut self,
         tid: &TxnId,
         participants: Vec<Address>,
         execution: TxnExecution,
-    ) {
-        for addr in participants {
-            self.send_abort(addr, tid).await;
-        }
+    ) -> Result<(), EvalError> {
+        let result = self
+            .decide(participants, "abort", |m| m.abort_request(tid))
+            .await;
         self.with(|m| m.leave_and_remove_txn(tid, execution));
+        result
     }
 
     /// Participant side: a peer's `Abort` for `tid` (`Manager::abort_txn`),
     /// with its forwarding awaited
-    pub async fn abort_participant(&mut self, tid: &TxnId) {
-        if let Some(work) = self.with(|m| m.abort_txn(tid)) {
-            self.serve(work).await;
+    ///
+    /// An error is a refusal, or a failure forwarding the abort to a node
+    /// below. In the latter case the local abort is done all the same
+    pub async fn abort_participant(&mut self, tid: &TxnId) -> Result<(), EvalError> {
+        match self.with(|m| m.abort_txn(tid))? {
+            Some((participants, execution)) => {
+                self.forward_abort(tid, participants, execution).await
+            }
+            None => Ok(()),
         }
     }
 
-    /// Originator side: ask a participant to commit, awaiting its acknowledgement
-    async fn send_commit(
+    /// Send each of `participants` the `Commit` or `Abort` (`what`) that
+    /// `request` builds, awaiting its acknowledgement, so that normally its
+    /// locks are released before this returns (and the process may exit).
+    /// Returns the first failure, in `participants`' order
+    ///
+    /// Does not stop at a failure, or the later participants are left
+    /// prepared and holding locks
+    async fn decide(
         &mut self,
-        addr: Address,
-        tid: &TxnId,
-        clock: &VClock,
+        participants: Vec<Address>,
+        what: &str,
+        request: impl Fn(&Manager) -> (MeerkatMessage, u64),
     ) -> Result<(), EvalError> {
-        let (msg, request_id) = self.with(|m| m.commit_request(tid, clock));
-        let reply = self
-            .rpc(
-                addr,
-                msg,
-                request_id,
-                "Timeout waiting for commit acknowledgement".to_string(),
-                None,
-            )
-            .await?;
-        match reply {
-            MeerkatMessage::CommitResponse { success: true, .. } => Ok(()),
-            MeerkatMessage::CommitResponse { error, .. } => Err(EvalError::LocalDispatchFailed(
-                error.unwrap_or_else(|| "Participant commit failed".to_string()),
-            )),
-            _ => Err(EvalError::LocalDispatchFailed(
-                "Unexpected reply to commit".to_string(),
-            )),
+        let mut first_error = None;
+        for addr in participants {
+            let (msg, request_id) = self.with(|m| request(m));
+            let timeout = format!("Timeout waiting for {what} acknowledgement");
+            let acknowledged = match self.rpc(addr.clone(), msg, request_id, timeout, None).await {
+                Ok(
+                    MeerkatMessage::CommitResponse { success, error, .. }
+                    | MeerkatMessage::AbortResponse { success, error, .. },
+                ) => success.then_some(()).ok_or_else(|| {
+                    EvalError::LocalDispatchFailed(
+                        error.unwrap_or_else(|| format!("Participant {what} failed")),
+                    )
+                }),
+                Ok(_) => Err(EvalError::LocalDispatchFailed(format!(
+                    "Unexpected reply to {what}"
+                ))),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = acknowledged {
+                log::warn!("participant {} failed to {}: {}", addr.0, what, e);
+                first_error.get_or_insert(e);
+            }
         }
-    }
-
-    /// Originator side: tell a participant to abort, awaiting acknowledgement
-    /// so its locks are released before we return (and the process may exit).
-    pub(crate) async fn send_abort(&mut self, addr: Address, tid: &TxnId) {
-        let (msg, request_id) = self.with(|m| m.abort_request(tid));
-        // We await the ack so that in the normal case the participant's locks
-        // are released before we return. If the ack times out the participant
-        // may still hold locks; durable abort retries and error reporting are
-        // tracked under issue #54.
-        let _ = self
-            .rpc(
-                addr,
-                msg,
-                request_id,
-                "Timeout waiting for abort acknowledgement".to_string(),
-                None,
-            )
-            .await;
+        first_error.map_or(Ok(()), Err)
     }
 }

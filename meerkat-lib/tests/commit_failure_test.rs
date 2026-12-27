@@ -1,14 +1,17 @@
-//! A distributed commit that fails must be reported, not silently swallowed.
+//! A distributed commit or abort that fails must be reported, not silently
+//! swallowed.
 //!
 //! Once a node decides to commit, it stores its own writes and asks every
 //! participant to commit. A participant can refuse (a node further down the
 //! chain never acknowledged) or never answer at all. When that result is
 //! dropped the originator returns `Ok`, and the CLI prints `@test ... passed`
-//! for a transaction only part of which is committed.
+//! for a transaction only part of which is committed. An abort that a node
+//! below never acknowledged leaves that node holding its locks, so it is
+//! reported too (#54).
 //!
 //! These tests stand in for the participant with a bare network peer that
-//! refuses every `Commit`, so the outcome is chosen by the test rather than
-//! being timing-dependent.
+//! refuses every `Commit` and `Abort`, so the outcome is chosen by the test
+//! rather than being timing-dependent.
 
 use meerkat_lib::net::ast::NetValue;
 use meerkat_lib::net::types::ClockEntry;
@@ -61,14 +64,14 @@ async fn reply(net: &mut NetworkActor, reply_to: &str, msg: MeerkatMessage) {
         .await;
 }
 
-/// Stand in for `rc`: accept a composed action, refuse every `Commit` with
-/// `reason` after recording in `got_commit` that it arrived, and so go on
-/// serving reads of and subscriptions to the `gc = 1` it had committed before.
-/// Runs forever.
-async fn refuse_commits(
+/// Stand in for `rc`: accept a composed action, refuse every `Commit` and
+/// `Abort` with `reason` after recording in `got_decision` that it arrived,
+/// and so go on serving reads of and subscriptions to the `gc = 1` it had
+/// committed before. Runs forever.
+async fn refuse_decisions(
     net: &mut NetworkActor,
     reason: &str,
-    got_commit: &Cell<bool>,
+    got_decision: &Cell<bool>,
     read_clock: &[ClockEntry],
 ) {
     loop {
@@ -125,8 +128,21 @@ async fn refuse_commits(
                     reply_to,
                     ..
                 } => {
-                    got_commit.set(true);
+                    got_decision.set(true);
                     let msg = MeerkatMessage::CommitResponse {
+                        request_id,
+                        success: false,
+                        error: Some(reason.to_string()),
+                    };
+                    reply(net, &reply_to, msg).await;
+                }
+                MeerkatMessage::Abort {
+                    request_id,
+                    reply_to,
+                    ..
+                } => {
+                    got_decision.set(true);
+                    let msg = MeerkatMessage::AbortResponse {
                         request_id,
                         success: false,
                         error: Some(reason.to_string()),
@@ -155,7 +171,7 @@ async fn await_gc_update(m: &mut TestNode, rc_net: &mut NetworkActor) {
         r = tokio::time::timeout(std::time::Duration::from_secs(10), pump) => {
             r.expect("rc must answer mid's subscription")
         }
-        _ = refuse_commits(rc_net, REASON, &got_commit, &[]) => {
+        _ = refuse_decisions(rc_net, REASON, &got_commit, &[]) => {
             unreachable!("the stand-in for rc runs forever")
         }
     }
@@ -249,7 +265,7 @@ async fn test_originator_surfaces_a_participant_commit_failure() {
     let result = tokio::select! {
         biased;
         r = m.execute_action(mid, &stmts) => r,
-        _ = refuse_commits(&mut rc_net, REASON, &got_commit, &[]) => {
+        _ = refuse_decisions(&mut rc_net, REASON, &got_commit, &[]) => {
             unreachable!("the stand-in for rc runs forever")
         }
     };
@@ -286,7 +302,7 @@ async fn failed_read_only_commit_keeps_the_previous_binding_and_history() {
     let got_commit = Cell::new(false);
     let result = tokio::select! {
         r = m.execute_statement(mid, binding, &mut env, &mut clock) => r,
-        _ = refuse_commits(&mut rc_net, REASON, &got_commit, &read_clock) => unreachable!(),
+        _ = refuse_decisions(&mut rc_net, REASON, &got_commit, &read_clock) => unreachable!(),
     };
 
     assert!(got_commit.get());
@@ -331,7 +347,7 @@ async fn test_participant_reports_a_failed_commit_forward_and_still_propagates()
             };
             tokio::join!(commit, read)
         }) => c,
-        _ = refuse_commits(&mut rc_net, REASON, &got_commit, &[]) => {
+        _ = refuse_decisions(&mut rc_net, REASON, &got_commit, &[]) => {
             unreachable!("the stand-in for rc runs forever")
         }
     };
@@ -343,7 +359,7 @@ async fn test_participant_reports_a_failed_commit_forward_and_still_propagates()
     );
     let (value, _, _) = read.expect("the freed lock must be granted to what waits for it");
     assert_eq!(value, Value::Int { val: 1 });
-    m.abort_participant(&older).await;
+    m.abort_participant(&older).await.unwrap();
     await_gc_update(&mut m, &mut rc_net).await;
     m.with(assert_committed_locally);
 }
@@ -364,10 +380,10 @@ async fn test_every_participant_is_committed_after_one_refuses() {
     let committed = tokio::select! {
         biased;
         c = m.commit_participant(&tid, &clock) => c,
-        _ = refuse_commits(&mut rc_net, "rc refused", &rc_got, &[]) => {
+        _ = refuse_decisions(&mut rc_net, "rc refused", &rc_got, &[]) => {
             unreachable!("the stand-in for rc runs forever")
         }
-        _ = refuse_commits(&mut other_net, "other refused", &other_got, &[]) => {
+        _ = refuse_decisions(&mut other_net, "other refused", &other_got, &[]) => {
             unreachable!("the other stand-in runs forever")
         }
     };
@@ -389,4 +405,100 @@ async fn test_every_participant_is_committed_after_one_refuses() {
     );
     await_gc_update(&mut m, &mut rc_net).await;
     m.with(assert_committed_locally);
+}
+
+/// The local half of the abort is done all the same: the write is discarded,
+/// its lock freed and the transaction gone.
+fn assert_aborted_locally(m: &mut Manager) {
+    let mid = m.interner.insert("mid");
+    let mv = m.interner.insert("mv");
+    let var = &m.services[&mid].vars[&mv];
+    assert_eq!(var.value, Value::Int { val: 0 });
+    assert!(
+        matches!(var.lock, VarLock::Unlocked),
+        "the write lock must be released"
+    );
+    assert!(m.txns.is_empty());
+}
+
+/// A participant whose forward of the abort failed reports the failure, and
+/// still aborts locally. Reporting does not free the locks of the node below
+/// (#191), but it makes the leak visible.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_participant_reports_a_failed_abort_forward_and_still_aborts() {
+    let (mut rc_net, rc_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
+    let (tid, _) = m.with(|m| hold_participant_txn(m, &[&rc_addr]));
+
+    let got_abort = Cell::new(false);
+    let aborted = tokio::select! {
+        biased;
+        a = m.abort_participant(&tid) => a,
+        _ = refuse_decisions(&mut rc_net, REASON, &got_abort, &[]) => {
+            unreachable!("the stand-in for rc runs forever")
+        }
+    };
+
+    assert!(got_abort.get(), "rc must be sent the abort");
+    let err = aborted.expect_err("a refused abort below must be reported upward");
+    assert!(
+        err.to_string().contains(REASON),
+        "the reason must survive the hop, got: {err}"
+    );
+    m.with(assert_aborted_locally);
+}
+
+/// A peer's `Abort` is answered only once it has been forwarded, and the
+/// `AbortResponse` carries the failure of the node below to the peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_abort_response_reports_a_failed_abort_forward() {
+    let (mut rc_net, rc_addr) = listening().await;
+    let (mut client, client_addr) = listening().await;
+    let mut m = middle_node(&mut rc_net, &rc_addr).await;
+    let (tid, _) = m.with(|m| hold_participant_txn(m, &[&rc_addr]));
+    let abort = MeerkatMessage::Abort {
+        request_id: 54,
+        txn_id: tid,
+        reply_to: client_addr.0.clone(),
+    };
+    m.inbox()
+        .send(NetworkEvent::MessageReceived {
+            peer: client.local_peer_id().to_string(),
+            msg: abort,
+        })
+        .unwrap();
+
+    let got_abort = Cell::new(false);
+    let received = async {
+        loop {
+            match client.recv_event().await {
+                Some(NetworkEvent::MessageReceived { msg, .. }) => return msg,
+                Some(_) => {}
+                None => panic!("the client's network closed"),
+            }
+        }
+    };
+    let response = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            msg = received => msg,
+            () = m.serve() => unreachable!("serving runs forever"),
+            _ = refuse_decisions(&mut rc_net, REASON, &got_abort, &[]) => {
+                unreachable!("the stand-in for rc runs forever")
+            }
+        }
+    })
+    .await
+    .expect("the abort must be answered");
+
+    assert!(got_abort.get(), "rc must be sent the abort");
+    let MeerkatMessage::AbortResponse {
+        request_id: 54,
+        success: false,
+        error: Some(error),
+    } = response
+    else {
+        panic!("expected a failed AbortResponse, got {response:?}")
+    };
+    assert!(error.contains(REASON), "got: {error}");
+    m.with(assert_aborted_locally);
 }

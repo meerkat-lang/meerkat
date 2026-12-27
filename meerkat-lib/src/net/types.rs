@@ -174,16 +174,23 @@ pub enum MeerkatMessage {
     /// Tell a participant node to abort a distributed transaction:
     /// discard the writes it buffered for `txn_id` and release the
     /// locks it holds
-    /// Acknowledged so the originator knows the participant's locks
-    /// are freed before it returns (and exits)
+    /// Acknowledged once the nodes below have acknowledged it too, so the
+    /// originator knows the participants' locks are freed before it
+    /// returns (and exits)
     Abort {
         request_id: u64,
         txn_id: TxnId,
         reply_to: String,
     },
 
-    /// Acknowledgement that an `Abort` was processed on a participant
-    AbortResponse { request_id: u64 },
+    /// Acknowledgement that an `Abort` was applied (or failed) on a
+    /// participant: refused, because it is committing the transaction, or
+    /// not acknowledged by a node below
+    AbortResponse {
+        request_id: u64,
+        success: bool,
+        error: Option<String>,
+    },
 
     /// Sent periodically by a node serving a request, which may be
     /// waiting for a lock (wait-die wait) or on another node: tells the

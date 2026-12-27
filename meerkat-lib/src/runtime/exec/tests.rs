@@ -134,6 +134,17 @@ fn commit_response(msg: MeerkatMessage) -> Option<(u64, bool)> {
     }
 }
 
+fn abort_response(msg: MeerkatMessage) -> Option<(u64, bool)> {
+    match msg {
+        MeerkatMessage::AbortResponse {
+            request_id,
+            success,
+            ..
+        } => Some((request_id, success)),
+        _ => None,
+    }
+}
+
 fn answer(request_id: u64, val: i32) -> MeerkatMessage {
     MeerkatMessage::LookupResponse {
         request_id,
@@ -194,11 +205,11 @@ fn lock_of(node: &mut TestNode, service: Symbol, var: Symbol) -> VarLock {
     node.with(|m| m.services[&service].vars[&var].lock.clone())
 }
 
-/// An abort of a participant suspended on a remote read is acknowledged at
-/// once. Its local locks are released while its abort still awaits the node
-/// it read from, which receives that abort once; the suspended execution
-/// wakes and fails; and a `Commit` arriving while it unwinds is refused, not
-/// answered as for an absent transaction
+/// An abort of a participant suspended on a remote read releases its local
+/// locks while its abort still awaits the node it read from, which receives
+/// that abort once; the suspended execution wakes and fails; a `Commit`
+/// arriving while it unwinds is refused, not answered as for an absent
+/// transaction; and the abort is acknowledged once that node has
 #[tokio::test]
 async fn abort_of_a_suspended_participant() {
     let (mut far, far_address) = listening().await;
@@ -240,13 +251,12 @@ async fn abort_of_a_suspended_participant() {
     inbox.send(from_origin(abort)).unwrap();
     inbox.send(from_origin(commit)).unwrap();
 
-    // The abort is acknowledged, the racing commit refused, and the action
-    // fails, while the abort forwarded to `far` is still unanswered
+    // The racing commit is refused, and the action fails, while the abort
+    // forwarded to `far` is still unanswered
     let mut replies = HashMap::new();
     serving(&mut b, async {
-        while replies.len() < 3 {
+        while replies.len() < 2 {
             let (id, success) = received(&mut origin, |msg| match msg {
-                MeerkatMessage::AbortResponse { request_id } => Some((request_id, true)),
                 MeerkatMessage::CommitResponse {
                     request_id,
                     success,
@@ -264,11 +274,12 @@ async fn abort_of_a_suspended_participant() {
         }
     })
     .await;
-    assert_eq!(replies, HashMap::from([(1, false), (2, true), (3, false)]));
+    assert_eq!(replies, HashMap::from([(1, false), (3, false)]));
     assert!(matches!(lock_of(&mut b, s, x), VarLock::Unlocked));
     b.with(|m| assert_eq!(m.txns[&tid].state, TxnState::Aborted));
 
-    // `far` is told once; once it acknowledges, the entry goes
+    // `far` is told once; once it acknowledges, the abort is acknowledged
+    // and the entry goes
     let (request_id, ack_to) = serving(&mut b, async {
         received(&mut far, |msg| match msg {
             MeerkatMessage::Abort {
@@ -284,9 +295,15 @@ async fn abort_of_a_suspended_participant() {
     send(
         &mut far,
         &Address::new(ack_to),
-        MeerkatMessage::AbortResponse { request_id },
+        MeerkatMessage::AbortResponse {
+            request_id,
+            success: true,
+            error: None,
+        },
     )
     .await;
+    let acknowledged = serving(&mut b, received(&mut origin, abort_response)).await;
+    assert_eq!(acknowledged, (2, true));
     tokio::time::timeout(Duration::from_secs(1), b.wait_until(|m| m.txns.is_empty()))
         .await
         .expect("the abort's cleanup finishes");
@@ -355,7 +372,7 @@ async fn participant_commit_follows_option_a() {
     });
 
     // While it forwards, another `Commit` (as along a cycle) succeeds at
-    // once, and an `Abort` changes nothing
+    // once, and an `Abort` is refused and changes nothing
     send(&mut origin, &b_address, commit_msg(4)).await;
     let cycled = serving(&mut b, received(&mut origin, commit_response)).await;
     assert_eq!(cycled, (4, true));
@@ -365,13 +382,8 @@ async fn participant_commit_follows_option_a() {
         reply_to: reply_to.clone(),
     };
     send(&mut origin, &b_address, abort).await;
-    serving(&mut b, async {
-        received(&mut origin, |msg| {
-            matches!(msg, MeerkatMessage::AbortResponse { request_id: 5 }).then_some(())
-        })
-        .await
-    })
-    .await;
+    let refused = serving(&mut b, received(&mut origin, abort_response)).await;
+    assert_eq!(refused, (5, false));
     b.with(|m| {
         assert_eq!(m.txns[&tid].state, TxnState::Committing);
         assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 1 });
@@ -784,7 +796,7 @@ async fn update_admitted_before_an_abort_does_not_install() {
         };
         // Both dispatched before the update's task runs
         let work = h.with(|m| m.dispatch(from_peer(update))).expect("admitted");
-        assert!(h.with(|m| m.abort_txn(&tid)).is_none());
+        assert!(matches!(h.with(|m| m.abort_txn(&tid)), Ok(None)));
         h.serve(work).await;
         h.with(|m| {
             assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 0 });
@@ -871,7 +883,11 @@ async fn failed_participant_leaves_its_participants_to_its_originators_abort() {
     send(
         &mut far,
         &Address::new(ack_to),
-        MeerkatMessage::AbortResponse { request_id },
+        MeerkatMessage::AbortResponse {
+            request_id,
+            success: true,
+            error: None,
+        },
     )
     .await;
     tokio::time::timeout(Duration::from_secs(1), b.wait_until(|m| m.txns.is_empty()))
@@ -972,7 +988,7 @@ async fn request_aborted_before_its_task_runs_adds_no_participant() {
         };
         node.run(move |mut h| async move {
             let work = h.with(|m| m.dispatch(from_peer(request))).expect("entered");
-            assert!(h.with(|m| m.abort_txn(&tid)).is_none());
+            assert!(matches!(h.with(|m| m.abort_txn(&tid)), Ok(None)));
             h.serve(work).await;
             h.with(|m| assert!(m.txns.is_empty() && m.pending_replies.is_empty()));
         })

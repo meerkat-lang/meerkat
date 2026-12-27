@@ -341,8 +341,8 @@ impl Transaction {
             .collect();
         let graphs = manager.graphs_of(&ast, services, &staged);
         manager.check_graphs(&graphs)?;
-        // The owner parses the forwarded source. Reject an unparseable
-        // serialization before committing any local declarations or values.
+        // The owner parses the forwarded source. Validate it before committing
+        // any local declarations or values.
         let mut remote_updates = Vec::new();
         for (svc_name, decls) in declared(&self.updates) {
             if let Some(addr) = manager.remote_services.get(svc_name).cloned() {

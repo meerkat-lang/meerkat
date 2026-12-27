@@ -109,7 +109,12 @@ reliable delivery of the decision.
 
 - **Now:** atomicity, consistency and isolation while the coordinator stays
   alive. This covers a participant that refuses, is slow or unreachable, or
-  restarts, and a network that drops a decision or its acknowledgement.
+  restarts before voting, and a network that drops a decision or its
+  acknowledgement. A participant that restarts after voting yes loses its
+  prepared writes and locks. Other participants may already have committed,
+  so atomicity can't be kept. Until durable prepared state exists, that case
+  is detected and reported as a fault (an **unknown** reply to `Commit`), not
+  recovered.
 - **Designed for, built later:** durability. A node can restart, restore its
   state from storage and continue, including a coordinator that restarts
   partway through delivering a decision.
@@ -153,8 +158,10 @@ called.
 be the owner's vote. [Sequential code updates](sequential-code-updates.md)
 requires work that needs the update's final view, after every step on every
 node:
-- each def the update introduces or replaces is evaluated against the final
-  view, and the update aborts if that fails ("A def step");
+- each def the update introduces or replaces, and whose binding survives to
+  the final view, is evaluated against that view, and the update aborts if
+  that fails ("A def step"). A def that a later step replaces again, or turns
+  into a var, isn't evaluated in its earlier form;
 - the final state is validated ("Final state"), including that dependency
   graphs stay complete and acyclic.
 
@@ -164,6 +171,15 @@ the coordinator sends `Prepare` to every participant in parallel. Each owner
 runs its final evaluations and checks against the final view, then votes.
 That vote is the point after which its commit cannot fail. A participant that
 only holds locks or buffered data writes answers `Prepare` at once.
+
+Final evaluation can read a member on a node that no step contacted, and
+that node joins the transaction during prepare. Each vote reports the
+participants it added, as every vote response does. The coordinator sends
+`Prepare` to each newly reported participant, and repeats until a round adds
+none. It decides only once every participant it knows of has voted after its
+last work in the transaction. A participant reached during prepare only
+serves reads and takes locks, so it votes at once, but it must be Prepared,
+never Active, when `Commit` arrives.
 
 This also removes the interim exception in sequential code updates
 ("Atomicity and failure"). A new def whose inputs depend on the update's
@@ -277,16 +293,25 @@ Replies to a decision, following the proposal in #191's comment from #213:
 | State at the participant | Reply to `Commit` | Reply to `Abort` |
 |---|---|---|
 | Prepared | apply, then **done** | discard, then **done** |
-| Committing, or a Committed record | **done** | **refused** (committed) |
-| Aborting, or an Aborted record | **refused** (aborted) | **done** |
+| Committing (applying locally) | wait until applied, then **done** | **refused** (committed) |
+| Committed record | **done** | **refused** (committed) |
+| Aborting (discarding locally) | **refused** (aborted) | wait until discarded, then **done** |
+| Aborted record | **refused** (aborted) | **done** |
 | Unknown | **unknown** | **done** (presumed abort) |
 
-When a participant is still delivering a decision (only possible at a
-sub-coordinator), a repeat of that decision is answered **covered**. That
-means: done here, and another path owns the nodes below. The notes on #191
-from #54 and #302 ask for this distinct answer. Under flat delivery inside a
-domain it is rare, because each participant hears the decision once from the
-coordinator.
+A repeat that arrives while the participant is still applying the decision
+locally waits for that to finish before answering **done**. Otherwise the
+coordinator could drop its obligation for a participant that then restarts
+before the decision is applied. The wait can't deadlock, because local
+application sends nothing. Once durability lands, **done** also waits until
+the commit is saved ("Presumed abort").
+
+A sub-coordinator that has applied the decision locally but is still
+delivering it to its own participants answers a repeat **covered**. That
+means: done here, and another path owns the nodes below. Waiting for its
+delivery instead could deadlock a cycle. The notes on #191 from #54 and #302
+ask for this distinct answer. Under flat delivery inside a domain it doesn't
+arise, because participants don't forward decisions.
 
 ### Flat delivery
 
@@ -314,13 +339,38 @@ with backoff, until each one answers done, covered, or refused. An
 participant has lost state it voted on, as in a restart after voting.
 
 A participant that stays Prepared past a deadline sends a status query to the
-coordinator and applies the answer. The coordinator answers committed,
-aborted, or unknown. With durability and presumed abort, unknown means
-aborted ("Designing for durability").
+coordinator and applies the answer:
 
-Before durability, a coordinator that restarts loses its obligations. Node
-incarnations let peers detect this rather than draw wrong conclusions from it
-("Requirements on the in-memory design now").
+| Coordinator's answer | Meaning | Participant |
+|---|---|---|
+| **committed** | decided commit | commits |
+| **aborted** | decided abort | aborts |
+| **pending** | the transaction is still running or undecided | stays Prepared, asks again later |
+| **unknown** | the coordinator has no record of it | see below |
+
+The coordinator answers **pending** for every transaction it still holds and
+hasn't decided, including one waiting for other participants' votes. Presumed
+abort never treats a transaction the coordinator still holds as absent. An
+**aborted** answer reflects a decision that rules out a later commit.
+
+**Unknown** is safe to read as aborted only when the coordinator can't have
+decided commit and then forgotten it:
+- **With durability,** the coordinator saves a commit decision before sending
+  any `Commit`, and keeps it until every participant has acknowledged. An
+  asking participant hasn't acknowledged, so unknown means the coordinator
+  never decided commit: abort ("Designing for durability").
+- **Before durability, in the same incarnation,** the coordinator still holds
+  every commit it hasn't finished delivering. Unknown means it aborted and
+  forgot, or never got that far: abort.
+- **Before durability, from a new incarnation,** the coordinator restarted
+  and its decision is lost. The participant aborts to release its locks and
+  reports a fault: atomicity may be violated, because the coordinator may
+  have decided commit and other participants may have committed. This case
+  is outside the current guarantee, which assumes the coordinator stays alive
+  ("Goals and scope").
+
+Node incarnations make that last distinction possible ("Requirements on the
+in-memory design now").
 
 What the caller sees while acknowledgements are outstanding is an open
 question ("Open questions").

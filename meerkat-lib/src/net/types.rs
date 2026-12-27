@@ -176,7 +176,8 @@ pub enum MeerkatMessage {
     /// locks it holds
     /// Acknowledged once the nodes below have acknowledged it too, so the
     /// originator knows the participants' locks are freed before it
-    /// returns (and exits)
+    /// returns (and exits). A repeated `Abort` is the exception: see
+    /// `AbortResponse`
     Abort {
         request_id: u64,
         txn_id: TxnId,
@@ -187,6 +188,15 @@ pub enum MeerkatMessage {
     /// with `error`, why it failed: refused, because it is committing the
     /// transaction, or not acknowledged by a node below. Unlike the other
     /// responses, it has no `success` flag to contradict `error` (#178)
+    ///
+    /// A participant reached by a second `Abort` while it still forwards
+    /// the first (along a second path to it, or around a cycle) answers the
+    /// second at once, with only its own abort applied. The first `Abort`'s
+    /// forwarding covers the nodes below and reports their outcome along its
+    /// own path, so the originator's combined result is still complete; a
+    /// success answering a repeat just does not vouch for them. Waiting
+    /// instead could deadlock a cycle, and a participant cannot tell a cycle
+    /// from a second path
     AbortResponse {
         request_id: u64,
         error: Option<String>,

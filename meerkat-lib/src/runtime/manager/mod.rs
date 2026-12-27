@@ -3378,7 +3378,8 @@ impl Manager {
         Some(Work::Joined { request, execution })
     }
 
-    /// Register a request outside any transaction as being served, for
+    /// Register a request that is not entered in a transaction (a read or
+    /// action outside one, or a forwarded abort) as being served, for
     /// keepalives until `finish_serving` answers it
     pub(crate) fn start_serving(&mut self, reply_to: &str, request_id: u64) {
         self.served.insert((reply_to.to_string(), request_id));

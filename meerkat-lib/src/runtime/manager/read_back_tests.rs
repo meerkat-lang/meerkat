@@ -1481,6 +1481,18 @@ async fn receive(net: &mut NetworkActor) -> MeerkatMessage {
     }
 }
 
+/// The next message `net` receives other than a `WaitParked` keepalive,
+/// which a node sends every `KEEPALIVE_INTERVAL` for a request it is still
+/// serving, such as an abort it is forwarding
+async fn receive_reply(net: &mut NetworkActor) -> MeerkatMessage {
+    loop {
+        match receive(net).await {
+            MeerkatMessage::WaitParked { .. } => {}
+            reply => return reply,
+        }
+    }
+}
+
 async fn send(net: &mut NetworkActor, to: &str, msg: MeerkatMessage) {
     let result = net
         .handle_command(NetworkCommand::SendMessage {
@@ -1569,18 +1581,22 @@ async fn abort_then_success(
         )
         .await;
         send(peer, &reply_to, abort).await;
-        // Each travels on its own stream, so they arrive in any order: the
-        // unrelated read, the acknowledgement, and the abort forwarded to
-        // this participant once
+        // Each travels on its own stream, so the unrelated read arrives in
+        // any order with the abort forwarded to this participant once. The
+        // acknowledgement comes only once that forwarded abort is answered
         let (mut read, mut acknowledged, mut forwarded) = (false, false, false);
         while !(read && acknowledged && forwarded) {
-            match receive(peer).await {
+            match receive_reply(peer).await {
                 MeerkatMessage::LookupResponse {
                     request_id: 9001, ..
                 } => read = true,
                 MeerkatMessage::AbortResponse {
-                    request_id: 9002, ..
-                } => acknowledged = true,
+                    request_id: 9002,
+                    error: None,
+                } => {
+                    assert!(forwarded, "acknowledged before its forwarding");
+                    acknowledged = true;
+                }
                 MeerkatMessage::Abort {
                     request_id,
                     reply_to,
@@ -1619,7 +1635,7 @@ async fn ask<const N: usize>(
     send(probe, &to.0, msg).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            reply = receive(probe) => reply,
+            reply = receive_reply(probe) => reply,
             _ = join_all(nodes.into_iter().map(TestNode::serve)) => unreachable!(),
         }
     })
@@ -1634,7 +1650,7 @@ async fn receive_besides_aborts(
     aborts: &mut Vec<MeerkatMessage>,
 ) -> MeerkatMessage {
     loop {
-        match receive(peer).await {
+        match receive_reply(peer).await {
             abort @ MeerkatMessage::Abort { .. } => aborts.push(abort),
             msg => return msg,
         }
@@ -1973,7 +1989,7 @@ async fn abort_cleanup_waits_for_the_child_while_it_waits() {
     for node in [&mut b, &mut a] {
         settle(node, |m| !m.txns.contains_key(&tid)).await;
     }
-    let reply = tokio::time::timeout(Duration::from_secs(5), receive(&mut probe))
+    let reply = tokio::time::timeout(Duration::from_secs(5), receive_reply(&mut probe))
         .await
         .expect("the abort was not acknowledged");
     assert!(
@@ -2227,7 +2243,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                     // Forwarded to this participant at once, waking the
                     // request this node has yet to answer, which reports the
                     // abort. Acknowledged once the forwarded abort is
-                    let forwarded = receive(&mut peer).await;
+                    let forwarded = receive_reply(&mut peer).await;
                     assert!(
                         matches!(&forwarded, MeerkatMessage::Abort { txn_id, .. } if *txn_id == tid),
                         "{entry:?}/{outcome:?}: {forwarded:?}"
@@ -2289,7 +2305,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                 send(&mut peer, &reply_to, reply).await;
                 let cleanup = match aborts.pop() {
                     Some(abort) => abort,
-                    None => receive(&mut peer).await,
+                    None => receive_reply(&mut peer).await,
                 };
                 assert!(aborts.is_empty(), "the abort was forwarded twice");
                 match cleanup {
@@ -2319,7 +2335,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                         )
                         .await;
                         assert!(matches!(
-                            receive(&mut peer).await,
+                            receive_reply(&mut peer).await,
                             MeerkatMessage::LockResponse {
                                 request_id: 9005,
                                 success: false,
@@ -2340,7 +2356,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                             Outcome::AbortThenSuccess | Outcome::AbortThenWaitDie
                         ) {
                             assert!(matches!(
-                                receive(&mut peer).await,
+                                receive_reply(&mut peer).await,
                                 MeerkatMessage::AbortResponse {
                                     request_id: 9002,
                                     error: None,
@@ -2621,7 +2637,7 @@ async fn update_aborts_before_retry_but_not_after_installation() {
                     receive(&mut peer).await,
                     MeerkatMessage::AbortResponse {
                         request_id: 9010,
-                        ..
+                        error: None,
                     }
                 ));
                 // No new reservations may arrive during abort cleanup.
@@ -3320,16 +3336,9 @@ async fn updates_from_two_peers_under_one_request_id_are_admitted_apart() {
         assert!(m.admitted_updates.is_empty());
     });
     for peer in [&mut first, &mut second] {
-        let reply = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                match receive(peer).await {
-                    MeerkatMessage::WaitParked { .. } => {}
-                    reply => break reply,
-                }
-            }
-        })
-        .await
-        .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), receive_reply(peer))
+            .await
+            .unwrap();
         assert!(
             matches!(
                 &reply,
@@ -3634,16 +3643,9 @@ async fn shutdown_answers_held_updates_before_closing() {
     tokio::time::advance(REPLY_TIMEOUT).await;
     tokio::time::resume();
     run.await;
-    let reply = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            match receive(&mut peer).await {
-                MeerkatMessage::WaitParked { .. } => {}
-                reply => break reply,
-            }
-        }
-    })
-    .await
-    .expect("the held update went unanswered");
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut peer))
+        .await
+        .expect("the held update went unanswered");
     assert!(
         matches!(&reply, MeerkatMessage::UpdateServiceResponse { request_id: 31, error: Some(error) }
             if error.contains("has not received consistent inputs yet")),
@@ -4191,7 +4193,7 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
     .await;
     let reply = tokio::time::timeout(
         Duration::from_secs(5),
-        serving(&mut node, receive(&mut above)),
+        serving(&mut node, receive_reply(&mut above)),
     )
     .await
     .expect("the abort was not acknowledged");

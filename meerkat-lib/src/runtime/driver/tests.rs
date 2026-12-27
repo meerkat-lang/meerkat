@@ -87,6 +87,17 @@ async fn receive(net: &mut NetworkActor) -> MeerkatMessage {
         }
     }
 }
+/// The next message `net` receives other than a `WaitParked` keepalive,
+/// which a node sends for a request it is still serving, such as an abort
+/// it is forwarding
+async fn receive_reply(net: &mut NetworkActor) -> MeerkatMessage {
+    loop {
+        match receive(net).await {
+            MeerkatMessage::WaitParked { .. } => {}
+            reply => return reply,
+        }
+    }
+}
 async fn send(net: &mut NetworkActor, to: &str, msg: MeerkatMessage) {
     let reply = net
         .handle_command(NetworkCommand::SendMessage {
@@ -258,7 +269,7 @@ async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
             request_id: request_id_forwarded,
             txn_id,
             ..
-        } = receive(&mut owner).await
+        } = receive_reply(&mut owner).await
         else {
             panic!("forwarded abort")
         };
@@ -275,7 +286,7 @@ async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
         )
         .await;
         assert!(matches!(
-            receive(&mut owner).await,
+            receive_reply(&mut owner).await,
             MeerkatMessage::AbortResponse {
                 request_id: 901,
                 error: None,

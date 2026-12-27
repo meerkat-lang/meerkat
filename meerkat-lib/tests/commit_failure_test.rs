@@ -470,6 +470,11 @@ async fn test_abort_response_reports_a_failed_abort_forward() {
     let received = async {
         loop {
             match client.recv_event().await {
+                // Sent while the abort is being forwarded, if that is slow
+                Some(NetworkEvent::MessageReceived {
+                    msg: MeerkatMessage::WaitParked { .. },
+                    ..
+                }) => {}
                 Some(NetworkEvent::MessageReceived { msg, .. }) => return msg,
                 Some(_) => {}
                 None => panic!("the client's network closed"),

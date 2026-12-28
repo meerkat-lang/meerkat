@@ -106,6 +106,11 @@ impl StaticError {
                 interner.get(*member),
                 interner.get(*service)
             ),
+            StaticError::Types(tt::check::Error::AssignToNonMember { service, name }) => format!(
+                "type check error: cannot assign to '{}': it is not a var of service '{}'.",
+                interner.get(*name),
+                interner.get(*service)
+            ),
             // Ends a sentence, as the type checker's cycle text does
             StaticError::Effects(e @ effects::Error::Cycle { .. }) => {
                 format!("type check error: {}.", e.message(interner))

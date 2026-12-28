@@ -1579,27 +1579,40 @@ fn test_insert_inferred_row_diagnostics() {
     );
 }
 
-/// Verify that an action can't assign to a def, in a service or a test block,
-/// even through a local of the same name, since an assignment always writes
-/// the member. Assignments to vars are still accepted (#293)
+/// Verify that an action can assign only to a var of its service, in a
+/// service or a test block (#293). An assignment always writes the member,
+/// even through a local of the same name, so it is checked against the
+/// member: not a def, whose value comes from its expression, and not a name
+/// that is only a local, such as one bound by `let`, which can't be written
 #[test]
-fn test_assign_to_def_is_rejected() {
-    let rejected = Err("type check error: cannot assign to def 'd' in service 's'.".to_string());
+fn test_assign_only_to_vars() {
+    let to_def = Err("type check error: cannot assign to def 'd' in service 's'.".to_string());
+    let to_local =
+        Err("type check error: cannot assign to 'z': it is not a var of service 's'.".to_string());
     let service = "service s { var x = 1; def d = x + 1;";
-    for body in [
-        "pub def bump = action { d = 10; }; }",
-        "pub def f = action { let d = 1; d = 2; }; }",
-        "} @test(s) { d = 10; }",
+    for (body, expected) in [
+        ("pub def bump = action { d = 10; }; }", &to_def),
+        ("pub def f = action { let d = 1; d = 2; }; }", &to_def),
+        ("} @test(s) { d = 10; }", &to_def),
+        ("pub def f = action { let z = 1; z = 2; }; }", &to_local),
+        ("} @test(s) { let z = 1; z = 2; }", &to_local),
+        (
+            "pub def f = action { for z in [1, 2] { z = 3; } }; }",
+            &to_local,
+        ),
     ] {
         assert_eq!(
-            check_source(&format!("{service} {body}")),
-            rejected,
+            &check_source(&format!("{service} {body}")),
+            expected,
             "{body}"
         );
     }
     for body in [
         "pub def setx = action { x = 5; }; }",
         "} @test(s) { x = 5; }",
+        // The local only shadows the member for reads; the write goes to the
+        // member, at the member's type
+        "pub def f = action { let x = \"a\"; x = 5; }; }",
     ] {
         assert_eq!(check_source(&format!("{service} {body}")), Ok(()), "{body}");
     }

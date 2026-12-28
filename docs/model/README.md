@@ -110,7 +110,7 @@ A0 should confirm each one.
 ### Evidence that the checks have teeth
 
 Each property was checked against a mutated copy of the spec, and TLC
-reported the expected failure:
+reported the expected result:
 
 | Mutation | Fails |
 |---|---|
@@ -119,7 +119,7 @@ reported the expected failure:
 | Leave written vars' clocks out of `V_base` | `Atomicity` |
 | Read a def at its stored clock rather than the snapshot | `Consistency` |
 | Read from a snapshot built from written vars only (`MCSkew.cfg`, `MCCycle.cfg`) | `Isolation` |
-| The same, with `Isolation` weakened to detect only reciprocal pairs (`MCCycle.cfg`) | `Isolation` |
+| The same, with `Isolation` weakened to detect only reciprocal pairs (`MCCycle.cfg`) | Nothing: the weakened check misses the cycle |
 | Drop weak fairness on propagation | `EventuallyComplete` |
 
 In `MCSemantics.cfg`, `Isolation` can't fail even under the stale-snapshot
@@ -135,7 +135,7 @@ which the other instances don't.
 
 - **Code patches.** The plan lists "a code patch is one event" in A0. The
   draft has separate installation and initialization events, and
-  [task SC](../design/combined-code-events.md) settles the correspondence
+  [task SC](../plan/distributed-transactions-plan.md#model-and-spike-tasks) settles the correspondence
   first. The patch event is added here once SC is settled. Version agreement
   for delayed or retained old values is M3.
 - **Nodes, locks and messages.** A0 commits each transaction in one step.

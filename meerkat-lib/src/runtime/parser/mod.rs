@@ -148,11 +148,13 @@ pub fn parse_repl(input: &str, interner: &mut Interner) -> ReplParseResult {
 /// offset where the attribute begins, so the caller can strip it from the
 /// literal text and treat the following `{expr}` as an event handler rather
 /// than interpolated content. Only names beginning with `on` qualify.
-fn trailing_event_attr(text: &str) -> Option<(String, usize)> {
+fn trailing_event_attr(text: &str) -> Option<(String, usize, Option<char>)> {
     let bytes = text.as_bytes();
     let mut i = bytes.len();
     // optional opening quote right before the `{`
+    let mut quote = None;
     if i > 0 && (bytes[i - 1] == b'"' || bytes[i - 1] == b'\'') {
+        quote = Some(bytes[i - 1] as char);
         i -= 1;
     }
     // require an `=`
@@ -177,7 +179,7 @@ fn trailing_event_attr(text: &str) -> Option<(String, usize)> {
         pb.is_ascii_whitespace() || pb == b'<'
     };
     if boundary_ok && name.len() > 2 && name.starts_with("on") {
-        Some((name.to_string(), i))
+        Some((name.to_string(), i, quote))
     } else {
         None
     }
@@ -196,7 +198,7 @@ pub fn parse_template(
             // #153: detect an event-attribute prefix so the following
             // interpolation becomes a handler, not rendered content.
             let handler_event = trailing_event_attr(&text);
-            if let Some((_, start)) = &handler_event {
+            if let Some((_, start, _)) = &handler_event {
                 text.truncate(*start);
             }
             builder.push_text(std::mem::take(&mut text).as_str());
@@ -232,7 +234,18 @@ pub fn parse_template(
             }
             let expr = parse_expr_fragment(frag.trim(), interner)?;
             match handler_event {
-                Some((event, _)) => builder.push_handler(event, expr),
+                Some((event, _, quote)) => {
+                    // The quotes belong to the handler, so the closing one must
+                    // not end up in the following literal text.
+                    if let Some(quote) = quote {
+                        if chars.next_if(|&(_, c)| c == quote).is_none() {
+                            return Err(format!(
+                                "Parse error: expected closing {quote} after {event} handler in html literal"
+                            ));
+                        }
+                    }
+                    builder.push_handler_with_quote(event, quote, expr);
+                }
                 None => builder.push_expr(expr),
             }
         } else {
@@ -477,6 +490,48 @@ mod tests {
             "onclick= prefix should be stripped from literal text: {}",
             printed
         );
+    }
+
+    /// #393: neither quote of a quoted handler attribute is rendered, and
+    /// formatting the template restores both.
+    #[test]
+    fn test_quoted_event_attr_consumes_both_quotes() {
+        use crate::ast::Value;
+        for (source, markup) in [
+            (
+                "<button onclick=\"{bump}\">go</button>",
+                "<button >go</button>",
+            ),
+            (
+                "<button onclick='{bump}' class=\"wide\">go</button>",
+                "<button  class=\"wide\">go</button>",
+            ),
+        ] {
+            let mut interner = Interner::new();
+            let template = parse_template(source, &mut interner).unwrap();
+            let html = template
+                .render(&[Value::Int { val: 1 }], &interner)
+                .expect("the handler has a value");
+            assert_eq!(html.as_str(), markup);
+
+            let formatted =
+                crate::runtime::update::format_expr(&crate::ast::Expr::Html(template), &interner);
+            assert_eq!(formatted, format!("({source})"));
+        }
+    }
+
+    /// #393: a quoted handler must end with the quote it started with.
+    #[test]
+    fn test_quoted_event_attr_requires_matching_closing_quote() {
+        for source in [
+            "<button onclick=\"{bump}>go</button>",
+            "<button onclick=\"{bump}'>go</button>",
+            "<button onclick='{bump}",
+        ] {
+            let mut interner = Interner::new();
+            let error = parse_template(source, &mut interner).unwrap_err();
+            assert!(error.contains("expected closing"), "unexpected: {error}");
+        }
     }
 
     /// #39: an unterminated interpolation is an error, not a panic.

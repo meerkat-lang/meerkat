@@ -44,7 +44,7 @@ pub const WAIT_DIE_RETRY_BACKOFF_MS: u64 = 2;
 ///
 /// Without it all `MAX_WAIT_DIE_RETRIES` attempts run back to back. A
 /// transaction with no participants awaits nothing on the retry path -- there
-/// is no `send_abort` to make -- so the budget would be spent within
+/// is no abort to send -- so the budget would be spent within
 /// microseconds, before the older holder had any chance to commit, and
 /// ordinary contention would be reported as exhausted retries.
 ///
@@ -658,6 +658,14 @@ pub(crate) fn commit_response(request_id: u64, result: Result<(), String>) -> Me
     MeerkatMessage::CommitResponse {
         request_id,
         success: result.is_ok(),
+        error: result.err(),
+    }
+}
+
+/// The answer to a participant's `Abort`
+pub(crate) fn abort_response(request_id: u64, result: Result<(), String>) -> MeerkatMessage {
+    MeerkatMessage::AbortResponse {
+        request_id,
         error: result.err(),
     }
 }
@@ -2874,12 +2882,23 @@ impl Manager {
                 txn_id,
                 reply_to,
             } => {
-                let work = self.abort_txn(&txn_id);
-                self.send_oneway(
-                    Address::new(reply_to),
-                    MeerkatMessage::AbortResponse { request_id },
-                );
-                work
+                let begun = self.abort_txn(&txn_id);
+                if let Ok(Some((participants, execution))) = begun {
+                    // Kept alive meanwhile, or forwarding that outlasts the
+                    // reply timeout would be answered to nobody
+                    self.start_serving(&reply_to, request_id);
+                    return Some(Work::ForwardAbort {
+                        request_id,
+                        reply_to,
+                        tid: txn_id,
+                        participants,
+                        execution,
+                    });
+                }
+                let response =
+                    abort_response(request_id, begun.map(|_| ()).map_err(|e| e.to_string()));
+                self.send_oneway(Address::new(&reply_to), response);
+                None
             }
             MeerkatMessage::Commit {
                 request_id,
@@ -3390,7 +3409,8 @@ impl Manager {
         Some(Work::Joined { request, execution })
     }
 
-    /// Register a request outside any transaction as being served, for
+    /// Register a request that is not entered in a transaction (a read or
+    /// action outside one, or a forwarded abort) as being served, for
     /// keepalives until `finish_serving` answers it
     pub(crate) fn start_serving(&mut self, reply_to: &str, request_id: u64) {
         self.served.insert((reply_to.to_string(), request_id));
@@ -4173,25 +4193,30 @@ impl Manager {
         Some((participants.into_iter().collect(), entry.enter()))
     }
 
-    /// A peer's `Abort` for `tid`, acknowledged at once (#302 Option A).
-    /// The transaction is marked `Aborted`, its requests' replies and its
-    /// lock waits are no longer awaited, waking their waiters, its local
-    /// locks are released, and its participants not yet
-    /// told are taken for the returned `ForwardAbort`. The entry stays
-    /// `Aborted` until that forwarding and every execution of it have
-    /// finished, so a racing `Commit` is refused rather than answered as for
-    /// an absent one. A repeated abort forwards nothing twice, but still
-    /// forwards to the participants a failed execution left (`fail_txn`). A
-    /// committing transaction keeps its decision and its owner, which
-    /// finishes it; the acknowledgement cannot say so until #54. An absent
-    /// one has nothing left to forward
-    pub(crate) fn abort_txn(&mut self, tid: &TxnId) -> Option<Work> {
-        if !self
-            .txns
-            .get(tid)
-            .is_some_and(|entry| entry.state != TxnState::Committing)
-        {
-            return None;
+    /// A peer's `Abort` for `tid`, applied without waiting for its
+    /// executions. The transaction is marked `Aborted`, its requests'
+    /// replies and its lock waits are no longer awaited, waking their
+    /// waiters, its local locks are released, and its participants not yet
+    /// told are taken, with an execution, for the abort to forward
+    /// (`ManagerHandle::forward_abort`). The entry stays `Aborted` until
+    /// that forwarding and every execution of it have finished, so a racing
+    /// `Commit` is refused rather than answered as for an absent one. A
+    /// repeated abort forwards nothing twice, but still forwards to the
+    /// participants a failed execution left (`fail_txn`). A committing
+    /// transaction keeps its decision and its owner, which finishes it, so
+    /// the abort is refused. An absent one has nothing left to forward
+    pub(crate) fn abort_txn(
+        &mut self,
+        tid: &TxnId,
+    ) -> Result<Option<(Vec<Address>, TxnExecution)>, EvalError> {
+        match self.txns.get(tid) {
+            None => return Ok(None),
+            Some(entry) if entry.state == TxnState::Committing => {
+                return Err(EvalError::RunningTransaction(format!(
+                    "cannot abort {tid:?}: it is committing"
+                )));
+            }
+            Some(_) => {}
         }
         self.doom(tid);
         let entry = self.txns.get_mut(tid).expect("checked above");
@@ -4204,11 +4229,7 @@ impl Manager {
         if idle {
             self.txns.remove(tid);
         }
-        forwarding.map(|execution| Work::ForwardAbort {
-            tid: tid.clone(),
-            participants,
-            execution,
-        })
+        Ok(forwarding.map(|execution| (participants, execution)))
     }
 
     /// Refuse a lock request for `tid` (`TxnEntry::accepts_locks`)

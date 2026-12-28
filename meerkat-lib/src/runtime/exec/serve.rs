@@ -7,7 +7,9 @@ use crate::net::{Address, MeerkatMessage};
 use crate::runtime::ast::{ActionStmt, Value};
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::EvalError;
-use crate::runtime::manager::{action_response, commit_response, TxnRequest, UpdateKey};
+use crate::runtime::manager::{
+    abort_response, action_response, commit_response, TxnRequest, UpdateKey,
+};
 use crate::runtime::txn::{TxnExecution, TxnId, VClock};
 use crate::runtime::update;
 
@@ -47,8 +49,11 @@ pub(crate) enum Work {
         clock: VClock,
         changed: Vec<(Symbol, Symbol)>,
     },
-    /// An abort, already acknowledged, for the participants below
+    /// A participant's abort, its local locks released, for the
+    /// participants below
     ForwardAbort {
+        request_id: u64,
+        reply_to: String,
         tid: TxnId,
         participants: Vec<Address>,
         execution: TxnExecution,
@@ -96,10 +101,16 @@ impl ManagerHandle {
                 self.with(|m| m.send_oneway(Address::new(&reply_to), response));
             }
             Work::ForwardAbort {
+                request_id,
+                reply_to,
                 tid,
                 participants,
                 execution,
-            } => self.forward_abort(&tid, participants, execution).await,
+            } => {
+                let result = self.forward_abort(&tid, participants, execution).await;
+                let response = abort_response(request_id, result.map_err(|e| e.to_string()));
+                self.with(|m| m.finish_serving((reply_to, request_id), response));
+            }
         }
     }
 

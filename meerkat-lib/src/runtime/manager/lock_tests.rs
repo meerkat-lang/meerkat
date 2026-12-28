@@ -73,7 +73,7 @@ async fn an_aborted_waiter_does_not_wait_again() {
         assert!(futures::poll!(writing.as_mut()).is_pending());
         other.with(|m| {
             m.release_all_locks(&holder);
-            assert!(m.abort_txn(&waiter).is_none());
+            assert!(matches!(m.abort_txn(&waiter), Ok(None)));
             m.lock(&next, Want::Write(s, x, false)).unwrap();
         });
         assert!(
@@ -284,7 +284,7 @@ async fn abort_and_shutdown_end_waits() {
         let _executions = enter(m, &[&holder, &aborted, &stopped]);
         m.lock(&holder, Want::Write(s, x, false)).unwrap();
         let mut grant = must_wait(m, &aborted, Want::Read(s, x));
-        assert!(m.abort_txn(&aborted).is_none());
+        assert!(matches!(m.abort_txn(&aborted), Ok(None)));
         assert!(matches!(
             outcome(&mut grant),
             Some(Err(EvalError::RunningTransaction(_)))
@@ -331,7 +331,7 @@ async fn commits_and_aborts_grant_waiters() {
         .await
         .unwrap();
     let (mut grant, _second) = wait_behind(&mut node, &aged(2));
-    node.abort_participant(&holder).await;
+    node.abort_participant(&holder).await.unwrap();
     assert!(granted(&mut grant));
 }
 
@@ -367,7 +367,7 @@ async fn a_waiting_participant_keeps_its_work_and_resumes() {
                             BufferedWrite::Set(Value::Int { val: 5 })
                         );
                     });
-                    other.abort_participant(&younger).await;
+                    other.abort_participant(&younger).await.unwrap();
                 };
                 let run = h.execute_action_participant(s, &action, &[], older);
                 tokio::join!(run, release).0
@@ -426,7 +426,7 @@ async fn a_lock_request_waits_with_its_locks_held() {
                     while !other.with(|m| m.waits_for_lock(&watched)) {
                         tokio::task::yield_now().await;
                     }
-                    other.abort_participant(&younger).await;
+                    other.abort_participant(&younger).await.unwrap();
                 };
                 let request = h.handle_lock_request(older, services);
                 tokio::join!(request, release).0
@@ -470,7 +470,7 @@ async fn service_replacement_waits_for_its_lock() {
                 while !other.with(|m| waiting(m)) {
                     tokio::task::yield_now().await;
                 }
-                other.abort_participant(&younger).await;
+                other.abort_participant(&younger).await.unwrap();
             };
             tokio::join!(h.create_service(s, decls), release).0
         })

@@ -123,6 +123,192 @@ fn fold_operation_matches(op: &Type, acc: &Type, col: &Type) -> bool {
     }
 }
 
+/// Why an `insert` row does not match the table's columns.
+///
+/// Names stay as symbols until the error is shown, so callers with an
+/// interner can print the identifiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertRowReason {
+    MixedNamedAndPositional,
+    UnknownField(Symbol),
+    DuplicateField(Symbol),
+    MissingField(Symbol),
+    PositionalArity {
+        expected: usize,
+        found: usize,
+    },
+    /// A value whose type does not match its column. `position` is set for positional rows.
+    ColumnType {
+        column: Symbol,
+        position: Option<usize>,
+        expected: Box<Type>,
+        found: Box<Type>,
+    },
+    RowType {
+        expected: Box<Type>,
+        found: Box<Type>,
+    },
+}
+
+impl InsertRowReason {
+    /// Render the reason, resolving each symbol with `name`.
+    pub fn render(&self, name: &dyn Fn(Symbol) -> String) -> String {
+        match self {
+            InsertRowReason::MixedNamedAndPositional => {
+                "row mixes named and positional values".to_string()
+            }
+            InsertRowReason::UnknownField(f) => format!("unknown field '{}'", name(*f)),
+            InsertRowReason::DuplicateField(f) => format!("duplicate field '{}'", name(*f)),
+            InsertRowReason::MissingField(f) => format!("missing field '{}'", name(*f)),
+            InsertRowReason::PositionalArity { expected, found } => {
+                format!("expected {} positional values, found {}", expected, found)
+            }
+            InsertRowReason::ColumnType {
+                column,
+                position,
+                expected,
+                found,
+            } => {
+                let at = match position {
+                    Some(p) => format!("column '{}' (position {})", name(*column), p),
+                    None => format!("column '{}'", name(*column)),
+                };
+                format!(
+                    "{}: type mismatch: expected {}, found {}",
+                    at,
+                    type_text(expected, name),
+                    type_text(found, name)
+                )
+            }
+            InsertRowReason::RowType { expected, found } => {
+                format!(
+                    "expected a row of type {}, found {}",
+                    type_text(expected, name),
+                    type_text(found, name)
+                )
+            }
+        }
+    }
+}
+
+/// Render a type as `Type`'s `Display` does, but with record field names
+/// resolved by `name` instead of their symbol numbers.
+fn type_text(ty: &Type, name: &dyn Fn(Symbol) -> String) -> String {
+    match ty {
+        Type::Int => "int".to_string(),
+        Type::String => "string".to_string(),
+        Type::Bool => "bool".to_string(),
+        Type::Unit => "unit".to_string(),
+        Type::Tuple(ts) => {
+            let parts: Vec<String> = ts.iter().map(|t| type_text(t, name)).collect();
+            format!("({})", parts.join(", "))
+        }
+        Type::Record(r) => {
+            let parts: Vec<String> = r
+                .fields()
+                .iter()
+                .map(|(f, t)| format!("{}: {}", name(*f), type_text(t, name)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        Type::Func(param, ret) => match param.as_ref() {
+            Type::Func(..) => format!("({}) -> {}", type_text(param, name), type_text(ret, name)),
+            Type::Unit => format!("() -> {}", type_text(ret, name)),
+            _ => format!("{} -> {}", type_text(param, name), type_text(ret, name)),
+        },
+        Type::List(t) => match t.as_ref() {
+            Type::Func(..) => format!("({}) list", type_text(t, name)),
+            _ => format!("{} list", type_text(t, name)),
+        },
+        Type::UnresolvedService(s) => format!("unresolved_service({})", name(*s)),
+    }
+}
+
+/// Whether a value of type `found` may stand in a column of type `expected`.
+/// An unresolved service type matches any type, as `check_expr` allows.
+fn column_accepts(expected: &Type, found: &Type) -> bool {
+    found == expected
+        || matches!(found, Type::UnresolvedService(_))
+        || matches!(expected, Type::UnresolvedService(_))
+}
+
+/// Attach the table and column to a type mismatch found while checking an insert value.
+/// Other errors pass through unchanged.
+fn insert_column_error(
+    table: Symbol,
+    column: Symbol,
+    position: Option<usize>,
+    err: Error,
+) -> Error {
+    match err {
+        Error::TypeMismatch { expected, found } => Error::InvalidInsertRow {
+            table,
+            reason: InsertRowReason::ColumnType {
+                column,
+                position,
+                expected,
+                found,
+            },
+        },
+        other => other,
+    }
+}
+
+/// Explain why an inferred row type does not fit the table, or `Ok` if it does.
+/// The row is already inferred, so its component types are compared directly.
+fn inferred_row_mismatch(ty: &Type, table: &RecordType) -> Result<(), InsertRowReason> {
+    match ty {
+        Type::Record(r) => {
+            if let Some((n, _)) = r
+                .fields()
+                .iter()
+                .find(|(n, _)| table.field_type(*n).is_none())
+            {
+                return Err(InsertRowReason::UnknownField(*n));
+            }
+            for (column, col_ty) in table.fields() {
+                match r.field_type(*column) {
+                    None => return Err(InsertRowReason::MissingField(*column)),
+                    Some(found) if !column_accepts(col_ty, found) => {
+                        return Err(InsertRowReason::ColumnType {
+                            column: *column,
+                            position: None,
+                            expected: Box::new(col_ty.clone()),
+                            found: Box::new(found.clone()),
+                        })
+                    }
+                    Some(_) => {}
+                }
+            }
+            Ok(())
+        }
+        Type::Tuple(ts) => {
+            let columns = table.fields();
+            if ts.len() != columns.len() {
+                return Err(InsertRowReason::PositionalArity {
+                    expected: columns.len(),
+                    found: ts.len(),
+                });
+            }
+            for (i, (found, (column, col_ty))) in ts.iter().zip(columns).enumerate() {
+                if !column_accepts(col_ty, found) {
+                    return Err(InsertRowReason::ColumnType {
+                        column: *column,
+                        position: Some(i + 1),
+                        expected: Box::new(col_ty.clone()),
+                        found: Box::new(found.clone()),
+                    });
+                }
+            }
+            Ok(())
+        }
+        _ => Err(InsertRowReason::RowType {
+            expected: Box::new(Type::Record(table.clone())),
+            found: Box::new(ty.clone()),
+        }),
+    }
+}
+
 /// Type checking errors in Meerkat
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -140,6 +326,10 @@ pub enum Error {
     CannotInferType,
     DepthLimitExceeded,
     InvalidTupleArity,
+    InvalidInsertRow {
+        table: Symbol,
+        reason: InsertRowReason,
+    },
     NotAFunction,
     RecursiveTypeInference {
         service: Symbol,
@@ -177,6 +367,14 @@ impl std::fmt::Display for Error {
             }
             Error::InvalidTupleArity => {
                 write!(f, "invalid tuple arity.")
+            }
+            Error::InvalidInsertRow { table, reason } => {
+                write!(
+                    f,
+                    "insert into table '{:?}': {}.",
+                    table,
+                    reason.render(&|s| format!("{:?}", s))
+                )
             }
             Error::NotAFunction => {
                 write!(f, "not a function.")
@@ -444,6 +642,181 @@ impl<'a, 'b> Context<'a, 'b> {
         Ok(ty)
     }
 
+    /// Check an `insert` row against the columns of a table, mirroring `row_to_record`.
+    ///
+    /// Named rows must name each column exactly once, positional rows must
+    /// have one value per column (including a single column), and any other
+    /// expression must be a single value for a one-column table or a row of
+    /// the table's columns, in any field order.
+    fn check_insert_row(
+        &mut self,
+        table_name: Symbol,
+        row: &Expr,
+        env: &mut Env<'_, Type>,
+    ) -> Result<(), Error> {
+        let table = self.row_type(table_name, env)?;
+        let insert_err = |reason: InsertRowReason| Error::InvalidInsertRow {
+            table: table_name,
+            reason,
+        };
+        match row {
+            Expr::Tuple { val }
+                if !val.is_empty() && val.iter().all(|e| matches!(e, Expr::KeyVal { .. })) =>
+            {
+                let mut seen = HashSet::new();
+                for e in val {
+                    let Expr::KeyVal { name, value } = e else {
+                        unreachable!()
+                    };
+                    let col_ty = table
+                        .field_type(*name)
+                        .ok_or_else(|| insert_err(InsertRowReason::UnknownField(*name)))?;
+                    if !seen.insert(*name) {
+                        return Err(insert_err(InsertRowReason::DuplicateField(*name)));
+                    }
+                    self.check_insert_column(table_name, *name, None, value, col_ty, env)?;
+                }
+                if let Some((missing, _)) = table.fields().iter().find(|(n, _)| !seen.contains(n)) {
+                    return Err(insert_err(InsertRowReason::MissingField(*missing)));
+                }
+                Ok(())
+            }
+            Expr::Tuple { val } if !val.is_empty() => {
+                if val.iter().any(|e| matches!(e, Expr::KeyVal { .. })) {
+                    return Err(insert_err(InsertRowReason::MixedNamedAndPositional));
+                }
+                let columns = table.fields();
+                if val.len() != columns.len() {
+                    return Err(insert_err(InsertRowReason::PositionalArity {
+                        expected: columns.len(),
+                        found: val.len(),
+                    }));
+                }
+                self.check_positional_row(table_name, columns, val, env)
+            }
+            Expr::Tuple { .. } => {
+                // Empty braces are an empty row, which only a zero-column table takes.
+                let expected = table.fields().len();
+                if expected == 0 {
+                    Ok(())
+                } else {
+                    Err(insert_err(InsertRowReason::PositionalArity {
+                        expected,
+                        found: 0,
+                    }))
+                }
+            }
+            _ => {
+                let columns = table.fields();
+                // A list literal is a positional row, as the runtime accepts it. A one-column
+                // table takes a list through `check_single_column_row` instead.
+                if let Expr::List(elems) = row {
+                    if columns.len() != 1 && elems.len() == columns.len() {
+                        return self.check_positional_row(table_name, columns, elems, env);
+                    }
+                }
+                if let [(column, col_ty)] = columns {
+                    return self
+                        .check_single_column_row(table_name, &table, *column, col_ty, row, env);
+                }
+                let ty = self.infer(row, env, 1)?;
+                inferred_row_mismatch(&ty, &table).map_err(insert_err)
+            }
+        }
+    }
+
+    /// Check positional values against the columns they fill, in order. The
+    /// first mismatch names its table, column and position.
+    fn check_positional_row(
+        &mut self,
+        table_name: Symbol,
+        columns: &[(Symbol, Type)],
+        values: &[Expr],
+        env: &mut Env<'_, Type>,
+    ) -> Result<(), Error> {
+        for (i, (elem, (name, col_ty))) in values.iter().zip(columns).enumerate() {
+            self.check_insert_column(table_name, *name, Some(i + 1), elem, col_ty, env)?;
+        }
+        Ok(())
+    }
+
+    /// Check a row for a one-column table: a single value for the column, a
+    /// one-element list holding such a value, or a row of the table's type.
+    ///
+    /// The row is inferred once. Only forms whose checking depends on the
+    /// expected type (lists, tuples, functions, actions, `if`) are checked
+    /// again against the column, which is the authority for their errors.
+    fn check_single_column_row(
+        &mut self,
+        table_name: Symbol,
+        table: &RecordType,
+        column: Symbol,
+        col_ty: &Type,
+        row: &Expr,
+        env: &mut Env<'_, Type>,
+    ) -> Result<(), Error> {
+        let depth = self.depth;
+        if let Expr::List(elems) = row {
+            if let [elem] = elems.as_slice() {
+                let fits = self.check_expr(elem, col_ty, env).is_ok();
+                self.depth = depth;
+                if fits {
+                    return Ok(());
+                }
+            }
+        }
+        // Forms that check against the expected type are not decided by their inferred type alone.
+        let checked_against_expected = matches!(
+            row,
+            Expr::Tuple { .. }
+                | Expr::List(_)
+                | Expr::Func { .. }
+                | Expr::Action(_)
+                | Expr::If { .. }
+        );
+        match self.infer(row, env, 1) {
+            Ok(ty) if column_accepts(col_ty, &ty) => return Ok(()),
+            Ok(ty @ (Type::Record(_) | Type::Tuple(_))) => {
+                return inferred_row_mismatch(&ty, table).map_err(|reason| {
+                    Error::InvalidInsertRow {
+                        table: table_name,
+                        reason,
+                    }
+                })
+            }
+            Ok(ty) if !checked_against_expected => {
+                return Err(Error::InvalidInsertRow {
+                    table: table_name,
+                    reason: InsertRowReason::ColumnType {
+                        column,
+                        position: None,
+                        expected: Box::new(col_ty.clone()),
+                        found: Box::new(ty),
+                    },
+                })
+            }
+            _ => {}
+        }
+        self.depth = depth;
+        self.check_insert_column(table_name, column, None, row, col_ty, env)
+    }
+
+    /// Check one column's value, naming the table and column when the types differ.
+    fn check_insert_column(
+        &mut self,
+        table_name: Symbol,
+        column: Symbol,
+        position: Option<usize>,
+        value: &Expr,
+        col_ty: &Type,
+        env: &mut Env<'_, Type>,
+    ) -> Result<(), Error> {
+        match self.check_expr(value, col_ty, env) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(insert_column_error(table_name, column, position, e)),
+        }
+    }
+
     /// Row type of a table named in the local environment or the current service.
     fn row_type(&mut self, table_name: Symbol, env: &Env<'_, Type>) -> Result<RecordType, Error> {
         let table_ty = if let Some(ty) = env.find(table_name) {
@@ -574,10 +947,7 @@ impl<'a, 'b> Context<'a, 'b> {
                 self.check_expr(expr, &ty, env)?;
                 Ok(())
             }
-            ActionStmt::Insert { row, .. } => {
-                self.infer(row, env, 1)?;
-                Ok(())
-            }
+            ActionStmt::Insert { row, table_name } => self.check_insert_row(*table_name, row, env),
             ActionStmt::For {
                 var,
                 iterable,

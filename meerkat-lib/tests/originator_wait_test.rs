@@ -70,7 +70,7 @@ async fn test_older_originator_waits_for_a_younger_holder() {
                 }
                 tokio::time::sleep(HELD).await;
                 released.set(Some(Instant::now()));
-                holder.abort_participant(&younger).await;
+                holder.abort_participant(&younger).await.unwrap();
             }
         };
         let stmts = [read];

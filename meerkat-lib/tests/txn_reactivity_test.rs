@@ -127,7 +127,7 @@ async fn test_block_read_and_write_respect_a_participants_write_lock() {
         assert_eq!(state.value, Value::Int { val: 0 });
         assert!(matches!(&state.lock, VarLock::WriteLocked(holder) if holder == &tid));
     });
-    m.abort_participant(&tid).await;
+    m.abort_participant(&tid).await.unwrap();
     m.execute_test_block(s, &blocks[2].1).await.unwrap();
     let x = m.with(|m| m.services[&s].vars[&x].value.clone());
     assert_eq!(x, Value::Int { val: 42 });
@@ -933,7 +933,7 @@ async fn test_participant_read_of_a_def_locks_its_inputs() {
             assert!(m.txns[&tid].txn.locked.contains(&(sid.clone(), member)));
         }
     });
-    m.abort_participant(&tid).await;
+    m.abort_participant(&tid).await.unwrap();
     m.with(|m| {
         for member in [x, b, y] {
             assert!(matches!(
@@ -966,7 +966,7 @@ async fn test_wait_inside_a_recompute_resumes() {
             let mut holder = h.fork();
             let release = async move {
                 tokio::task::yield_now().await;
-                holder.abort_participant(&younger).await;
+                holder.abort_participant(&younger).await.unwrap();
             };
             let (result, ()) =
                 tokio::join!(h.execute_action_participant(s, &check, &[], tid), release);

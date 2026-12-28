@@ -8,13 +8,13 @@ use std::time::Instant;
 
 use crate::error::{Error, Result};
 use crate::net::types::MeerkatMessage;
-use crate::net::{Address, MessageId, NetworkCommand};
+use crate::net::{codec, Address, MessageId, NetworkCommand};
 use crate::runtime::ast::{apply_updates_to_ast, Stmt};
 use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::limits::{
     INDIVIDUAL_IMPORT_TIMEOUT_SECS, MAX_IMPORTED_SERVICES, MAX_IMPORT_RETRIES,
 };
-use crate::runtime::parser;
+use crate::runtime::{parser, Manager};
 
 /// Request tracking info for optimistic retries
 #[derive(Debug)]
@@ -58,7 +58,9 @@ pub struct Imports<'a> {
     interner: &'a mut Interner,
     visited_services: HashSet<Symbol>,
     pending_network: HashMap<MessageId, PendingRequest>,
-    pending_services: HashSet<String>,
+    /// Current wire request ID per service. A retry replaces the previous
+    /// ID, independently of the transport's message ID for send failures.
+    pending_services: HashMap<String, u64>,
     remote_url_map: HashMap<String, String>,
     modules: Vec<ImportedModule>,
     /// Services declared by the root program or local disk modules. This node
@@ -67,7 +69,6 @@ pub struct Imports<'a> {
     /// Services declared by the root program itself. Disk modules start before
     /// it, so a module may not update these.
     root_declares: HashSet<Symbol>,
-    request_counter: u64,
     my_addr: String,
 }
 
@@ -109,10 +110,9 @@ impl<'a> Imports<'a> {
             root_declares: visited_services.clone(),
             visited_services,
             pending_network: HashMap::new(),
-            pending_services: HashSet::new(),
+            pending_services: HashMap::new(),
             remote_url_map,
             modules: Vec::new(),
-            request_counter: 0,
             my_addr: my_addr.to_string(),
         };
 
@@ -176,6 +176,63 @@ impl<'a> Imports<'a> {
         }
     }
 
+    fn request_service(
+        &mut self,
+        service_name: String,
+        target_url: String,
+        retry_count: u8,
+    ) -> ImportCommand {
+        let request_id = Manager::next_request_id();
+        self.pending_services
+            .insert(service_name.clone(), request_id);
+        let cmd = NetworkCommand::SendMessage {
+            addr: Address::new(target_url.as_str()),
+            msg: MeerkatMessage::ServiceCodeRequest {
+                request_id,
+                path: format!("{service_name}.mkt"),
+                reply_to: self.my_addr.clone(),
+            },
+        };
+        (cmd, service_name, target_url, retry_count)
+    }
+
+    fn pending_service(&self, request_id: u64) -> Option<&str> {
+        self.pending_services
+            .iter()
+            .find_map(|(name, &id)| (id == request_id).then_some(name.as_str()))
+    }
+
+    pub(crate) fn on_code_response(
+        &mut self,
+        request_id: u64,
+        path: &str,
+        source: &str,
+        base_dir: &Path,
+    ) -> Result<Vec<ImportCommand>> {
+        // Drop late replies before decoding: even an invalid reply to a
+        // superseded request must not interrupt the current attempt.
+        let Some(expected) = self.pending_service(request_id) else {
+            return Ok(Vec::new());
+        };
+        let service = codec::decode_source_response(path, source)?;
+        if service != expected {
+            log::warn!(
+                "Ignoring import reply for '{service}': request {request_id} expected '{expected}'"
+            );
+            return Ok(Vec::new());
+        }
+        self.on_recv_source(source, &service, base_dir)
+    }
+
+    pub(crate) fn on_code_error(&self, request_id: u64, error: &str) -> Result<()> {
+        if self.pending_service(request_id).is_some() {
+            return Err(Error::Message(format!(
+                "Remote peer returned service error: {error}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Process source code arriving over the network for a service
     ///
     /// Clears the request tracking for `service_name` and then records the
@@ -213,7 +270,7 @@ impl<'a> Imports<'a> {
         };
         let remote_peer = Address::new(url.as_str()).node_address(service_name);
 
-        if !self.pending_services.contains(service_name) {
+        if !self.pending_services.contains_key(service_name) {
             // Log unsolicited response rather than failing, which aids testing
             // and speculative pushes
             println!(
@@ -345,7 +402,7 @@ impl<'a> Imports<'a> {
         };
 
         // If service is no longer pending (already resolved), ignore retry
-        if !self.pending_services.contains(&pending.service_name) {
+        if !self.pending_services.contains_key(&pending.service_name) {
             return Ok(None);
         }
 
@@ -357,21 +414,7 @@ impl<'a> Imports<'a> {
             )));
         }
 
-        self.request_counter = self.request_counter.wrapping_add(1);
-        let req_id = self.request_counter;
-        let path = format!("{}.mkt", pending.service_name);
-        let msg = MeerkatMessage::ServiceCodeRequest {
-            request_id: req_id,
-            path,
-            reply_to: self.my_addr.clone(),
-        };
-        let cmd = NetworkCommand::SendMessage {
-            addr: Address::new(pending.target_url.as_str()),
-            msg,
-        };
-
-        Ok(Some((
-            cmd,
+        Ok(Some(self.request_service(
             pending.service_name,
             pending.target_url,
             new_retry_count,
@@ -386,32 +429,30 @@ impl<'a> Imports<'a> {
     /// Errors:
     ///   `Error`: If retry limit has been exceeded for any request
     pub fn poll_timeouts(&mut self) -> Result<Vec<ImportCommand>> {
+        self.poll_timeouts_at(Instant::now())
+    }
+
+    fn poll_timeouts_at(&mut self, now: Instant) -> Result<Vec<ImportCommand>> {
         let mut to_retry = Vec::new();
-        let mut failed_service = None;
 
         for (msg_id, pending) in &self.pending_network {
-            let elapsed = pending.start_time.elapsed().as_secs();
-            if elapsed >= INDIVIDUAL_IMPORT_TIMEOUT_SECS {
-                let next_retry = pending.retry_count + 1;
-                if next_retry > MAX_IMPORT_RETRIES {
-                    failed_service = Some((pending.service_name.clone(), MAX_IMPORT_RETRIES));
-                    break;
+            // A retry retires the previous request ID. Give slow peers a
+            // longer window each time, or every reply could arrive too late.
+            let timeout = INDIVIDUAL_IMPORT_TIMEOUT_SECS * (1 + u64::from(pending.retry_count));
+            if now.duration_since(pending.start_time).as_secs() >= timeout {
+                if pending.retry_count >= MAX_IMPORT_RETRIES {
+                    return Err(Error::Message(format!(
+                        "Import fetch failed for service '{}' after {} retries: no reply within {timeout}s",
+                        pending.service_name, MAX_IMPORT_RETRIES
+                    )));
                 }
                 to_retry.push(*msg_id);
             }
         }
 
-        let cause = format!("no reply within {}s", INDIVIDUAL_IMPORT_TIMEOUT_SECS);
-        if let Some((svc, max_retries)) = failed_service {
-            return Err(Error::Message(format!(
-                "Import fetch failed for service '{}' after {} retries: {}",
-                svc, max_retries, cause
-            )));
-        }
-
         let mut retry_cmds = Vec::new();
         for msg_id in to_retry {
-            if let Some(cmd) = self.on_send_failure(msg_id, &cause)? {
+            if let Some(cmd) = self.on_send_failure(msg_id, "no reply")? {
                 retry_cmds.push(cmd);
             }
         }
@@ -428,7 +469,7 @@ impl<'a> Imports<'a> {
     }
 
     pub fn get_pending_services(&self) -> Vec<String> {
-        self.pending_services.iter().cloned().collect()
+        self.pending_services.keys().cloned().collect()
     }
 
     /// Consumes the Imports state machine and returns the resolved AST in
@@ -708,20 +749,7 @@ impl<'a> Imports<'a> {
 
         if !self.my_addr.is_empty() {
             if let Some(target_url) = self.remote_url_map.get(&service_name).cloned() {
-                self.pending_services.insert(service_name.clone());
-                self.request_counter = self.request_counter.wrapping_add(1);
-                let req_id = self.request_counter;
-                let path = format!("{}.mkt", service_name);
-                let msg = MeerkatMessage::ServiceCodeRequest {
-                    request_id: req_id,
-                    path,
-                    reply_to: self.my_addr.clone(),
-                };
-                let cmd = NetworkCommand::SendMessage {
-                    addr: Address::new(target_url.as_str()),
-                    msg,
-                };
-                return Ok(vec![(cmd, service_name, target_url, 0)]);
+                return Ok(vec![self.request_service(service_name, target_url, 0)]);
             }
         }
 
@@ -752,5 +780,120 @@ fn collect_update_targets(stmts: &[Stmt], targets: &mut Vec<Symbol>) {
             Stmt::Atomic { updates } => collect_update_targets(updates, targets),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request_id(cmd: &ImportCommand) -> u64 {
+        let NetworkCommand::SendMessage {
+            msg: MeerkatMessage::ServiceCodeRequest { request_id, .. },
+            ..
+        } = &cmd.0
+        else {
+            panic!("expected an import request")
+        };
+        *request_id
+    }
+
+    fn one_pending_import(interner: &mut Interner, retries: u8) -> (Imports<'_>, u64, MessageId) {
+        let ast = parser::parse_string("import A\n", interner).unwrap();
+        let peer = "/ip4/127.0.0.1/tcp/9000";
+        let urls = HashMap::from([("A".into(), peer.into())]);
+        let (mut imports, cmds) = Imports::new(
+            interner,
+            urls,
+            &ast,
+            Path::new(""),
+            "/ip4/127.0.0.1/tcp/8000",
+        )
+        .unwrap();
+        let sent = MessageId(7);
+        imports.register_sent_command(sent, "A".into(), peer.into(), retries);
+        (imports, request_id(&cmds[0]), sent)
+    }
+
+    #[test]
+    fn slow_peer_can_answer_a_retry_after_the_first_attempt_timed_out() {
+        use std::time::Duration;
+
+        let mut interner = Interner::new();
+        let (mut imports, first, sent) = one_pending_import(&mut interner, 0);
+        let start = imports.pending_network[&sent].start_time;
+        let timeout = Duration::from_secs(INDIVIDUAL_IMPORT_TIMEOUT_SECS);
+        let retry = imports
+            .poll_timeouts_at(start + timeout)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let current = request_id(&retry);
+        let (_, service, url, count) = retry;
+        let sent = MessageId(8);
+        imports.register_sent_command(sent, service, url, count);
+
+        // Simulate a round trip just longer than the initial deadline.
+        let start = imports.pending_network[&sent].start_time;
+        let arrival = start + timeout + Duration::from_millis(500);
+        assert!(imports.poll_timeouts_at(arrival).unwrap().is_empty());
+        imports.on_code_error(first, "late").unwrap();
+        imports
+            .on_code_response(current, "A.mkt", "service A {}", Path::new(""))
+            .unwrap();
+        assert!(imports.is_done());
+    }
+
+    #[test]
+    fn final_import_timeout_reports_the_last_response_window() {
+        use std::time::Duration;
+
+        let mut interner = Interner::new();
+        let (mut imports, _, sent) = one_pending_import(&mut interner, MAX_IMPORT_RETRIES);
+        let seconds = INDIVIDUAL_IMPORT_TIMEOUT_SECS * (1 + u64::from(MAX_IMPORT_RETRIES));
+        let deadline = imports.pending_network[&sent].start_time + Duration::from_secs(seconds);
+        assert!(imports
+            .poll_timeouts_at(deadline - Duration::from_millis(1))
+            .unwrap()
+            .is_empty());
+        let err = imports.poll_timeouts_at(deadline).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("no reply within {seconds}s")));
+    }
+
+    #[test]
+    fn only_the_current_import_attempt_can_fail_or_resolve_a_service() {
+        let mut interner = Interner::new();
+        let ast = parser::parse_string("import A\nimport B\n", &mut interner).unwrap();
+        let peer = "/ip4/127.0.0.1/tcp/9000";
+        let urls = HashMap::from([("A".into(), peer.into()), ("B".into(), peer.into())]);
+        let dir = Path::new("");
+        let (mut imports, cmds) =
+            Imports::new(&mut interner, urls, &ast, dir, "/ip4/127.0.0.1/tcp/8000").unwrap();
+        let a = request_id(&cmds[0]);
+        let b = request_id(&cmds[1]);
+        let sent = MessageId(7);
+        imports.register_sent_command(sent, "A".into(), peer.into(), 0);
+        let retry = request_id(&imports.on_send_failure(sent, "timeout").unwrap().unwrap());
+        assert_ne!(a, retry);
+
+        imports.on_code_error(a, "late").unwrap();
+        imports
+            .on_code_response(a, "A.mkt", "service A {}", dir)
+            .unwrap();
+        // A current request for B cannot supply A either.
+        imports
+            .on_code_response(b, "A.mkt", "service A {}", dir)
+            .unwrap();
+        assert_eq!(imports.get_pending_services().len(), 2);
+
+        imports
+            .on_code_response(retry, "A.mkt", "service A {}", dir)
+            .unwrap();
+        assert_eq!(imports.get_pending_services(), ["B"]);
+        imports.on_code_error(retry, "already complete").unwrap();
+        let err = imports.on_code_error(b, "no B").unwrap_err();
+        assert!(err.to_string().contains("no B"));
     }
 }

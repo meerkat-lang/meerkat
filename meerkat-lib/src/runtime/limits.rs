@@ -45,7 +45,7 @@ const _: () = assert!(KEEPALIVE_INTERVAL.as_millis() * 2 < REPLY_TIMEOUT.as_mill
 /// keepalives
 pub const FIRST_VALUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Maximum allowed time in seconds for an individual import attempt
+/// Initial import timeout in seconds. Each retry gets one more interval.
 pub const INDIVIDUAL_IMPORT_TIMEOUT_SECS: u64 = 2;
 
 /// Maximum number of retry attempts for an individual import request

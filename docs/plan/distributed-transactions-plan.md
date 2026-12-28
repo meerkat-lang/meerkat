@@ -38,7 +38,7 @@ shortcut stays deferred unless measurement (S2) justifies it.
 
 ## Current implementation evidence
 
-Checked 2026-12-28 on `main` at `ba35f8e`. Paths are under
+Checked 2026-12-28 on `main`, after #399 merged. Paths are under
 `meerkat-lib/src/`.
 
 | Area | Current behavior | Replaced by |
@@ -66,7 +66,7 @@ The design's open questions, with the point by which each must be settled:
 
 | Question | Answer by | How |
 | --- | --- | --- |
-| 1. What the caller sees after the decision | Decided | Success once the decision is recorded. Faults (an **unknown** reply to `Commit`) are reported through diagnostics that `@test` can see. Shutdown waits for outstanding deliveries, up to a deadline, or reports them. Before durability, "recorded" means in memory |
+| 1. What the caller sees after the decision | Decided | Success once the decision is recorded. Faults (an **unknown** reply to `Commit`) are reported through diagnostics that `@test` can see. Shutdown waits for outstanding deliveries, up to a deadline, and reports any still outstanding. That narrows the window without closing it: an exit with deliveries outstanding loses them, as a coordinator crash would. Before durability, "recorded" means in memory |
 | 2. Glitch freedom when each node releases its locks at its own commit | Before D3 | Model M1b and spike S1 |
 | 3. How long outcome records are kept | Before D2 merges | An in-memory rule, checked by M1. The rejection watermark waits for durability |
 | 4. Which locks final checks take | Before J3 | With the sequential plan's unit B (union locks) and E1 |
@@ -117,10 +117,27 @@ level of detail:
 A refinement mapping takes M1's state to A0's. A transaction's commit point
 is the coordinator's commit decision. A0's per-node stores hold the writes of
 decided transactions, even where a participant hasn't applied them yet: it
-still holds its locks, so no transaction can observe the difference. TLC
-checks that M1 implements A0, and M1's own invariants, on small instances:
-2–3 nodes, 2 vars, one def reading across nodes, 2 transactions, and at most
-one restart.
+still holds its locks, so no transaction can observe the difference.
+
+The mapping can't cover a participant that restarts after voting. Before
+durability, that restart loses the prepared writes and locks, and A0, which
+transcribes the semantics, has no step for the loss. So the two are checked
+apart:
+- **Refinement** is checked on behaviors in which no participant restarts
+  after voting. Restarts before a vote, which end in an abort, stay in.
+- **Fault reporting** is an invariant of M1 alone, checked on every behavior:
+  once a participant that voted yes has lost its state, the transaction
+  can't finish with that participant counted as committed, and the
+  coordinator records a fault diagnostic. So a restart after a vote is
+  never a silent partial commit.
+
+A0 gets no fault step, so its transcription stays the semantics as written.
+Once durability lands, the restart keeps the prepared record, the
+restriction goes away, and refinement covers every behavior.
+
+TLC checks both, and M1's other invariants, on small instances: 2–3 nodes,
+2 vars, one def reading across nodes, 2 transactions, and at most one
+restart.
 
 ### No global order of transactions
 
@@ -149,7 +166,7 @@ order. Each property is defined over A0 and checked on M1:
 
 | Property | Definition | Evidence |
 | --- | --- | --- |
-| Atomicity | For each transaction, every node that owns one of its writes applies all of them, or none does. Every observation sees a cut that contains all of a transaction or none of it. Before durability, lost state after a vote is a reported fault, never a silent partial commit | Refinement of A0 by M1, and a `TCommit`-style invariant |
+| Atomicity | For each transaction, every node that owns one of its writes applies all of them, or none does. Every observation sees a cut that contains all of a transaction or none of it. Before durability, lost state after a vote is a reported fault, never a silent partial commit | Refinement of A0 by M1 on behaviors without a restart after a vote, a `TCommit`-style invariant, and M1's fault-reporting invariant on all behaviors |
 | Isolation | Conflicting transactions (sharing a var, at least one writing it) are ordered by locks, and the conflict graph over committed transactions is acyclic, so they are conflict-serializable. No total order is asserted on transactions that don't conflict. Each transaction's reads come from one cut | An invariant on a history variable: the conflict graph is acyclic |
 | Consistency | A def's transactional read equals its function applied to the inputs in the transaction's cut. With M2: retained code stays well typed against the current bindings | Invariants on A0 |
 | Glitch freedom | Each value a def publishes equals its function applied to the inputs of some cut. This is §7.3's condition that no input lags the merged clock on a shared source. One def's successive values use growing cuts. Different defs may choose cuts that correspond to different orders of unordered transactions | A clock-based invariant on M1b, and the opposite-orders reachability check |
@@ -230,9 +247,9 @@ Independent of the sequential units; it can start now.
 | --- | --- | --- |
 | D0: failure detection | #367 (fail the waiter on `NetworkEvent::SendFailed`) and #336 (RPC deadlines from arrival time). Retries in D5 depend on both | Each issue's own tests. Lands before D5 |
 | D1: incarnations | A node's incarnation changes on every restart, and seeds its request ids (#397). Every reply under a transaction carries it, and so does every report of a participant. The coordinator records each participant's incarnation at first contact, and a node checks the nodes it calls itself. Reconcile with #174 (reply routing) | A restarted node's late replies don't match new requests. A restart between two calls to the same node, within one hop, is detected |
-| D2: explicit states | A Prepared state; Committed and Aborted outcome records, including for an `Abort` of an unknown transaction; work refused under an aborted transaction; a repeated request id answered from its recorded reply; the `Prepare` and decision reply types (done, covered, unknown, refused; yes, no), folding in #178's cleanup. Delivery is still sequential | The state table matches M1. Every row of the design's decision table has a test. `Abort` before the first work request leaves no state (scenario 4, second part) |
+| D2: explicit states | A Prepared state; Committed and Aborted outcome records, including for an `Abort` of an unknown transaction; work refused under an aborted transaction; a repeated request id answered from its recorded reply; the `Prepare` and decision reply types (done, covered, unknown, refused; yes, no), folding in #178's cleanup. Delivery is still sequential. The coordinator doesn't send `Prepare` until D4, so until then an idle Active participant still accepts `Commit` as an implicit yes vote, as it does today. D4 removes that row, and from then on the table refuses `Commit` to an Active participant | The state table matches M1, apart from that interim row. Every row of the design's decision table has a test. `Abort` before the first work request leaves no state (scenario 4, second part) |
 | D3: flat delivery | Replies report the participants below them, with incarnations. Requests carry the coordinator's address. The coordinator delivers to every participant in parallel, replacing `forward_commit`'s tree, so each node releases its locks at its own commit. Addresses the sequential commits in #385 | S1's tests and M1b pass. Diamonds and cycles of participants (#302) get one delivery each. Existing commit-order tests are updated, not deleted |
-| D4: `Prepare` for data transactions | Freeze when the originator's action returns, then one parallel `Prepare` round. A participant still executing votes no, as does one with no state. Read-only participants vote read-only, report their read history, and release at prepare. `V_new` is computed from reported histories | Scenarios 3 (in its data form: A, then B, then A again, with A restarted between), 6 and 7. No change to single-node transactions, which send nothing |
+| D4: `Prepare` for data transactions | Freeze when the originator's action returns, then one parallel `Prepare` round. A participant still executing votes no, as does one with no state. Removes D2's interim implicit vote, so `Commit` to an Active participant is refused. Read-only participants vote read-only, report their read history, and release at prepare. `V_new` is computed from reported histories | Scenarios 3 (in its data form: A, then B, then A again, with A restarted between), 6 and 7. No change to single-node transactions, which send nothing |
 | D5: the decision as an obligation | A pending-decision set on `Manager`, retried with backoff off the call stack. Status queries from Prepared participants and from idle Active ones; a committed reply carries the `Commit` payload. The shutdown contract. The caller-visible outcome from question 1 | #191's item 7 tests in `commit_failure_test.rs` (refuse N `Commit`s then accept; stay down past the deadline; duplicate `Commit`). Scenarios 4 and 5. Closes #191 in its narrowed scope |
 
 Order: D0 and D1 in parallel, then D2, D3, D4, D5. D4 can come before D3 if
@@ -242,15 +259,15 @@ S1 holds D3 up, sending `Prepare` sequentially until D3 lands.
 
 These slices replace unit J of the
 [sequential plan](sequential-code-updates-plan.md). They need the sequential
-plan's B, C (#293), E1, E2 and I; for J4 and J5 also D2, H1, H2 and #295; and
-all of Track D.
+plan's B, C (#293), E1, E2 and I; for J4 and J5 also its D2, H1, H2 and
+#295; and all of Track D.
 
 | Slice | Change | Evidence before merge |
 | --- | --- | --- |
 | J1: structured steps on the wire | Code-update steps travel as the structured steps the checker and runtime consume, replacing `format_update_source` (#286, and unit J's original direction). Stable names rather than interner symbols, so the same form serves storage later. After E2 fixes the step representation | Remote updates carry actions, lambdas, `fold`, tables and `if` operands. Round-trip tests |
 | J2: staged code, evaluated by owners | Staged code becomes a kind of write, beside var writes and table appends. Each owner evaluates its own steps as a participant. Reads from other nodes see staged bindings, types, code and values. Commit applies every kind as a deterministic redo | Visiting owner A, then B, then A again. Other transactions never see staged state. A failed step leaves services usable and releases locks |
 | J3: finalize, freeze, prepare | Final def evaluation (from I) and final checks run in finalization, before any vote, under definition read locks on every node (question 4). Finalized def values get the clock and retained inputs propagation would give them. Replaces committing locally and then forwarding | M2 passes. Scenario 2, and scenario 3 in its code-update form. The `f := g` / `g := f` pair across two nodes is ordered by wait-die. Closes #180 for same-type updates, and #267 across nodes |
-| J4: interface-dependency registration | A node that loads code depending on a remote member registers with its owner (#166), naming members read or written, directly or latently, with expected kind and type. Registration is a transaction taking definition read locks. Owners report registered dependents; dependents finalize and vote. Active remote watches register too (coordinate with #317), and withdrawal shares #108's unsubscribe message. Needs D2 for stored functions | M2's registration race. A stored function and an action that read or write a remote member without subscribing to it are consulted |
+| J4: interface-dependency registration | A node that loads code depending on a remote member registers with its owner (#166), naming members read or written, directly or latently, with expected kind and type. Registration is a transaction taking definition read locks. Owners report registered dependents; dependents finalize and vote. Active remote watches register too (coordinate with #317), and withdrawal shares #108's unsubscribe message. Needs the sequential plan's D2 (the effect system) for stored functions | M2's registration race. A stored function and an action that read or write a remote member without subscribing to it are consulted |
 | J5: cross-node type and kind changes | The sequential plan's H3, on this protocol, with #295's fencing | Scenario 1. #295's scenarios for delayed old values and retained inputs. Completes the paper's code-update claims |
 
 ### Acceptance scenarios
@@ -275,7 +292,7 @@ compute-on-read, glitch freedom) are S1's.
 - **In parallel from the start:**
   - Track D, A0, M1 and S1, with A0 sent to Anrui for review;
   - the sequential plan's B, C and D1, then E1 and E2;
-  - D2's effect-system design;
+  - the sequential plan's D2, the effect-system design;
   - the case-study work (tables T1 and T2, the UI in #271), which doesn't
     depend on this plan.
 - **Before the paper's performance evaluation (S2):** D5, the cost of opening
@@ -288,9 +305,14 @@ compute-on-read, glitch freedom) are S1's.
 
 ## Critical path, checkpoint and risk
 
-Two chains decide the schedule:
+Two chains decide the schedule. Except for the J slices, the units in them
+are the sequential plan's:
 - E1 → E2 → I → J1 → J2 → J3;
-- D2 → H1 → H2 → #295 → J4 → J5.
+- D2 → H1 → #295 → H2 → J4 → J5.
+
+#295 comes before H2, or lands with it, as the sequential plan requires.
+Until #295 concludes, H2 and H3 enable no type or kind change whose values
+reach consumers on other nodes; those cases stay unsupported.
 
 Track D finishes well before J3 needs it, and its slices are the paper's
 evidence for data transactions either way.

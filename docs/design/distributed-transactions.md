@@ -997,8 +997,11 @@ update history it says replay needs comes from the log described here.
    transaction twice. Two things go with it:
    - a fault, such as an **unknown** reply to `Commit`, is reported through
      diagnostics that `@test` can see;
-   - shutdown waits for outstanding deliveries, up to a deadline, or reports
-     them, so a CLI or `@test` run can't exit with one in flight.
+   - shutdown waits for outstanding deliveries, up to a deadline, and
+     reports any still outstanding when it exits. That narrows the window
+     without closing it. Before durability, a coordinator that exits with
+     deliveries outstanding loses them, as a crash would, and participants
+     that haven't received the decision stay Prepared.
 
    Before durability, "recorded" means in memory, so success means the
    transaction commits unless the coordinator crashes, within the scope in

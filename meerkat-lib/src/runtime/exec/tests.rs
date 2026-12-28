@@ -364,7 +364,16 @@ async fn participant_commit_follows_option_a() {
     b.with(|m| {
         assert_eq!(m.txns[&tid].state, TxnState::Committing);
         assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 1 });
+        // Exercise the keepalive without waiting out its timer. It must go
+        // to the origin with its request ID, not the one forwarded to far.
+        assert!(m.maintenance_due().is_some());
+        m.keepalive_waiters();
     });
+    let keepalive = received(&mut origin, |msg| match msg {
+        MeerkatMessage::WaitParked { request_id: 3 } => Some(()),
+        _ => None,
+    });
+    serving(&mut b, keepalive).await;
 
     // While it forwards, another `Commit` (as along a cycle) succeeds at
     // once, and an `Abort` is refused and changes nothing
@@ -395,6 +404,7 @@ async fn participant_commit_follows_option_a() {
     assert_eq!(first, (3, true));
     b.with(|m| {
         assert!(m.txns.is_empty());
+        assert!(m.maintenance_due().is_none());
         assert!(matches!(m.services[&s].vars[&x].lock, VarLock::Unlocked));
         assert_eq!(m.services[&s].vars[&y].value, Value::Int { val: 5 });
     });

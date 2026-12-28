@@ -144,8 +144,11 @@ implementation starts. Milestone 3's is written before J2.
   def publishes, at every node that receives it; each value a transaction
   reads; and the outcome the caller sees (success once the decision is
   recorded, faults through diagnostics `@test` can see).
-- *Failure assumptions:* the coordinator stays alive. It is a server, except
-  that once D6 lands a browser originator may vanish. Participants may
+- *Failure assumptions:* the coordinator is a server and stays alive. Once
+  D6 lands, a browser originator, whose server coordinates its
+  transactions, may vanish at any point. An exit with deliveries still
+  outstanding past the shutdown deadline loses them and is excluded, as a
+  coordinator crash would be (question 1). Participants may
   refuse, be slow or unreachable, or restart: before voting, the transaction
   aborts; after voting, the loss is never reported as a successful delivery.
   Messages may be lost, duplicated or reordered. Nothing is durable.
@@ -176,6 +179,8 @@ intended order of transactions, and that isolation is stated over conflicts.
   node send nothing and are unchanged.
 
 **Evidence,** by strength:
+- *Review:* Anrui's review of A0's transcription (`docs/model/Semantics.tla`
+  and its README), the link between the models and the semantics.
 - *Argument:* with strict two-phase locking, the coordinator's decision can
   serve as the commit point. Until a participant applies the decision it
   holds its locks, so no other transaction can tell whether the writes have
@@ -185,12 +190,19 @@ intended order of transactions, and that isolation is stated over conflicts.
   - M1 refines A0 on behaviors without a restart after a vote, and its
     safety property holds on every behavior;
   - the conflict graph stays acyclic in the three-transaction configuration;
-  - glitch freedom holds on M1b, and the opposite-orders state is reachable;
+  - glitch freedom holds on M1b, and the opposite-orders state is reachable
+    on A0 and on M1b;
+  - on M1c, the coordinator's abort on silence and the originator's request
+    for the decision never both take effect;
   - the progress properties hold on M1 and M1c under fairness.
 - *Adversarial tests:* the design's scenarios 3–7; lost decision and status
   messages followed by restored connectivity; a browser disappearing at each
   stage; #191's item 7 tests; S1's tests; diamonds and cycles of
-  participants (#302).
+  participants (#302); D5's shutdown at its deadline, with outstanding
+  deliveries reported, and an **unknown** reply to `Commit` that a `@test`
+  block observes as a fault; and D6's `test_browser.py` case, in which a
+  click whose transaction writes server state commits, and closing the page
+  mid-transaction leaves the server usable.
 - *Conformance:* trace validation of decision delivery and status recovery,
   on in-process multi-node tests.
 - *Not provided:* checks beyond bounded instances (O1 is optional);
@@ -202,13 +214,17 @@ transfer and `mid_view` shapes from #191 or the todo case study. S2's
 measurements, after #385 is fixed: execution, `Prepare` and `Commit` times;
 loopback and emulated wide-area round trips; scaling with contention and
 with participants; propagation with and without the glitch-freedom check.
+A comparison point such as DREAM belongs to the paper's evaluation and
+isn't required for completion.
 
 **Stopping statement.** As in "Feature milestones", item 1.
 
-**To settle before implementation:**
-- the status-query interval, D6's silence deadline and the shutdown
-  deadline;
-- the form of fault diagnostics that `@test` sees.
+**To settle before implementation,** none of which blocks starting D0, D1,
+A0 or M1:
+- how long outcome records are kept (question 3), before D2 merges;
+- the status-query interval and the shutdown deadline, before D5;
+- the form of fault diagnostics that `@test` sees, before D5;
+- D6's silence deadline, before D6.
 
 ### Milestone 2: sequential code updates on one node
 
@@ -222,19 +238,28 @@ with participants; propagation with and without the glitch-freedom check.
   applying an update checks the condition when the update starts: no
   network layer, and no remote services. The check doesn't depend on
   the flags, so it also catches a mode that connects for another reason.
+  The node runs one update at a time, and each update's steps run
+  sequentially.
 - *Accepted updates:* update blocks, and `atomic` blocks of sequential
-  updates, with expression initializers; reads that see earlier steps in
-  source order; def replacement; final def evaluation (from I); atomic
-  publication. Every member keeps its kind, its value type and its
-  latent-effect bounds (task IB).
+  updates, with expression initializers. Steps declare new vars and defs, or
+  redeclare existing ones: a var takes its new initializer's value, and a
+  def is replaced. Reads see earlier steps in source order. Defs get a final
+  evaluation (from I), and the update is published atomically. Other
+  statements in `atomic` blocks, such as `let`, assignments, `insert` and
+  new services, are unit K and outside this milestone. Every member keeps
+  its kind, its value type and its latent-effect bounds (task IB).
 - *Excluded, and how:*
   - Updates outside IB's subset, rejected before any initializer runs.
   - Table declarations in updates, reported as unsupported until T2.
-  - Before I, updates that read a def needing staged code or recomputation,
-    which E2 refuses as unsupported before any initializer runs.
+  - An interim restriction until I lands, gone at completion: updates that
+    read a def needing staged code or recomputation, which E2 refuses as
+    unsupported before any initializer runs.
   - Updates on a node outside the isolated configuration. While milestone 3
-    is under way they keep main's behavior, outside the claim. If work stops
-    at milestone 2, they are rejected before any initializer runs.
+    is under way they keep main's behavior, outside the claim. Only if the
+    checkpoint when milestone 1 completes ("Critical path, checkpoints and
+    risk") decides to stop at milestone 2 is the isolation check built:
+    such updates are then rejected before any initializer runs, and the
+    check and its tests become part of completion.
 
   Every rejection leaves state and services unchanged.
 - *Observations:* member values and def values after each update; values
@@ -245,13 +270,15 @@ with participants; propagation with and without the glitch-freedom check.
 
 **Semantics.** Patches (§5); `atomic` blocks as sequential composition
 (§3.3.4); version agreement (§5.1, Definition 12, and §6); and the combined
-code and value event, whose correspondence with the draft is task SC.
+code and value event, whose correspondence with the draft is task SC. The
+claims are the "Staged observations", "Combined events" and "Version
+agreement" rows of "The properties", restricted to one node.
 
 **Implementation.**
 - *Enabled:* the sequential plan's A, B, C, D1, X, E1, E2, F, task 12 and I;
   task IB; V1's local part.
 - *Enforced:* IB's restrictions; E2's refusals until I; table steps until
-  T2; the isolation check, if work stops here.
+  T2; the isolation check, only if the checkpoint stops work here.
 
 **Evidence,** by strength:
 - *Arguments:* SC's correspondence between combined events and the draft;
@@ -261,22 +288,27 @@ code and value event, whose correspondence with the draft is task SC.
   x; var x = 2;` gives `y == 1`); repeated declarations; reads of earlier
   steps; rollback leaving services usable; IB's tests; V1's local tests (a
   same-type replacement with retained inputs and unchanged clocks, and an
-  unchanged producer combined with an updated one).
+  unchanged producer combined with an updated one); a table declaration in
+  an update reported as unsupported, leaving state unchanged; and, if it is
+  built, the isolation check rejecting an update on a node with a network
+  layer or a remote service.
 - *Not provided:* a model of update execution itself. On one node it is
   sequential, so tests and SC's argument carry it; models start with
   milestone 3's M2.
 
 **Evaluation.** A live update to a running single-node application, such as
-the todo case study: replace a def and add a var whose initializer reads
-existing state. Measure the time to check and apply an update as it grows,
-and the cost of a rolled-back update.
+the todo case study's services run from the REPL (`-f ... --interactive`,
+without `--server`, `--watch` or `-i`) or in a `TestNode` with no network:
+replace a def and add a var whose initializer reads existing state. The
+browser UI needs `--server`, so it waits for milestone 3. Measure the time
+to check and apply an update as it grows, and the cost of a rolled-back
+update.
 
 **Stopping statement.** As in "Feature milestones", item 2.
 
-**To settle before implementation:**
-- whether IB's action analysis lands with E2 or before it;
-- where the isolation check lives (at the start of applying an update, in
-  `try_apply`, is the natural place).
+**To settle before implementation:** nothing further. IB lands with E2
+(Task IB). If the checkpoint stops work at milestone 2, the isolation check
+goes where an update starts to apply, in `try_apply`.
 
 ## Current implementation evidence
 

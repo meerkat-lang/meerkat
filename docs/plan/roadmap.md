@@ -5,6 +5,9 @@
    - Key theorems include type soundness, atomicity for transactions and code updates, and glitch freedom for data propagation
  - Implementation: consistent with the theory, no bugs that affect major consistency / semantic claims, robust enough to support the application case studies and performance evaluation.
    - Implementation may extend the theory in various ways, such as tables
+   - Atomicity, isolation, consistency and glitch freedom are claimed for executions in which no participant restarts after voting, as M1's refinement is checked ("Faults and progress")
+   - Safety is enforced
+   - Progress, under appropriate assumptions
  - Performance evaluation: answer research questions about the implementation.  These might include:
    - Is our implementation reasonably efficient compared to related applications?  DREAM is a possible comparison point.
    - What is the cost imposed by our consistency rules for (A) transactional updates and (B) glitch-free propagation?

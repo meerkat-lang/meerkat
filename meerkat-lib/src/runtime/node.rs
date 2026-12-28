@@ -101,6 +101,16 @@ impl StaticError {
             StaticError::Types(tt::check::Error::NotAFunction) => {
                 "type check error: not a function.".to_string()
             }
+            StaticError::Types(tt::check::Error::AssignToDef { service, member }) => format!(
+                "type check error: cannot assign to def '{}' in service '{}'.",
+                interner.get(*member),
+                interner.get(*service)
+            ),
+            StaticError::Types(tt::check::Error::AssignToNonMember { service, name }) => format!(
+                "type check error: cannot assign to '{}': it is not a var of service '{}'.",
+                interner.get(*name),
+                interner.get(*service)
+            ),
             // Ends a sentence, as the type checker's cycle text does
             StaticError::Effects(e @ effects::Error::Cycle { .. }) => {
                 format!("type check error: {}.", e.message(interner))

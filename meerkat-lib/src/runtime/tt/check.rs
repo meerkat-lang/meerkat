@@ -335,6 +335,17 @@ pub enum Error {
         service: Symbol,
         member: Symbol,
     },
+    /// An action assigns to a def, whose value only its expression may set (#293)
+    AssignToDef {
+        service: Symbol,
+        member: Symbol,
+    },
+    /// An action assigns to a name that is not a member of its service, such
+    /// as a `let` local: an assignment always writes a member
+    AssignToNonMember {
+        service: Symbol,
+        name: Symbol,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -384,6 +395,20 @@ impl std::fmt::Display for Error {
                     f,
                     "dependency cycle detected at service '{:?}', member '{:?}'.",
                     service, member
+                )
+            }
+            Error::AssignToDef { service, member } => {
+                write!(
+                    f,
+                    "cannot assign to def '{:?}' in service '{:?}'.",
+                    member, service
+                )
+            }
+            Error::AssignToNonMember { service, name } => {
+                write!(
+                    f,
+                    "cannot assign to '{:?}': it is not a var of service '{:?}'.",
+                    name, service
                 )
             }
         }
@@ -933,13 +958,35 @@ impl<'a, 'b> Context<'a, 'b> {
                 Ok(())
             }
             ActionStmt::Assign { name, expr } => {
-                let ty = if let Some(local_ty) = env.find(*name) {
-                    local_ty.clone()
-                } else if let Some(svc) = self.current_service {
-                    self.type_of_member(svc, *name)?
-                } else {
+                // An assignment always writes the service's member, even one
+                // a local shadows (a test block binds members as locals), so
+                // it is checked against the member, not against locals. A
+                // def's value comes from its expression (#293), and a local,
+                // such as one bound by `let`, can't be assigned at all
+                let Some(svc) = self.current_service else {
                     return Err(Error::UnboundVariable(*name));
                 };
+                match self
+                    .find_service_decls(svc)?
+                    .iter()
+                    .find(|d| d.name() == *name)
+                {
+                    Some(Decl::DefDecl { .. }) => {
+                        return Err(Error::AssignToDef {
+                            service: svc,
+                            member: *name,
+                        })
+                    }
+                    Some(Decl::VarDecl { .. } | Decl::TableDecl { .. }) => {}
+                    None if env.find(*name).is_some() => {
+                        return Err(Error::AssignToNonMember {
+                            service: svc,
+                            name: *name,
+                        })
+                    }
+                    None => return Err(Error::UnboundVariable(*name)),
+                }
+                let ty = self.type_of_member(svc, *name)?;
                 self.check_expr(expr, &ty, env)?;
                 Ok(())
             }

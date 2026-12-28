@@ -14,6 +14,9 @@ When this plan is complete:
 - data transactions and code updates commit through one decision layer:
   standard two-phase commit with presumed abort, an explicit `Prepare`, and
   flat delivery that the coordinator retries until every participant answers;
+- a transaction a browser starts is coordinated by its server once it reaches
+  beyond the browser, so closing or reloading the page can't leave server
+  participants waiting for a decision;
 - code updates also finalize and freeze before `Prepare`, and cross-node type
   and kind changes are validated by the owners and by registered dependents;
 - the properties the first paper claims (atomicity, isolation, consistency
@@ -28,6 +31,7 @@ claim. Decided for this plan (2026-12-27):
 - so do cross-node type and kind changes, which puts #166 (registration),
   voting dependents, the effect system (D2 of the sequential plan), H1–H3 and
   #295 on the critical path;
+- so does server coordination of transactions a browser starts (D6);
 - the paper's implementation freeze is targeted for 3–6 months from this
   plan;
 - the formal model is written in TLA+.
@@ -76,7 +80,7 @@ The design's open questions, with the point by which each must be settled:
 
 Flat delivery means each participant releases its locks when it commits,
 because no node forwards the decision any more. So the glitch-freedom check
-(design step 5) gates flat delivery itself (D3). It is not a later
+(design step 6) gates flat delivery itself (D3). It is not a later
 performance slice.
 
 ## Properties, definitions and evidence
@@ -183,6 +187,11 @@ Each gates the slices named:
   vector clocks and the §7.3 check, checks glitch freedom in its cut form when
   each node releases its locks at its own commit, and runs the opposite-orders
   check.
+- **M1c, an originator that can vanish.** Before D6. Separates the
+  originator from the coordinator and lets the originator disappear at any
+  point. Checks that the coordinator's abort on silence and the originator's
+  request for the decision can't both take effect, and that every server
+  participant reaches an outcome.
 - **S1, glitch-freedom tests.** Before D3, alongside M1b. The design's two
   tests, written against the current code:
   - delay one participant's `Commit`, and check that no def publishes a value
@@ -251,9 +260,11 @@ Independent of the sequential units; it can start now.
 | D3: flat delivery | Replies report the participants below them, with incarnations. Requests carry the coordinator's address. The coordinator delivers to every participant in parallel, replacing `forward_commit`'s tree, so each node releases its locks at its own commit. Addresses the sequential commits in #385 | S1's tests and M1b pass. Diamonds and cycles of participants (#302) get one delivery each. Existing commit-order tests are updated, not deleted |
 | D4: `Prepare` for data transactions | Freeze when the originator's action returns, then one parallel `Prepare` round. A participant still executing votes no, as does one with no state. Removes D2's interim implicit vote, so `Commit` to an Active participant is refused. Read-only participants vote read-only, report their read history, and release at prepare. `V_new` is computed from reported histories | Scenarios 3 (in its data form: A, then B, then A again, with A restarted between), 6 and 7. No change to single-node transactions, which send nothing |
 | D5: the decision as an obligation | A pending-decision set on `Manager`, retried with backoff off the call stack. Status queries from Prepared participants and from idle Active ones; a committed reply carries the `Commit` payload. The shutdown contract. The caller-visible outcome from question 1 | #191's item 7 tests in `commit_failure_test.rs` (refuse N `Commit`s then accept; stay down past the deadline; duplicate `Commit`). Scenarios 4 and 5. Closes #191 in its narrowed scope |
+| D6: server coordination for browser transactions | A browser coordinates a transaction while it stays local. Before its first remote request, it registers the transaction with its server (the one it connected to), which becomes the coordinator and holds the decision obligation. The browser still drives execution, votes as a participant for its own writes, and asks the server for the decision. The server aborts an undecided transaction whose originator stays silent past a deadline; an originator still executing keeps it alive. The design's "Requirements on the in-memory design now", item 3 | M1c passes. Tests with a node in the browser's role that disappears before registering (servers hold nothing), while executing (the server aborts at the deadline), after asking for the decision (server participants all commit or all abort, and release their locks), and after voting with local writes (a reported fault; servers unaffected). A `test_browser.py` case: a click whose transaction writes server state commits through the server, and closing the page mid-transaction leaves the server usable |
 
-Order: D0 and D1 in parallel, then D2, D3, D4, D5. D4 can come before D3 if
-S1 holds D3 up, sending `Prepare` sequentially until D3 lands.
+Order: D0 and D1 in parallel, then D2, D3, D4, D5, D6. D4 can come before
+D3 if S1 holds D3 up, sending `Prepare` sequentially until D3 lands. D6 needs
+D3's coordinator address in requests, D4's votes and D5's obligation.
 
 ### Track C: code updates (#180)
 
@@ -314,8 +325,8 @@ are the sequential plan's:
 Until #295 concludes, H2 and H3 enable no type or kind change whose values
 reach consumers on other nodes; those cases stay unsupported.
 
-Track D finishes well before J3 needs it, and its slices are the paper's
-evidence for data transactions either way.
+Track D, D6 included, finishes well before J3 needs it, and its slices are
+the paper's evidence for data transactions either way.
 
 **Checkpoint when D5 merges.** Reassess both chains against the paper's
 freeze. If H1 hasn't started, decide which type and kind changes stay in the
@@ -328,6 +339,7 @@ paper's claims, or move the freeze. Record the decision here.
 - #191 after D5, in its narrowed scope: a participant that restarts after
   voting is detected and reported, and recovering from it waits for
   durability.
+- D6 has no issue yet; open one before it starts.
 - #180, and #267 across nodes, after J3.
 - #166 after J4.
 - Unit J of #390 after J5.

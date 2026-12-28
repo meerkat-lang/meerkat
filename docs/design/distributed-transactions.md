@@ -867,7 +867,7 @@ outside the semantics. Nothing here asks it to change.
 
 **[The roadmap](../plan/roadmap.md).** The first paper claims atomicity for
 transactions and code updates, and requires an implementation with no bugs
-that affect its consistency claims. Steps 1–6 of "Order of work" serve that
+that affect its consistency claims. Steps 1–7 of "Order of work" serve that
 claim: they make the implementation atomic under the failures the semantics
 leaves out. Durability, interposition and browser storage come after the
 paper. The paper's performance evaluation includes the cost of transactional
@@ -1058,15 +1058,20 @@ updates work, and plans the model checking that supports them.
    idle Active participants with the `Commit` payload in a committed reply,
    the shutdown contract, and the caller-visible outcome. Extend
    `commit_failure_test.rs` as #191's item 7 describes.
-5. Release locks at each node's commit, after the glitch-freedom
+5. Server coordination for transactions a browser starts: the browser
+   registers the transaction with its server before the first remote
+   request, and the server aborts an undecided transaction whose originator
+   stays silent past a deadline ("Requirements on the in-memory design now",
+   item 3).
+6. Release locks at each node's commit, after the glitch-freedom
    verification and its tests.
-6. #180 on the shared layer: write-set kinds including staged code, the
+7. #180 on the shared layer: write-set kinds including staged code, the
    finalize, freeze and prepare phases, checks moved into finalization under
    definition read locks, code-update steps evaluated by their owners (unit J
    of #390), interface-dependency registration (#166), and dependents as
    voting participants. Update the "Coordination" section of
    [Design for code updates](code-updates.md) to match.
-7. Later:
+8. Later:
    - durability (log, checkpoint, recovery), and which state it saves;
    - interposition at DVM boundaries;
    - durable browser nodes;
@@ -1127,7 +1132,7 @@ scenarios for delayed old values and retained inputs are required too.
 
 ## Effect on existing issues
 
-- **#191:** the milestone in steps 1–6 of "Order of work" assumes the
+- **#191:** the milestone in steps 1–7 of "Order of work" assumes the
   coordinator stays alive and does not cover a participant that restarts
   after voting, which #191's original scope included. That case needs
   durability, and #191's scope now says so. The design's scope still grows

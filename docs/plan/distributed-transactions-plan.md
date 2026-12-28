@@ -215,11 +215,13 @@ with participants; propagation with and without the glitch-freedom check.
 **Scope.**
 - *Configuration:* an isolated single node, which no other node can read
   from or be read by. On the CLI, that is a run that doesn't serve (no
-  `--server`) and imports no remote service: such a node never listens or
-  dials, so no peer can subscribe to its members, and it reads none of
-  theirs. In tests, it is a `TestNode` with no network. The node applying
-  an update checks the condition when the update starts: no network layer,
-  and no remote services.
+  `--server`), doesn't watch (no `--watch`, which connects to receive
+  change notifications), and imports no remote service: such a node never
+  listens or dials, so no peer can subscribe to its members, and it reads
+  none of theirs. In tests, it is a `TestNode` with no network. The node
+  applying an update checks the condition when the update starts: no
+  network layer, and no remote services. The check doesn't depend on
+  the flags, so it also catches a mode that connects for another reason.
 - *Accepted updates:* update blocks, and `atomic` blocks of sequential
   updates, with expression initializers; reads that see earlier steps in
   source order; def replacement; final def evaluation (from I); atomic

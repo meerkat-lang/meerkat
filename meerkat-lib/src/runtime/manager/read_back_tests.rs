@@ -4390,8 +4390,8 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
 }
 
 /// A send failure for a request's message fails that request at once with
-/// the transport's error. One for another message leaves other requests
-/// waiting (#367)
+/// the transport's error. One for another message, a request's or one no
+/// request awaits, leaves other requests waiting (#367)
 #[tokio::test]
 async fn send_failure_fails_only_the_request_it_carried() {
     let (mut node, _) = test_node("s").await;
@@ -4411,6 +4411,17 @@ async fn send_failure_fails_only_the_request_it_carried() {
             };
             m.pending_replies.insert(request_id, pending);
         }
+    });
+    node.inbox()
+        .send(NetworkEvent::SendFailed {
+            msg_id: MessageId(u64::MAX - 2),
+            error: SendError::ConnectionLost("reset by peer".into()),
+        })
+        .unwrap();
+    drain(&mut node).await;
+    assert!(carried_rx.try_recv().is_err() && other_rx.try_recv().is_err());
+    node.with(|m| {
+        assert!(m.pending_replies.contains_key(&carried) && m.pending_replies.contains_key(&other))
     });
     node.inbox()
         .send(NetworkEvent::SendFailed {
@@ -4456,8 +4467,9 @@ async fn unreachable_owner_fails_fast_with_the_transport_error() {
         started.elapsed()
     );
     assert!(
-        error.to_string().contains("Failed to send request"),
+        error.to_string().contains("Failed to send request")
+            && error.to_string().contains("Outgoing connection failed"),
         "{error}"
     );
-    node.with(|m| assert!(m.pending_replies.is_empty()));
+    node.with(|m| assert!(m.pending_replies.is_empty() && m.txns.is_empty()));
 }

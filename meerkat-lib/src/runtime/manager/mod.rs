@@ -3087,7 +3087,7 @@ impl Manager {
             || EvalError::LocalDispatchFailed(format!("Failed to send request: {error:?}")),
         );
         if self.pending_replies.len() == before {
-            log::debug!("Failed to send message {msg_id:?}: {error:?}");
+            log::warn!("Failed to send message {msg_id:?}, which no request awaits: {error:?}");
         }
     }
 

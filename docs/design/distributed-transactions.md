@@ -494,8 +494,8 @@ decided commit and then forgotten it:
 Node incarnations make that last distinction possible ("Requirements on the
 in-memory design now").
 
-What the caller sees while acknowledgements are outstanding is an open
-question ("Open questions").
+The caller sees success once the decision is recorded, even while
+acknowledgements are outstanding ("Open questions", item 1).
 
 ### Releasing locks at each node's commit
 
@@ -991,15 +991,18 @@ update history it says replay needs comes from the log described here.
 ## Open questions
 
 1. **What the caller sees** after the decision but before every
-   acknowledgement (#191, item 3). Options:
-   - success once the decision is recorded, with outstanding participants
-     reported separately;
-   - an error, as after #189;
-   - success, with shutdown blocking on or reporting outstanding
-     acknowledgements.
+   acknowledgement (#191, item 3). Decided on 2026-12-27: success once the
+   decision is recorded, the standard 2PC answer. After the decision the
+   outcome can't change, and an error would invite a retry that applies the
+   transaction twice. Two things go with it:
+   - a fault, such as an **unknown** reply to `Commit`, is reported through
+     diagnostics that `@test` can see;
+   - shutdown waits for outstanding deliveries, up to a deadline, or reports
+     them, so a CLI or `@test` run can't exit with one in flight.
 
-   With retry and status queries in place, the first is the honest 2PC
-   answer.
+   Before durability, "recorded" means in memory, so success means the
+   transaction commits unless the coordinator crashes, within the scope in
+   "Goals and scope".
 2. **Glitch freedom** when locks are released at each node's commit ("Releasing
    locks at each node's commit"). Whether `forward_commit`'s current rule
    guards anything besides transactional reads.
@@ -1032,6 +1035,10 @@ update history it says replay needs comes from the log described here.
    under the same rule as dependents that didn't vote.
 
 ## Order of work
+
+The [implementation plan](../plan/distributed-transactions-plan.md) breaks
+these steps into reviewable slices, orders them with the sequential code
+updates work, and plans the model checking that supports them.
 
 1. Node incarnations on every reply under a transaction, checked from first
    contact, including seeding request ids (#397).

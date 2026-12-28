@@ -22,7 +22,7 @@ issues and branches before starting a unit.
 | After E2 and F | K (#297: statements other than updates in `atomic` blocks); its table-migration test lands with or after T2 |
 | After task 12 and E2 | I (def steps and def reads during an update: #267 on one node), then H2 (full local type/kind migration execution) |
 | After local migration and the required peer/protocol support | H3 (distributed client validation and Sources evidence) |
-| Designed alongside #28, built after #213 | J (remote participation: #180, and #267 across nodes) |
+| After E2, I and the decision layer of the [distributed transactions plan](distributed-transactions-plan.md) | J (remote participation: #180, and #267 across nodes), planned there as slices J1–J5 |
 
 #265 can close when its agreed availability/ordering evidence passes through
 static checks and real execution, not merely when E lands. Include G if peer
@@ -458,6 +458,9 @@ flight or retained in an input cache from an old version when the update
 commits. Coordinate with J for
 atomic migrations spanning owners. Individual static metadata/checking work
 can land earlier, but remote execution claims require protocol evidence.
+Remote clients are found through interface-dependency registration (#166),
+and they vote on the update: slices J4 and J5 of the
+[distributed transactions plan](distributed-transactions-plan.md).
 
 ### Task 12 (separate workstream)
 
@@ -573,6 +576,15 @@ Migrating table rows with `let old = s.t;`, a re-declaration of `t`, and
 which E2 refuses until T2; land that test with or after T2.
 
 ### J. Remote participation (#180, and #267 across nodes)
+
+**Update, 2026-12-28:** review subject 1 is decided by
+[Distributed transactions](../design/distributed-transactions.md):
+owner-evaluated steps on a transaction layer shared with data transactions,
+with finalization, a freeze and an explicit `Prepare`. The
+[distributed transactions plan](distributed-transactions-plan.md) replaces
+the review subjects below with slices J1–J5, after E2, I and its own
+decision-layer slices. The evidence listed here still applies. The original
+text follows.
 
 Designed with #191 alongside #28, built after #213. #286 (serializing tables,
 `fold`, `map`, actions and lambdas in remote updates) is a

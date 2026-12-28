@@ -3013,9 +3013,19 @@ impl Manager {
     }
 
     /// All RPC kinds share the reply table, including nested requests.
+    ///
+    /// Ids start at the wall clock in nanoseconds, so a restarted node does not
+    /// reuse an id whose late reply may still arrive.
     pub(crate) fn next_request_id() -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        use std::sync::LazyLock;
+        use web_time::{SystemTime, UNIX_EPOCH};
+        static NEXT_ID: LazyLock<AtomicU64> = LazyLock::new(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(1, |elapsed| elapsed.as_nanos() as u64);
+            AtomicU64::new(nanos)
+        });
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     }
 
@@ -4424,6 +4434,20 @@ mod tests {
         state.seed(at(2));
         assert_eq!(state.retained, Some(at(2)));
         assert_eq!(state.pending, VecDeque::from([at(3)]));
+    }
+
+    /// A restarted node starts above the ids its previous process used (#397).
+    /// Without the clock, ids start at 1 and never get near 2020
+    #[test]
+    fn request_ids_start_at_the_clock_and_increase() {
+        const NANOS_AT_2020: u64 = 1_577_836_800_000_000_000;
+        let first = Manager::next_request_id();
+        let second = Manager::next_request_id();
+        assert!(
+            first > NANOS_AT_2020,
+            "{first} is not seeded from the clock"
+        );
+        assert!(second > first);
     }
 
     // #24: cross_service_deps pulls out exactly the (service, member) symbols

@@ -27,7 +27,7 @@ The [draft semantics](../meerkat-semantics.pdf) separates these steps:
 - a var in a patch has a constant right-hand side (T-Var), and a patch has an
   empty read and write footprint (T-Update);
 - an installation event `t` has `p_t ≠ ∅` and `w_t = ∅` (Definition 10), and
-  every version it installs starts uninitialized (`˝`);
+  every version it installs starts uninitialized (`□`);
 - a separate value transaction writes the first value of each new source
   version, and must follow its installation (§6, transition clauses);
 - a new def gets its first value by internal propagation;
@@ -56,7 +56,7 @@ choice.
 behavior the semantics allows, and that every state the implementation
 publishes maps to a well-formed configuration (§6, extended Definition 8).
 The draft also allows behaviors the implementation never produces. A
-consumer in the draft can, for example, observe a new binding still at `˝`.
+consumer in the draft can, for example, observe a new binding still at `□`.
 Those extra behaviors are harmless to the correspondence: the draft's
 theorems hold for every behavior it allows, so they hold for the
 implementation's.
@@ -112,16 +112,47 @@ without evaluating. So two sets play different roles:
   requires). It is the footprint for typing and for Theorem 8, which already
   asks for "common sound read and write bounds".
 
+`R̂_u` must follow staged defs. C-Name synthesizes only the direct read of a
+def, and T-Par closes reads in the initial graph `Δ`, which lacks the edges
+that earlier steps introduce. With `var z = 1`, the step `var b = d + 1` in
+`update s { def d = z; var b = d + 1; }` synthesizes `{d}`, and `{d}*` in `Δ`
+misses `z`. Then `update s { var z = 2; }` passes all three disjointness
+checks against it, yet the two orders leave `b == 2` and `b == 3`. So for each
+var step with synthesized effect `δ`, `R̂_u` includes every committed name in
+`dom(Δ)` reachable backward from `reads(δ)` through the intermediate graph
+`E_{Δ ⊎ Δ_u}`, stopping at staged vars, whose old values aren't read. The
+same holds when a step reads a committed def whose dependency an earlier step
+staged, such as `def g = d + 1` after `def d = z`. With this rule, `z ∈ R̂_u`
+even when the closure is taken in `Δ`.
+
 **Final def evaluation is internal propagation.** Before commit, the
 implementation evaluates every def the update introduces or replaces whose
 binding survives. It publishes the values at commit. In the draft, these are
-internal propagation steps that run immediately after the patch step, one for
-each new def in topological order. Theorem 6's proof gives one enabled step
-for each def: take `H = A_u ∪ H*_f`. History determinacy (Lemma 3, restated
-by Lemma 6) says the value is the one the implementation computed from the
-same inputs. In the distributed case (J3), each node's finalized defs are the
-propagation steps on that node, and the plan already requires that they get
-the clocks and retained inputs propagation would give them. A deferred def
+internal propagation steps that run immediately after the patch step. They
+must cover every incomplete active ancestor of each finalized def, in
+topological order, not only the new defs. Theorem 6's proof steps the first
+incomplete active definition, so an unchanged ancestor whose inputs the
+update changed, or which an earlier transaction left stale, comes first. In
+`update s { var x = 2; def f = g * 10; }` with an unchanged `def g = x + 1`,
+`f` can take no step until `g` has propagated the new `x`. For each def in
+that order, Theorem 6's proof gives one enabled step: take
+`H = A_u ∪ H*_f`. History determinacy (Lemma 3, restated by Lemma 6) says the
+value is the one the implementation computed from the same inputs.
+
+That puts a requirement on the implementation. Every unchanged def that final
+evaluation reads must have its new value published at the same commit as the
+defs that read it. Otherwise a published `f` retains an input from `g` whose
+history contains the update while `g`'s own history doesn't, which breaks
+§6's WF(4) (`K ⊆ A_{g_j}`) and pre-glitch-freedom. On one node, the commit's
+own propagation recomputes such a `g`, provided it runs as part of the commit,
+before anything else observes the state. The sequential design's rule that
+"an unchanged def that nothing reads during the update catches up after
+commit" is consistent with this only for defs that final evaluation doesn't
+read. In the distributed case (J3), each node's finalized defs are the
+propagation steps on that node. The plan requires that they get the clocks
+and retained inputs propagation would give them, and that requirement extends
+to the unchanged ancestors they read, on whichever node those live. A
+deferred def
 gets its first value after commit, as on main. Such a def is new, and its
 inputs depend on this update's changes on another node (the interim case in
 "Atomicity and failure"). That is ordinary later propagation, which matches
@@ -161,15 +192,18 @@ Then come the internal propagation steps for final defs, described under
 "Common ground".
 
 **Histories.** The implementation gives `U` one transaction ID, and the draft
-has two. Map an implementation history `H` at name `f` to the set of draft
-events `{ i_U, n_U | U ∈ H }`, intersected with
-`(Relevant_G @H')(f)`, where `H'` is the mapped set. The two events have
-distinct origins: `Opt(n_U)` is the set of new vars, and it is contained in
-`Opt(i_U) = dom(p_{i_U})`. So a node where `n_U` is relevant also has `i_U`
-relevant, and `i_U ⪯_T n_U` gives the downward closure Definition 11 needs.
-The projection keeps only events relevant at `f`, as the draft's histories
-do. With #297's writes to existing vars, `Opt(n_U)` would grow beyond the
-patch, and the projection still applies.
+has two. Map each implementation ID to its draft events: a value transaction
+to itself, and a code update `U` to `i_U`, together with `n_U` when `U`
+writes a var. An implementation history maps to the union of the images of
+its IDs. The mapping doesn't intersect with relevance. The draft's histories
+may retain IDs from dependencies that later code removed (§5.2), and
+Theorem 5 requires the histories of existing versions to grow by inclusion,
+so dropping such IDs could shrink one. The two events have distinct origins:
+`O(n_U)` is the set of new vars, and it is contained in
+`O(i_U) = dom(p_{i_U})`. A mapped history containing `n_U` also contains
+`i_U`, and `i_U ⪯_T n_U` gives the downward closure Definition 11 needs.
+With #297's writes to existing vars, `O(n_U)` would grow beyond the patch,
+and the mapping still applies.
 
 **Mapped states are well formed.** The implementation's histories are at
 least as large as the draft requires, as checked below. A larger history is
@@ -181,17 +215,22 @@ steps in turn.
 
 **The lost read edges.** In the Client-Transaction rule (§3.3.1), a value
 transaction is causally after the histories of everything it reads. `n_U`
-reads nothing. For a committed read of a member that `U` does not redeclare,
-`n_U` can be given that read too, if the rule's read set may be a sound bound,
-as Theorem 8's "sound read and write bounds" suggest. The member is still
-current after `i_U`, its history hasn't changed since the implementation read
-it, and the edge is the same. A committed read of a member that `U` redeclares
-has no counterpart. After `i_U`, the draft's current version is the new one,
-still `˝`. The old version, which the implementation read, is not available to
-`n_U`. So in Alternative A, writes that the old version incorporated are not
-causal predecessors of `n_U`.
+reads nothing. Consider a committed read of a member `f` whose read cone `U`
+doesn't change: `U` redeclares neither `f` nor any of its ancestors. `n_U`
+can be given that read too, if the rule's read set may be a sound bound, as
+Theorem 8's "sound read and write bounds" suggest. After `i_U`, `f` and its
+ancestors select the same versions, and `H*_f` is what it was when the
+implementation read `f`. The edge should be to `H*_f`, not `A_f`, for the
+reason given under Alternative B, item 4. A committed read whose read cone
+`U` changes has no counterpart. If `U` redeclares `f`, the draft's current
+version after `i_U` is the new one, still `□`. If `U` redeclares an ancestor,
+as when a step reads an unchanged `def d = x + 1` and a later step redeclares
+`x`, then `H*_d` after `i_U` contains `i_U`, and `x@T` is `□`. The old cone,
+which the implementation read, is not available to `n_U`. So in Alternative
+A, writes that the old cone incorporated are not causal predecessors of
+`n_U`.
 
-In most cases the draft still forces those writes into consumers' histories,
+Sometimes the draft still forces those writes into consumers' histories,
 through another route. Take `var x = x + 1`, with an earlier write `t_x` to
 the old `x`. A consumer `d` of `x` that incorporates `n_U` also has `i_U`
 relevant, so `i_U` is forced into its history. Its history therefore selects
@@ -209,6 +248,12 @@ state, and the correspondence holds. But the draft promises less than the
 implementation does about migration reads, which is the main reason for
 expression initializers.
 
+The route also fails without a kind change. In `var before = x; var x = 2;`,
+suppose a transaction `t_w` wrote both `x` and `z`, and `def d = before + z`.
+`before`'s history holds only `i_U` and `n_U`, and `t_w` is relevant at `d`
+through `z`, but `t_w ⋠_T n_U`. So the draft allows `d` to combine `before`,
+whose value came from `t_w`'s `x`, with a `z` older than `t_w`.
+
 **Commutation.** Theorem 8 assumes fixed initializers. With expression
 initializers it needs one more premise, and it then follows from the theorem
 as stated. For a code update, put `C_i` = the declared names,
@@ -218,6 +263,9 @@ with these sets.
 
 *Corollary.* With these footprints, the conclusion of Theorem 8 holds for
 code updates whose initializers are expressions.
+
+`R̂_u` follows staged defs as described under "Common ground", so taking the
+closure in the initial graph loses nothing.
 
 *Argument.* The other operation modifies no name in `R_i*`, which contains
 every committed member `U`'s evaluation can read. So the committed values and
@@ -249,35 +297,56 @@ patch `p_t`, initializing writes `w_t` and a read set. The changes:
 
 1. **T-Var takes an expression.** It checks `e` and synthesizes its effect
    `δ`, which covers both branches of a conditional (C-If). T-Update then
-   returns `⟨Δ_u, R, ∅⟩`, where `R` is the static bound on committed reads
-   (`R̂_u` above), rather than `⟨Δ_u, ∅, ∅⟩`. The judgment
-   already has the slot. Which environment checks `e` (the preceding view, or
-   `Δ ⊎ Δ_u`) is the existing open question on intermediate checking
-   environments. This change doesn't settle it.
-2. **Definition 10.** Drop "code installations have `w_t = ∅`". Require that
-   `dom(w_t)` consists of versions `p_t` installs, until #297 allows writes to
-   existing vars.
-3. **The installation clause (§6).** The step takes the update's ordered
+   returns `⟨Δ_u, R, ∅⟩` rather than `⟨Δ_u, ∅, ∅⟩`, where `R` is the static
+   bound on committed reads (`R̂_u` above), following staged defs through
+   `E_{Δ ⊎ Δ_u}` as described there. The judgment already has the slot.
+   Each step checks in `Δ ⊎ Δ_u`, the view the earlier steps leave. The
+   existing open question is that this environment may not be well formed
+   (`¬(Δ ⊎ Δ_u ↓)`) while retained code is temporarily incompatible, before
+   a later step repairs it, whereas §2.2 assumes well-formed environments.
+   This change doesn't settle it.
+2. **An installed var holds its value.** `p_t` installs each var version
+   with `code(u) = v_x`, the value evaluation computed, as Alternative A's
+   step 1 does. The expression is part of checking the update, not of the
+   installed declaration. So §1.1's requirement that a var's code is a value,
+   Definition 8(1)'s `Δ_G; ∅ ⊢ code(f) : type(f) ⇒ ∅`, and §6 WF(1)'s check of
+   the active declarations in `Δ@T` hold unchanged. Keeping `e` would break
+   them: `var x = x + 1` doesn't check with effect `∅`, and
+   `var saved = x + 1; var x = "hi";` doesn't check in the final environment.
+3. **Definition 10.** Drop "code installations have `w_t = ∅`". When
+   `p_t ≠ ∅`, require `dom(w_t) = ran(p_t) ∩ Var_G`: the event writes every
+   source version it installs and nothing else, until #297 allows writes to
+   existing vars. Value transactions keep `p_t = ∅` and write existing
+   active sources.
+4. **The installation clause (§6).** The step takes the update's ordered
    steps as input, not only the collapsed patch. It checks typing and
    acyclicity as before. It evaluates the steps in source order against the
-   committed state, with the earlier steps' staged declarations and values laid
-   over it, and only then forms the collapsed patch `p_t` and the final writes
-   `w_t`. Then it adds one fresh event. That event is ordered after the earlier
-   installations of each name it changes, as now. Following Client-Transaction,
-   it is also ordered after `A_f` for each actual committed read `f` in `R_u`,
-   including old versions of names it redeclares and reads by steps that don't
-   survive. New source versions start concrete, each holding the value written
-   by `w_t`, with history `H*_x` computed in the extended log, as for any
-   source write. New def versions start at `˝`, as now. Evaluation is a premise
-   of the step, so failure means no step.
-4. **Consequences.** Definition 11 needs no change: `K@H` already makes `t`
+   committed state, with the earlier steps' staged declarations and values
+   laid over it, and only then forms the collapsed patch `p_t` and the final
+   writes `w_t`. Then it adds one fresh event. That event is ordered after
+   the earlier installations of each name it changes, as now. Following
+   Client-Transaction, it is also ordered after `H*_f`, computed in the log
+   and graph before the step, for each actual committed read `f` in `R_u`,
+   including old versions of names it redeclares and reads by steps that
+   don't survive. `H*_f` is the history of the value read, since §3.3.1's
+   observation is the committed snapshot. `A_f` would not do: if an earlier
+   update `U_0` replaced a def `d` that hasn't propagated yet, `A_d` lacks
+   `U_0`, so a read of `d` would add no edge from `U_0`, and a consumer of
+   both `d` and this update's writes could combine the writes with `d`'s old
+   value. For a concrete source, `H*_f ⊆ A_f` already holds (§6, WF(3)), so
+   the choice matters only for defs. Question 5 asks whether data
+   transactions need the same. New source versions start concrete, each
+   holding the value written by `w_t`, with history `H*_x` computed in the
+   extended log, as for any source write. New def versions start at `□`, as
+   now. Evaluation is a premise of the step, so failure means no step.
+5. **Consequences.** Definition 11 needs no change: `⊥@H` already makes `t`
    mandatory at each source it writes, and an event that installs only defs is
    still not mandatory. In Definition 12, the remark that a new source's
    literal "does not agree until an initializing value transaction has written
    that version" no longer arises, because the installing event writes it.
    Theorem 6's premise that each active source version "is initial or has a
    committed write" becomes an invariant.
-5. **Theorem 8.** Use the footprints from Alternative A's corollary:
+6. **Theorem 8.** Use the footprints from Alternative A's corollary:
    `R_i = R̂_u`, `W_i = ∅` and `M_i = C_i`. Drop "by separate writes". The
    proof idea is unchanged: the other operation doesn't touch `R_i*`, so the
    initializers compute the same values in both orders.
@@ -286,9 +355,11 @@ patch `p_t`, initializing writes `w_t` and a read set. The changes:
 is A's pair `i_U; n_U` given one ID. The added edges go only into a fresh
 event, so they add no predecessor to an old event, and Theorem 5's log
 condition still holds. When `t` is created, the histories that contain it
-are the new sources' `H*_x`. The local check forces a predecessor into those
-histories only if it is relevant there, and the old writes an initializer
-read are not relevant at a var. Later propagation steps enforce the local
+are the new sources' `H*_x`, computed in the extended log. Each is every
+event relevant at `x`, so it already contains every causal predecessor of `t`
+that is relevant there, including old writes to `x` that `var x = x + 1`
+read, and the local checks hold. Predecessors that originate elsewhere
+aren't relevant at `x`. Later propagation steps enforce the local
 checks as before, and Theorem 6's step with `H = A_u ∪ H*_f` already
 includes every relevant event. So Theorems 5–7 should carry over by merging
 the installation and source-commit cases. Anrui should confirm this.
@@ -299,13 +370,15 @@ the installation and source-commit cases. Anrui should confirm this.
   directly.
 - In the kind-change example, the read edge from `t_x` to `t` is in `⪯_T`.
   The local check at the new def then forces `t_x` into any history that
-  contains `t`. So the draft's causal consistency covers migration reads as
-  the implementation does.
-- `˝` remains only for defs awaiting propagation. No new source is ever
+  contains `t`. In `var before = x; var x = 2;`, `t_w ⪯_T t`, so `d` can't
+  combine `before` with a `z` older than `t_w`. So the draft's causal
+  consistency covers migration reads as the implementation does.
+- `□` remains only for defs awaiting propagation. No new source is ever
   uninitialized.
 
 **What B costs.** Edits to Definition 10, the §6 installation clause, T-Var
-and T-Update, and the statements of Theorems 6 and 8. It also needs Anrui's
+and T-Update (with the rule for `R̂_u`), the installed code of vars, and the
+statements of Theorems 6 and 8. It also needs Anrui's
 review of the merged preservation argument.
 
 ## Examples
@@ -317,8 +390,8 @@ outcome is the same under A and B.
 |---|---|
 | `var y = x` against `var x = 2`, from `x == 1` | Both: not independent. `R = {x}` meets `M = {x}`, so the corollary's premise fails, and the locks order them |
 | `var x = x + 1` | A: `n_U` writes the computed value. The old writes reach consumers through `H*_x`. B: one event that reads the old `x` |
-| `var before = x; var x = 2;` | Both: `before` gets the old value. Its history holds only events that originate at `before`, as for any var |
-| `var x0 = x; def x = x0 + y;` | A: correct, but the draft allows a history at the new def without `t_x`. B: `t_x` is forced in. The case also needs H3 and version agreement (M3) |
+| `var before = x; var x = 2;` | Both: `before` gets the old value. A: if `t_w` wrote both `x` and `z`, the draft allows `def d = before + z` to combine `before`, derived from `t_w`, with a `z` older than `t_w`. B: `t_w ⪯_T t`, and `t_w` is relevant at `d` through `z`, so it is forced into `d`'s history |
+| `var x0 = x; def x = x0 + y;` | A: correct, but the draft allows a history at the new def without `t_x`. B: `t_x` is forced in. The case also needs H2 and version agreement (M3) |
 | `def r = 10 / x; var x = 2;` from `x == 0` | Both: `r` is evaluated only at the end, as propagation after the step, giving `r == 5` |
 | `def r = 10 / x; var x = 0;` | Both: final evaluation fails, the update aborts, and there is no step |
 | `atomic { update s { var x = x + 1; } update s { var x = x * 2; } }` | Both: one patch whose final `x` is `(x + 1) * 2`. `R = {x}`. The intermediate version is never installed |
@@ -368,4 +441,14 @@ which the plan's "Combined events" definition already states.
 3. Do Theorems 5–7 carry over under B by merging the installation and
    source-commit cases, as sketched above?
 4. Is evaluating final defs before commit correctly modeled as internal
-   propagation steps immediately after the patch step?
+   propagation steps immediately after the patch step, covering every
+   incomplete active ancestor of each finalized def in topological order?
+   That requires the implementation to publish, at the same commit, the
+   unchanged defs that final evaluation reads.
+5. §3.3.1's Client-Transaction orders a transaction after `A_f` for each
+   name it reads, while its observation is the committed snapshot
+   `V_f(Relevant_G(f))`. For a def that hasn't caught up, `A_f` is smaller
+   than `H*_f`. If `t_1` writes `x`, a stale `def d = x` hasn't propagated
+   it, and `t` reads `d` and writes `y`, then `t_1 ⋠_T t`, so a consumer of
+   `y` and `x` can combine `t`'s write with the `x` from before `t_1`.
+   Should the rule order after `H*_f`, as B does for code updates?

@@ -9,7 +9,8 @@ use super::graphs::{
 };
 use super::interpreter::{eval_now, EvalError, Snapshot, WAIT_DIE_DISPLAY_PREFIX};
 use crate::net::{
-    codec, Address, LockGroup, MeerkatMessage, NetworkActor, NetworkEvent, ServiceNetId,
+    codec, Address, LockGroup, MeerkatMessage, MessageId, NetworkActor, NetworkEvent, SendError,
+    ServiceNetId,
 };
 use crate::runtime::interner::{Interner, Symbol};
 use crate::runtime::limits::{
@@ -135,10 +136,12 @@ impl ReplyWait {
 }
 
 /// A request's mailbox in `Manager::pending_replies`, with the transaction
-/// whose abort fails it
+/// whose abort fails it and the network message that carried it, whose send
+/// failure fails it (#367)
 pub struct Pending {
     tid: Option<TxnId>,
     mailbox: mpsc::UnboundedSender<Result<MeerkatMessage, EvalError>>,
+    msg_id: Option<MessageId>,
 }
 
 /// How `Manager::begin_read` continues a read
@@ -2819,8 +2822,15 @@ impl Manager {
     /// that may wait. Replies, deliveries, source requests, the decided or
     /// unknown commits, and aborts are handled here
     pub(crate) fn dispatch(&mut self, event: NetworkEvent) -> Option<Work> {
-        let NetworkEvent::MessageReceived { msg, peer } = event else {
-            return None;
+        let (msg, peer) = match event {
+            NetworkEvent::MessageReceived { msg, peer } => (msg, peer),
+            NetworkEvent::SendFailed { msg_id, error } => {
+                self.fail_send(msg_id, &error);
+                return None;
+            }
+            NetworkEvent::PeerConnected { .. } | NetworkEvent::PeerDisconnected { .. } => {
+                return None
+            }
         };
         if self.shutdown_deadline.is_some() && self.refused_while_shutting_down(&msg) {
             return None;
@@ -3027,17 +3037,21 @@ impl Manager {
         self.pending_replies
             .retain(|_, pending| !pending.mailbox.is_closed());
         let (tx, mailbox) = mpsc::unbounded_channel();
-        if let Err(e) = net.send_message(addr.clone(), msg) {
-            log::warn!("Failed to dispatch request to {}: {}", addr.0, e);
-            return Err(EvalError::LocalDispatchFailed(e));
-        }
+        let msg_id = match net.send_message(addr.clone(), msg) {
+            Ok(msg_id) => msg_id,
+            Err(e) => {
+                log::warn!("Failed to dispatch request to {}: {}", addr.0, e);
+                return Err(EvalError::LocalDispatchFailed(e));
+            }
+        };
         let tid = tid.cloned();
         let pending = Pending {
             tid: tid.clone(),
             mailbox: tx,
+            msg_id: Some(msg_id),
         };
-        // Nothing is dispatched before this returns, so the reply cannot
-        // precede it. The terminal reply removes it; a keepalive leaves it
+        // Nothing is dispatched before this returns, so neither the reply nor
+        // a send failure can precede it. The terminal reply removes it; a keepalive leaves it
         // (#307)
         self.pending_replies.insert(request_id, pending);
         Ok(ReplyWait {
@@ -3060,6 +3074,21 @@ impl Manager {
             let _ = pending.mailbox.send(Err(error()));
             false
         });
+    }
+
+    /// The network couldn't deliver message `msg_id`. A request it carried
+    /// fails at once with the transport's error, rather than waiting out
+    /// `REPLY_TIMEOUT` (#367). Other messages, such as replies and
+    /// deliveries, have no waiter
+    fn fail_send(&mut self, msg_id: MessageId, error: &SendError) {
+        let before = self.pending_replies.len();
+        self.fail_replies(
+            |pending| pending.msg_id == Some(msg_id),
+            || EvalError::LocalDispatchFailed(format!("Failed to send request: {error:?}")),
+        );
+        if self.pending_replies.len() == before {
+            log::debug!("Failed to send message {msg_id:?}: {error:?}");
+        }
     }
 
     /// The network closed: no reply can arrive any more

@@ -24,6 +24,16 @@ issues and branches before starting a unit.
 | After local migration and the required peer/protocol support | H3 (distributed client validation and Sources evidence) |
 | After E2, I and the decision layer of the [distributed transactions plan](distributed-transactions-plan.md) | J (remote participation: #180, and #267 across nodes), planned there as slices J1–J5 |
 
+**Paper milestones (2026-12-28).** The
+[distributed transactions plan](distributed-transactions-plan.md) groups
+these units into feature milestones for the first paper. Milestone 2
+(sequential code updates on one node, committed) is A, B, C, D1, X, E1, E2,
+F, task 12 and I, with E2's migration restriction kept. Milestone 4
+(interface-changing updates on one node) is D2, H1 and H2, and milestone 5
+adds H3 and G; both are stretch goals. D2's effect-system investigation
+starts as soon as E1 lands, because its report decides whether milestone 4
+joins the paper's target. T and K are application support, outside the milestones.
+
 #265 can close when its agreed availability/ordering evidence passes through
 static checks and real execution, not merely when E lands. Include G if peer
 imports are in that scope, and record remaining #267 limitations. #267 closes

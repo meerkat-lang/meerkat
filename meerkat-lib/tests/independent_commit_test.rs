@@ -3,8 +3,9 @@
 //! each participant directly (flat delivery, slice D3 of
 //! `docs/plan/distributed-transactions-plan.md`). These are the two checks
 //! of spike S1, from "Releasing locks at each node's commit" in
-//! `docs/design/distributed-transactions.md`, with each order of the two
-//! commits.
+//! `docs/design/distributed-transactions.md`. The propagation checks cover
+//! both commit orders; the transactional-read checks commit `mid` first
+//! while delaying `rc`.
 //!
 //! The setup is #191's: one transaction writes `mid.mv` and `rc.cv`, and
 //! `def mid_view = mv + rc.gc` reads both. `mid` commits its half with no
@@ -256,15 +257,6 @@ async fn serve_until_installed(m: &mut TestNode, value: i32) -> bool {
     tokio::time::timeout(LIMIT, installed).await.is_ok()
 }
 
-/// The newest value of `rc.gc` delivered to `mid_view`, incorporated or not
-fn newest_gc(m: &mut TestNode) -> Option<Value> {
-    let [rc, gc, mid, mid_view] = m.syms(["rc", "gc", "mid", "mid_view"]);
-    m.with(|m| {
-        let input = m.services[&mid].dep_cache.get(&mid_view)?.get(&(rc, gc))?;
-        Some(input.newest()?.0.clone())
-    })
-}
-
 /// A node running `CODE` with `rc` at the stand-in, subscribed to `rc.gc`,
 /// logging the values its defs install
 async fn mid_node(rc_addr: &Address) -> TestNode {
@@ -348,8 +340,8 @@ async fn a_def_never_combines_the_local_commit_with_the_remote_old_value() {
 async fn a_def_never_combines_the_remote_commit_with_the_local_old_value() {
     let (mut rc_net, rc_addr) = listening().await;
     let mut m = mid_node(&rc_addr).await;
+    let [rc_svc, gc, mid, mid_view] = m.syms(["rc", "gc", "mid", "mid_view"]);
     let rc = Rc::new(old_writer());
-    let eleven = Some(Value::Int { val: 11 });
 
     tokio::select! {
         biased;
@@ -358,11 +350,13 @@ async fn a_def_never_combines_the_remote_commit_with_the_local_old_value() {
             assert!(subscribed, "before the transaction, mid_view is 0 + 1: {:?}", installs(&mut m));
 
             rc.commit();
-            let delivered = async {
-                while newest_gc(&mut m) != eleven {
-                    let _ = tokio::time::timeout(Duration::from_millis(1), m.wait_until(|_| false)).await;
-                }
-            };
+            // The newest delivered input, whether pending or incorporated.
+            let delivered = m.wait_until(|m| {
+                m.services[&mid].dep_cache.get(&mid_view)
+                    .and_then(|inputs| inputs.get(&(rc_svc, gc)))
+                    .and_then(|input| input.newest())
+                    .is_some_and(|(value, _, _)| value == &Value::Int { val: 11 })
+            });
             assert!(
                 tokio::time::timeout(LIMIT, delivered).await.is_ok(),
                 "rc's commit reaches mid before mid's own"

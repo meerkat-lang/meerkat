@@ -622,8 +622,9 @@ pub struct Manager {
     /// of its inputs is appended, in order, as (service, def, value): what
     /// propagation sends its listeners, and the values of batches a later
     /// batch replaces before they are sent, so a test can check each one
-    /// without sampling. Values a service's creation or a code update
-    /// installs are not logged. `None`, the default, records nothing
+    /// without sampling. Direct initial installs during service creation and
+    /// direct var writes are not logged. Def recomputations triggered by code
+    /// updates are logged. `None`, the default, records nothing
     pub def_installs: Option<Vec<(Symbol, Symbol, Value)>>,
     /// Installed declarations and imports, excluding executable program statements
     unified_ast: Vec<Stmt>,

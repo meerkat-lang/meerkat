@@ -327,9 +327,10 @@ Each gates the slices named:
   `DepState` fix becomes slice D3a.
 
   Both checks pass on current code, with the participants' commits in either
-  order (`meerkat-lib/tests/independent_commit_test.rs`). A subscriber
-  records every value `mid` publishes: `mid_view` keeps its old value until
-  the other participant's input arrives with the transaction's clock. A later
+  order (`meerkat-lib/tests/independent_commit_test.rs`). The tests check
+  every value `mid_view` installs, from a log `mid` writes as it installs
+  them (`Manager::def_installs`). `mid_view` keeps its old value until the other
+  participant's input arrives with the transaction's clock. A later
   read sends a locked lookup to the delayed participant. Under wait-die, an
   older reader waits for that participant's commit, and a younger one dies on
   each attempt, never committing a value from the cache. So no D3a is

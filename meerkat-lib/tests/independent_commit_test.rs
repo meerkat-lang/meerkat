@@ -21,8 +21,10 @@
 //! - at the commit, it pushes `gc = 11` with the transaction's clock to its
 //!   subscribers and answers the held reads.
 //!
-//! A recorder subscribes to `mid.mid_view` as a remote listener does, so it
-//! receives every value `mid` publishes, in order.
+//! `mid` logs every value its defs install (`Manager::def_installs`), so a
+//! test checks each value `mid_view` takes, including those of batches a
+//! later batch replaced before propagation sent them. The log is written as
+//! `mid` installs, so once it shows a value, every earlier one is there.
 
 use meerkat_lib::net::ast::NetValue;
 use meerkat_lib::net::{
@@ -47,9 +49,6 @@ const CODE: &str = "
         pub def mid_view = mv + rc.gc;
     }
 ";
-
-/// How long a test watches for a value that must not appear
-const WATCH: Duration = Duration::from_millis(500);
 
 /// How long a test waits for a value that must appear
 const LIMIT: Duration = Duration::from_secs(10);
@@ -227,72 +226,62 @@ async fn serve_rc(net: &mut NetworkActor, rc: &Rc) {
     }
 }
 
-/// Subscribe to `mid.mid_view` at `mid_addr` and append each value `mid`
-/// publishes to `seen`. Runs forever.
-async fn record(
-    net: &mut NetworkActor,
-    own: &Address,
-    mid_addr: &Address,
-    seen: &RefCell<Vec<i32>>,
-) {
-    let subscribe = MeerkatMessage::RequestUpdates {
-        request_id: 1,
-        service: "mid".into(),
-        member: "mid_view".into(),
-        listener_service: "recorder".into(),
-        listener_def: "view".into(),
-        reply_to: own.0.clone(),
-    };
-    reply(net, &mid_addr.0, subscribe).await;
-    loop {
-        match net.event_rx.try_recv() {
-            Ok(NetworkEvent::MessageReceived {
-                msg:
-                    MeerkatMessage::Update {
-                        member,
-                        value: NetValue::Int { val },
-                        ..
-                    },
-                ..
-            }) if member == "mid_view" => seen.borrow_mut().push(val),
-            Ok(_) => {}
-            Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
-        }
-    }
+/// The values `mid_view` has installed, in order, without repeats
+fn installs(m: &mut TestNode) -> Vec<i32> {
+    let [mid, mid_view] = m.syms(["mid", "mid_view"]);
+    let mut values: Vec<i32> = m.with(|m| {
+        let installs = m.def_installs.as_ref().expect("mid_node turns the log on");
+        installs
+            .iter()
+            .filter(|(svc, def, _)| (*svc, *def) == (mid, mid_view))
+            .map(|(_, _, value)| match value {
+                Value::Int { val } => *val,
+                other => panic!("mid_view is an int, not {other:?}"),
+            })
+            .collect()
+    });
+    values.dedup();
+    values
 }
 
-/// Serve `m` until the recorder has seen `value` or `limit` passes. Returns
-/// whether it has.
-async fn serve_until_seen(
-    m: &mut TestNode,
-    seen: &RefCell<Vec<i32>>,
-    value: i32,
-    limit: Duration,
-) -> bool {
-    let reached = m.wait_until(|_| seen.borrow().contains(&value));
-    tokio::time::timeout(limit, reached).await.is_ok()
+/// Serve `m` until `mid_view` has installed `value`, or `LIMIT` passes.
+/// Returns whether it has
+async fn serve_until_installed(m: &mut TestNode, value: i32) -> bool {
+    let [mid, mid_view] = m.syms(["mid", "mid_view"]);
+    let wanted = (mid, mid_view, Value::Int { val: value });
+    let installed = m.wait_until(|m| {
+        let installs = m.def_installs.as_ref().expect("mid_node turns the log on");
+        installs.contains(&wanted)
+    });
+    tokio::time::timeout(LIMIT, installed).await.is_ok()
 }
 
-/// Serve `m` for `limit`, so that whatever it would publish is published
-async fn serve_for(m: &mut TestNode, limit: Duration) {
-    let _ = tokio::time::timeout(limit, m.wait_until(|_| false)).await;
+/// The newest value of `rc.gc` delivered to `mid_view`, incorporated or not
+fn newest_gc(m: &mut TestNode) -> Option<Value> {
+    let [rc, gc, mid, mid_view] = m.syms(["rc", "gc", "mid", "mid_view"]);
+    m.with(|m| {
+        let input = m.services[&mid].dep_cache.get(&mid_view)?.get(&(rc, gc))?;
+        Some(input.newest()?.0.clone())
+    })
 }
 
 /// A node running `CODE` with `rc` at the stand-in, subscribed to `rc.gc`,
-/// and its address
-async fn mid_node(rc_addr: &Address) -> (TestNode, Address) {
-    let (mut m, addr) = TestNode::listening(CODE).await;
+/// logging the values its defs install
+async fn mid_node(rc_addr: &Address) -> TestNode {
+    let (mut m, _) = TestNode::listening(CODE).await;
     m.import("rc", rc_addr);
     let [rc, mid, gc, mid_view] = m.syms(["rc", "mid", "gc", "mid_view"]);
     m.with(|m| {
+        m.def_installs = Some(Vec::new());
         let mid_id = m.services[&mid].id.clone();
         m.subscribe_remote(rc, gc, mid_id, mid_view);
     });
-    (m, addr)
+    m
 }
 
 /// Commit `mid`'s half of the transaction `tid`: `mv = 1`, stamped with the
-/// transaction's one clock, which also bumps `rc.cv`
+/// transaction's one clock, which also bumps `rc.cv`. Propagation runs within
+/// the commit, so whatever it installs is logged when this returns
 async fn commit_mid_half(m: &mut TestNode, tid: &TxnId) {
     let [rc, mid, mv, cv] = m.syms(["rc", "mid", "mv", "cv"]);
     m.with(|m| {
@@ -328,33 +317,28 @@ fn out(m: &mut TestNode) -> Value {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_def_never_combines_one_participants_commit_with_anothers_old_value() {
     let (mut rc_net, rc_addr) = listening().await;
-    let (mut rec_net, rec_addr) = listening().await;
-    let (mut m, mid_addr) = mid_node(&rc_addr).await;
+    let mut m = mid_node(&rc_addr).await;
     let rc = Rc::new(old_writer());
-    let seen = RefCell::new(Vec::new());
 
     tokio::select! {
         biased;
         _ = async {
-            let subscribed = serve_until_seen(&mut m, &seen, 1, LIMIT).await;
-            assert!(subscribed, "before the transaction, mid_view is 0 + 1: {seen:?}");
+            let subscribed = serve_until_installed(&mut m, 1).await;
+            assert!(subscribed, "before the transaction, mid_view is 0 + 1: {:?}", installs(&mut m));
 
             commit_mid_half(&mut m, &old_writer()).await;
-            // rc's commit is delayed. No value of mid_view can be awaited
-            // here, so serve mid for a while.
-            serve_for(&mut m, WATCH).await;
+            assert_eq!(
+                installs(&mut m),
+                [1],
+                "while rc's commit is delayed, mid_view must not be 1 + 1, mid's write with rc's old value"
+            );
 
             rc.commit();
-            let caught_up = serve_until_seen(&mut m, &seen, 12, LIMIT).await;
-            assert!(caught_up, "after both commits, mid_view is 1 + 11: {seen:?}");
-            assert_eq!(
-                *seen.borrow(),
-                [1, 12],
-                "mid_view must never be 1 + 1, mid's write with rc's old value"
-            );
+            let caught_up = serve_until_installed(&mut m, 12).await;
+            assert!(caught_up, "after both commits, mid_view is 1 + 11: {:?}", installs(&mut m));
+            assert_eq!(installs(&mut m), [1, 12], "mid_view goes from before to after");
         } => {}
         _ = serve_rc(&mut rc_net, &rc) => unreachable!("the stand-in runs forever"),
-        _ = record(&mut rec_net, &rec_addr, &mid_addr, &seen) => unreachable!("the recorder runs forever"),
     }
 }
 
@@ -363,32 +347,36 @@ async fn a_def_never_combines_one_participants_commit_with_anothers_old_value() 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_def_never_combines_the_remote_commit_with_the_local_old_value() {
     let (mut rc_net, rc_addr) = listening().await;
-    let (mut rec_net, rec_addr) = listening().await;
-    let (mut m, mid_addr) = mid_node(&rc_addr).await;
+    let mut m = mid_node(&rc_addr).await;
     let rc = Rc::new(old_writer());
-    let seen = RefCell::new(Vec::new());
+    let eleven = Some(Value::Int { val: 11 });
 
     tokio::select! {
         biased;
         _ = async {
-            let subscribed = serve_until_seen(&mut m, &seen, 1, LIMIT).await;
-            assert!(subscribed, "before the transaction, mid_view is 0 + 1: {seen:?}");
+            let subscribed = serve_until_installed(&mut m, 1).await;
+            assert!(subscribed, "before the transaction, mid_view is 0 + 1: {:?}", installs(&mut m));
 
             rc.commit();
-            // mid's commit is delayed, so gc = 11 must wait for it
-            serve_for(&mut m, WATCH).await;
+            let delivered = async {
+                while newest_gc(&mut m) != eleven {
+                    let _ = tokio::time::timeout(Duration::from_millis(1), m.wait_until(|_| false)).await;
+                }
+            };
+            assert!(
+                tokio::time::timeout(LIMIT, delivered).await.is_ok(),
+                "rc's commit reaches mid before mid's own"
+            );
+            assert_eq!(
+                installs(&mut m),
+                [1],
+                "with mid's commit delayed, mid_view must not be 0 + 11, rc's write with mid's old value"
+            );
 
             commit_mid_half(&mut m, &old_writer()).await;
-            let caught_up = serve_until_seen(&mut m, &seen, 12, LIMIT).await;
-            assert!(caught_up, "after both commits, mid_view is 1 + 11: {seen:?}");
-            assert_eq!(
-                *seen.borrow(),
-                [1, 12],
-                "mid_view must never be 0 + 11, rc's write with mid's old value"
-            );
+            assert_eq!(installs(&mut m), [1, 12], "mid's commit releases rc's pending write");
         } => {}
         _ = serve_rc(&mut rc_net, &rc) => unreachable!("the stand-in runs forever"),
-        _ = record(&mut rec_net, &rec_addr, &mid_addr, &seen) => unreachable!("the recorder runs forever"),
     }
 }
 
@@ -399,18 +387,16 @@ async fn a_def_never_combines_the_remote_commit_with_the_local_old_value() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_reader_waits_for_the_delayed_participant() {
     let (mut rc_net, rc_addr) = listening().await;
-    let (mut rec_net, rec_addr) = listening().await;
-    let (mut m, mid_addr) = mid_node(&rc_addr).await;
+    let mut m = mid_node(&rc_addr).await;
     let mid = m.sym("mid");
     let read = read_mid_view(&mut m);
     let rc = Rc::new(young_writer());
-    let seen = RefCell::new(Vec::new());
 
     tokio::select! {
         biased;
         _ = async {
-            let subscribed = serve_until_seen(&mut m, &seen, 1, LIMIT).await;
-            assert!(subscribed, "before the transaction, mid_view is 0 + 1: {seen:?}");
+            let subscribed = serve_until_installed(&mut m, 1).await;
+            assert!(subscribed, "before the transaction, mid_view is 0 + 1: {:?}", installs(&mut m));
             commit_mid_half(&mut m, &young_writer()).await;
 
             let finished = Cell::new(false);
@@ -436,7 +422,6 @@ async fn an_older_reader_waits_for_the_delayed_participant() {
             assert_eq!(out(&mut m), Value::Int { val: 12 }, "out = mv + rc.gc, after both commits");
         } => {}
         _ = serve_rc(&mut rc_net, &rc) => unreachable!("the stand-in runs forever"),
-        _ = record(&mut rec_net, &rec_addr, &mid_addr, &seen) => unreachable!("the recorder runs forever"),
     }
 }
 
@@ -447,18 +432,16 @@ async fn an_older_reader_waits_for_the_delayed_participant() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_younger_reader_dies_rather_than_read_the_cached_value() {
     let (mut rc_net, rc_addr) = listening().await;
-    let (mut rec_net, rec_addr) = listening().await;
-    let (mut m, mid_addr) = mid_node(&rc_addr).await;
+    let mut m = mid_node(&rc_addr).await;
     let mid = m.sym("mid");
     let read = read_mid_view(&mut m);
     let rc = Rc::new(old_writer());
-    let seen = RefCell::new(Vec::new());
 
     tokio::select! {
         biased;
         _ = async {
-            let subscribed = serve_until_seen(&mut m, &seen, 1, LIMIT).await;
-            assert!(subscribed, "before the transaction, mid_view is 0 + 1: {seen:?}");
+            let subscribed = serve_until_installed(&mut m, 1).await;
+            assert!(subscribed, "before the transaction, mid_view is 0 + 1: {:?}", installs(&mut m));
             commit_mid_half(&mut m, &old_writer()).await;
 
             let result = m.execute_action(mid, &read).await;
@@ -470,13 +453,12 @@ async fn a_younger_reader_dies_rather_than_read_the_cached_value() {
             assert_eq!(out(&mut m), Value::Int { val: 0 }, "no attempt commits a mixed out");
 
             rc.commit();
-            let caught_up = serve_until_seen(&mut m, &seen, 12, LIMIT).await;
-            assert!(caught_up, "after both commits, mid_view is 1 + 11: {seen:?}");
+            let caught_up = serve_until_installed(&mut m, 12).await;
+            assert!(caught_up, "after both commits, mid_view is 1 + 11: {:?}", installs(&mut m));
             let result = m.execute_action(mid, &read).await;
             assert!(result.is_ok(), "the read commits once rc has: {result:?}");
             assert_eq!(out(&mut m), Value::Int { val: 12 }, "out = mv + rc.gc, after both commits");
         } => {}
         _ = serve_rc(&mut rc_net, &rc) => unreachable!("the stand-in runs forever"),
-        _ = record(&mut rec_net, &rec_addr, &mid_addr, &seen) => unreachable!("the recorder runs forever"),
     }
 }

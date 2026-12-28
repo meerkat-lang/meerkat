@@ -325,6 +325,13 @@ Each gates the slices named:
 
   Use `mid_view` from #191. Either flat delivery is safe as it stands, or a
   `DepState` fix becomes slice D3a.
+
+  Both checks pass on current code
+  (`meerkat-lib/tests/independent_commit_test.rs`). `mid_view` stays at its old value until the delayed participant's input
+  arrives with the transaction's clock. A later read sends a locked lookup
+  and waits for that participant's commit. So no D3a is planned. The tests
+  stand in for the delayed participant with a network peer, so D3 should
+  rerun them with real nodes once flat delivery exists.
 - **SC, combined code and value events** (milestone 2). Owner: Jonathan
   Aldrich, consulting Anrui. The sequential design leaves open how its
   combined install-and-initialize commits correspond to the draft's separate

@@ -192,23 +192,33 @@ Then come the internal propagation steps for final defs, described under
 "Common ground".
 
 **Histories.** The implementation gives `U` one transaction ID, and the
-draft has two. Map an ID to draft events when it enters a history at name
-`f`: a value transaction to itself, and a code update `U` to whichever of
-`i_U` and `n_U` are relevant at `f` at that point (`n_U` exists only when
-`U` writes a var). Once in a history, an event stays, even if later code
-makes it irrelevant there. The draft's histories may retain IDs from
-dependencies that later code removed (§5.2), and Theorem 5 requires the
-histories of existing versions to grow by inclusion. Expanding at entry,
-rather than intersecting the whole mapped history with the current
-relevance, keeps both properties. The mapped histories are ones §6's
-propagation rule can produce, since it adds only events that originate at
-`f` or arrive with projected inputs, and they only grow. If `U` declares
-`var x = 1` and an unrelated `def d = y`, the history at the new `d` gets
-`i_U` but not `n_U`. The two events have distinct origins: `O(n_U)` is the
-set of new vars, and it is contained in `O(i_U) = dom(p_{i_U})`. So wherever
-`n_U` is relevant, `i_U` is too, and `i_U ⪯_T n_U` gives the downward
-closure Definition 11 needs. With #297's writes to existing vars, `O(n_U)`
-would grow beyond the patch, and the mapping still applies.
+draft has two. Map histories step by step. Each time a history at name `f`
+grows, its mapped history gains, for every ID in the new history, that ID's
+draft events relevant at `f` under the new selection: a value transaction
+itself, and for a code update `U` whichever of `i_U` and `n_U` are relevant
+there (`n_U` exists only when `U` writes a var). Events already in the
+mapped history stay, even if later code makes them irrelevant there.
+
+This covers both ways code changes relevance. When later code removes a
+dependency, the events stay: the draft's histories may retain IDs from
+removed dependencies (§5.2), and Theorem 5 requires the histories of
+existing versions to grow by inclusion. When later code adds a dependency,
+an ID already present gains the events that became relevant. Start with
+`var z = 0; def y = z`. `U` installs `var x = 1` and `def d = y`, and the
+history at the new `d` gets `i_U` but not `n_U`. Then `V` replaces `y` with
+`def y = x`. When `d` next propagates, its history gains `i_V` and, for the
+`U` already in it, `n_U`, which arrives with the projected input from `x`
+through `y`. Without `n_U`, the history `{i_U, i_V}` would select the new
+`x` without its initializing write, and Definition 12 couldn't justify `x`'s
+value or `d`'s. The mapped histories are therefore ones §6's propagation
+rule can produce, since it adds only events that originate at `f` or arrive
+with projected inputs, and they only grow.
+
+The two events have distinct origins: `O(n_U)` is the set of new vars, and
+it is contained in `O(i_U) = dom(p_{i_U})`. So wherever `n_U` is relevant,
+`i_U` is too, and `i_U ⪯_T n_U` gives the downward closure Definition 11
+needs. With #297's writes to existing vars, `O(n_U)` would grow beyond the
+patch, and the mapping still applies.
 
 **Mapped states are well formed.** The implementation's histories are at
 least as large as the draft requires, as checked below. A larger history is

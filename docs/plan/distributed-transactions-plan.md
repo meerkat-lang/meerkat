@@ -68,8 +68,8 @@ does. They are numbered to keep them apart from the sequential plan's units
 | Milestone | Feature boundary | Slices and units | Evidence |
 | --- | --- | --- | --- |
 | **1. Distributed data transactions with fixed code** (committed) | Scalar vars, defs and actions across nodes; transactional reads and glitch-free propagation. No code update runs during the covered executions. Includes transactions a browser starts (D6), reviewed as a separate slice | D0–D6 | A0, M1, M1b, M1c; the fixed-program properties; safety and conditional progress for D5 and D6; S1; trace validation of decision delivery and status recovery; S2's transaction and propagation costs |
-| **2. Sequential code updates on one node** (committed) | Expression initializers, staged reads, def replacement, final evaluation and atomic publication, initially in an explicitly isolated single-node configuration. Member kinds, value types and latent-effect bounds are preserved, and updates outside that subset are rejected before publication (task IB) | The sequential plan's A, B, C, D1, X, E1, E2, F, task 12 and I; task IB | SC (combined code and value events, initializer footprints); source order, reads that see earlier steps, final validation and rollback; version agreement for local consumers (M3); the sequential plan's regression matrix |
-| **3. Distributed updates that preserve interfaces** (committed) | Milestone 2's updates spanning owners, including A, then B, then A again. Every member keeps its interface: kind, value type, latent effects and write capabilities | J1–J3, task IB, and #295 for remote consumers | M2; the code-update extensions of the properties; version agreement across propagation (M3); trace validation of finalization; S2's cost of distributed updates |
+| **2. Sequential code updates on one node** (committed) | Expression initializers, staged reads, def replacement, final evaluation and atomic publication, initially in an explicitly isolated single-node configuration. Member kinds, value types and latent-effect bounds are preserved, and updates outside that subset are rejected before publication (task IB) | The sequential plan's A, B, C, D1, X, E1, E2, F, task 12 and I; task IB; V1's local part | SC (combined code and value events, initializer footprints); source order, reads that see earlier steps, final validation and rollback; version agreement for local consumers (M3); the sequential plan's regression matrix |
+| **3. Distributed updates that preserve interfaces** (committed) | Milestone 2's updates spanning owners, including A, then B, then A again. Every member keeps its interface: kind, value type, latent effects and write capabilities | J1–J3, task IB, and V1's remote part | M2; the code-update extensions of the properties; version agreement across propagation (M3); trace validation of finalization; S2's cost of distributed updates |
 | **4. Interface-changing updates on one node** (stretch) | Type and kind changes, including their effect on stored functions and actions, within a closed set of local dependencies | The sequential plan's D2, H1 and H2 | Effect-system rules, intermediate checking environments, final compatibility and higher-order obligations; tests of migrations and of incompatible retained code |
 | **5. Distributed interface-changing updates** (stretch) | Milestone 4's changes spanning owners and remote clients | J4, J5 (the sequential plan's H3), and G if peer imports are in scope | M4 (registration, dependent voting, registration races, cross-node type and version agreement); trace validation of registration races; scenario 1 |
 
@@ -152,7 +152,7 @@ The design's open questions, with the point by which each must be settled:
 | --- | --- | --- |
 | 1. What the caller sees after the decision | Decided | Success once the decision is recorded. Faults (an **unknown** reply to `Commit`) are reported through diagnostics that `@test` can see. Shutdown waits for outstanding deliveries, up to a deadline, and reports any still outstanding. That narrows the window without closing it: an exit with deliveries outstanding loses them, as a coordinator crash would. Before durability, "recorded" means in memory |
 | 2. Glitch freedom when each node releases its locks at its own commit | Before D3 | Model M1b and spike S1 |
-| 3. How long outcome records are kept | Before D2 merges | An in-memory rule, checked by M1. The rejection watermark waits for durability |
+| 3. How long outcome records are kept | Before D2 merges | An in-memory rule, checked by M1. Recorded work replies go when the outcome record is written. The rejection watermark waits for durability |
 | 4. Which locks final checks take | Before J3 | With the sequential plan's unit B (union locks) and E1 |
 | 5. Which state is durable | After the paper | — |
 | 6. Reachability across DVM boundaries | After the paper | — |
@@ -204,6 +204,15 @@ A refinement mapping takes M1's state to A0's. A transaction's commit point
 is the coordinator's commit decision. A0's per-node stores hold the writes of
 decided transactions, even where a participant hasn't applied them yet: it
 still holds its locks, so no transaction can observe the difference.
+
+That argument needs every participant, read-only ones included, to hold its
+locks until the decision: strict two-phase locking. If a read-only
+participant released its read lock at `Prepare`, another transaction could
+overwrite and commit what it read before the first transaction's decision.
+The history would still be conflict-serializable, but at the lock point
+rather than the decision, and the mapping would need a prophecy of the
+decision. So milestones 1–3 keep strict two-phase locking, and the
+read-only optimization waits for durability (D4).
 
 ### Faults and progress
 
@@ -345,22 +354,35 @@ Each gates the slices named:
   invariant that no retained code runs against a binding of another type.
   Covers scenario 1 and the registration race.
 - **TV, trace validation** (milestones 1, 3 and 5). Log protocol events from
-  the runtime (transaction id, state transitions, messages) during
-  `test_mkn.py` and the failure tests, and check the traces against the
-  models with TLC, following the trace validation method of Cirstea, Kuppe,
-  Merz and others. Required for decision delivery and status recovery
-  (milestone 1), finalization (milestone 3), and registration races
-  (milestone 5, stretch). The instrumentation lands alongside D3 and costs
-  about one slice. If it proves too costly, the fallback is a deterministic
-  fault-injection harness whose assertions are derived from the model. This
-  checks recorded executions against the specification; it doesn't prove
-  the Rust code correct.
+  the runtime (transaction id, state transitions, messages) in in-process
+  multi-node tests (`TestNode`s on one tokio runtime, with one recorder that
+  orders events and deterministic fault injection), and check the traces
+  against the models with TLC, following the trace validation method of
+  Cirstea, Kuppe, Merz and others. Required for decision delivery and
+  status recovery (milestone 1), finalization (milestone 3), and
+  registration races (milestone 5, stretch). The instrumentation lands as
+  its own small PR after D3 and costs about one slice. If it proves too
+  costly, the fallback is a deterministic fault-injection harness whose
+  assertions are derived from the model. This checks recorded executions
+  against the specification; it doesn't prove the Rust code correct.
+  `test_mkn.py` stays an end-to-end test: aligning logs from separate
+  processes, with no shared order, would blow up the interleavings TLC must
+  consider.
 - **S2, measurement.** For milestone 1, after D5: the cost of the decision
-  phase and of the `Prepare` round, reported separately from execution, and
-  the cost of glitch-free propagation. For milestone 3, after J3: the cost
-  of distributed updates. It feeds the paper's question about the cost of
-  transactional updates, and decides whether to revisit the last-agent
-  shortcut.
+  phase and of the `Prepare` round, reported separately from execution and
+  `Commit`, and the cost of glitch-free propagation. For milestone 3, after
+  J3: the cost of distributed updates. Design the experiments with milestone
+  1's completion contract:
+  - emulated wide-area round trips as well as loopback, since loopback hides
+    the `Prepare` round's cost;
+  - scaling with contention and with the number of participants;
+  - ablations such as propagation without the glitch-freedom check, and a
+    comparison point such as DREAM, as the roadmap suggests.
+
+  It feeds the paper's questions about the cost of transactional updates and
+  of glitch-free propagation, and decides whether to revisit the last-agent
+  shortcut and the read-only optimization. #385's stream-per-message cost
+  must be fixed first, or it dominates every latency measured.
 - **From the sequential plan:** D1 (checking without execution, milestone 2)
   and D2 (the effect system, milestone 4).
 
@@ -410,14 +432,19 @@ Independent of the sequential units; it can start now.
 | --- | --- | --- |
 | D0: failure detection | #367 (fail the waiter on `NetworkEvent::SendFailed`) and #336 (RPC deadlines from arrival time). Retries in D5 depend on both | Each issue's own tests. Lands before D5 |
 | D1: incarnations | A node's incarnation changes on every restart, and seeds its request ids (#397). Every reply under a transaction carries it, and so does every report of a participant. The coordinator records each participant's incarnation at first contact, and a node checks the nodes it calls itself. Reconcile with #174 (reply routing) | A restarted node's late replies don't match new requests. A restart between two calls to the same node, within one hop, is detected |
-| D2: explicit states | A Prepared state; Committed and Aborted outcome records, including for an `Abort` of an unknown transaction; work refused under an aborted transaction; a repeated request id answered from its recorded reply; the `Prepare` and decision reply types (done, covered, unknown, refused; yes, no), folding in #178's cleanup. Delivery is still sequential. The coordinator doesn't send `Prepare` until D4, so until then an idle Active participant still accepts `Commit` as an implicit yes vote, as it does today. D4 removes that row, and from then on the table refuses `Commit` to an Active participant | The state table matches M1, apart from that interim row. Every row of the design's decision table has a test. `Abort` before the first work request leaves no state (scenario 4, second part) |
-| D3: flat delivery | Replies report the participants below them, with incarnations. Requests carry the coordinator's address. The coordinator delivers to every participant in parallel, replacing `forward_commit`'s tree, so each node releases its locks at its own commit. Addresses the sequential commits in #385. TV's instrumentation lands alongside | S1's tests and M1b pass. Diamonds and cycles of participants (#302) get one delivery each. Existing commit-order tests are updated, not deleted |
-| D4: `Prepare` for data transactions | Freeze when the originator's action returns, then one parallel `Prepare` round. A participant still executing votes no, as does one with no state. Removes D2's interim implicit vote, so `Commit` to an Active participant is refused. Read-only participants vote read-only, report their read history, and release at prepare. `V_new` is computed from reported histories | Scenarios 3 (in its data form: A, then B, then A again, with A restarted between), 6 and 7. No change to single-node transactions, which send nothing |
+| D2: explicit states | A Prepared state; Committed and Aborted outcome records, including for an `Abort` of an unknown transaction; work refused under an aborted transaction; a repeated request id answered from its recorded reply; the `Prepare` and decision reply types (done, covered, unknown, refused; yes, no). #178's removal of `success` flags lands as its own PR before D2, since it touches many tests. Recorded replies to work requests are kept only while the transaction is live: once it has a Committed or Aborted record, that record refuses later work, so they can be dropped. Delivery is still sequential. The coordinator doesn't send `Prepare` until D4, so until then an idle Active participant still accepts `Commit` as an implicit yes vote, as it does today. D4 removes that row, and from then on the table refuses `Commit` to an Active participant | The state table matches M1, apart from that interim row. Every row of the design's decision table has a test. `Abort` before the first work request leaves no state (scenario 4, second part) |
+| D3: flat delivery | Replies report the participants below them, with incarnations. Requests carry the coordinator's address. The coordinator delivers to every participant in parallel, replacing `forward_commit`'s tree, so each node releases its locks at its own commit. Removes `Work::ForwardCommit` and `Work::ForwardAbort` (and with them the keepalive asymmetry of forwarded commits). Addresses the sequential commits in #385. Two PRs: participant reporting and the coordinator's address, then flat delivery. TV's instrumentation follows as its own small PR | S1's tests and M1b pass. Diamonds and cycles of participants (#302) get one delivery each. Existing commit-order tests are updated, not deleted |
+| D4: `Prepare` for data transactions | Freeze when the originator's action returns, then one parallel `Prepare` round. A participant still executing votes no, as does one with no state. Removes D2's interim implicit vote, so `Commit` to an Active participant is refused. Every participant, read-only ones included, reports its read history with its vote and holds its locks until the decision. `V_new` is computed from reported histories. The read-only optimization (release at prepare, skip phase 2) waits for durability, as in the design's "Presumed abort", where it saves log writes; see "The abstract spec (A0) and the protocol model (M1)" for why | Scenarios 3 (in its data form: A, then B, then A again, with A restarted between), 6 and 7. No change to single-node transactions, which send nothing |
 | D5: the decision as an obligation | A pending-decision set on `Manager`, retried with backoff off the call stack. Status queries from Prepared participants and from idle Active ones; a committed reply carries the `Commit` payload. The shutdown contract. The caller-visible outcome from question 1. Likely several PRs: retry ownership, status recovery, then shutdown and the caller's outcome | M1's progress properties. #191's item 7 tests in `commit_failure_test.rs` (refuse N `Commit`s then accept; stay down past the deadline; duplicate `Commit`). Scenarios 4 and 5. Lost decision and status messages, then restored connectivity. TV on decision delivery and status recovery. Closes #191 in its narrowed scope |
 | D6: server coordination for browser transactions (#402) | A browser coordinates a transaction while it stays local. Before its first remote request, it registers the transaction with its server (the one it connected to), which becomes the coordinator and holds the decision obligation. The browser still drives execution, votes as a participant for its own writes, and asks the server for the decision. The server aborts an undecided transaction whose originator stays silent past a deadline; an originator still executing keeps it alive. The design's "Requirements on the in-memory design now", item 3 | M1c passes. Tests with a node in the browser's role that disappears before registering (servers hold nothing), while executing (the server aborts at the deadline), after asking for the decision (server participants all commit or all abort, and release their locks), and after voting with local writes (a reported fault; servers unaffected). A `test_browser.py` case: a click whose transaction writes server state commits through the server, and closing the page mid-transaction leaves the server usable |
 
-Order: D0 and D1 in parallel, then D2, D3, D4, D5, D6. D4 can come before
-D3 if S1 holds D3 up, sending `Prepare` sequentially until D3 lands. D6 needs
+Order: D0, D1 and #178's reply cleanup in parallel, then D2, D3, D4, D5,
+D6. D4 needs D3's participant reporting, because before it the coordinator
+knows only the participants it called itself. So D3 lands as two PRs:
+participant reporting and the coordinator's address first, then flat
+delivery. If S1 holds up flat delivery, D4 can follow D3's first PR, sending
+`Prepare` to every reported participant directly while decisions still
+travel down the tree. D6 needs
 D3's coordinator address in requests, D4's votes and D5's obligation. D5
 alone doesn't make transactions a browser starts safe against a closed tab;
 D6 does, and the paper's claim for them waits for it.
@@ -440,7 +467,10 @@ initializer runs, an update is rejected as unsupported if it:
 - redeclares a member whose bound the value-based analysis can't establish,
   such as a var that holds functions or actions.
 
-This narrows main's current behavior on purpose. IB lands with E2 for
+This narrows main's current behavior on purpose. Existing tests of
+def-to-var changes, such as the `test_update_def_to_var_*` tests in
+`update_integration_test.rs` (#264), are updated to expect the rejection, or
+gated, until milestone 4 relaxes IB. IB lands with E2 for
 milestone 2 and applies to J3's updates for milestone 3; milestone 4 relaxes
 it as H1 and H2 land. Milestone 2's completion contract states the exact
 rules. Tests:
@@ -452,13 +482,34 @@ rules. Tests:
 - each rejection happens before any initializer runs, and leaves state and
   services unchanged.
 
+### Slice V1: version fencing (#295; milestones 2 and 3)
+
+M3 models version agreement, but something must implement it. A same-type,
+interface-preserving update can change what a def computes, for example
+`update A { pub def d = y + 1; }`, without changing any data clock. A
+consumer, local or remote, can then mix a delayed or retained value from
+the old code with values from the new code. V1 first writes #295's
+scenarios against main. Where they fail, or where no argument from commit
+and propagation order covers a case, it implements the draft's generation
+fencing (§5): values carry the code version that produced them, in update
+messages, `DepState` and `dep_cache`, and a consumer accepts a value only if
+it agrees with the version its history selects. Cases that an argument does
+cover get the reviewed argument instead (M3's alternative).
+
+V1 is its own slice, in one or more PRs. Its local part comes before
+milestone 2 claims version agreement, and its remote part before J3 does.
+Evidence: #295's scenarios; a same-type replacement with delayed and
+retained old values and an unchanged data clock, whose incompatible old
+inputs are rejected; and a consumer combining an unchanged producer's
+original version with an updated producer's new one, which is accepted.
+
 ### Track C: code updates (#180; milestones 3 and 5)
 
 These slices replace unit J of the
 [sequential plan](sequential-code-updates-plan.md). J1 needs only E2's step
 representation. J2 and J3 need the sequential plan's B, C (#293), E1, E2 and
-I, and Track D through D5. J4 and J5 (stretch) also need its D2, H1, H2 and
-#295.
+I, and Track D through D5; J3 also needs V1. J4 and J5 (stretch) also need
+its D2, H1 and H2.
 
 | Slice | Change | Evidence before merge |
 | --- | --- | --- |
@@ -486,8 +537,8 @@ added cases, by slice and milestone:
 | Two defs observing independent transactions in opposite orders (allowed); longer conflict cycles (forbidden) | M1b; the isolation configuration | 1 |
 | A browser that disappears at each stage | D6 | 1 |
 | A staged read, write and read again across A, then B, then A | J2 | 3 |
-| A same-type replacement with delayed and retained old values and an unchanged data clock: the incompatible old inputs are rejected | E2 or I (local consumers), J3 (remote consumers) | 2, 3 |
-| A consumer combining an unchanged producer's original version with an updated producer's new one is accepted | E2 or I (local consumers), J3 (remote consumers) | 2, 3 |
+| A same-type replacement with delayed and retained old values and an unchanged data clock: the incompatible old inputs are rejected | V1 (local and remote consumers), J3 | 2, 3 |
+| A consumer combining an unchanged producer's original version with an updated producer's new one is accepted | V1, J3 | 2, 3 |
 | Updates outside the committed subset (kind changes, type changes, functions or actions whose effects exceed the old ones) are rejected before publication | IB | 2, 3 |
 | Competing `f := g` and `g := f` on different nodes | J3 | 3 |
 
@@ -504,21 +555,28 @@ compute-on-read, glitch freedom) are S1's.
     sequential plan's D2, the effect-system design and prototype;
   - the case-study work (tables T1 and T2, the UI in #271), which doesn't
     depend on this plan.
-- **Before the paper's performance evaluation (S2):** D5, the cost of opening
-  a stream per message (#385), and wait-die fairness (#345) if it distorts
-  the results.
+- **Theory, tracked outside this plan:** the roadmap's theorems (type
+  soundness, atomicity for transactions and code updates, glitch freedom)
+  for milestones 1–3's fragment, including how §7's vector clocks combine
+  with §§5–6's code versions. This plan's definitions, A0 and task SC
+  depend on them, so their schedule must converge with the milestones
+  before the freeze. Track them in a separate theory plan.
+- **Before the paper's performance evaluation (S2):** D5; #385's stream per
+  message, fixed early enough not to delay S2, since it would dominate every
+  latency measured; and wait-die fairness (#345) if it distorts the
+  results.
 - **After the paper:** durability, including which state is durable (see the
   roadmap); interposition; durable browser nodes; disconnected operation;
-  hardening (#169, #99, #240, #241); and the last-agent shortcut, if S2
-  justifies it.
+  hardening (#169, #99, #240, #241); the read-only optimization, with
+  durability; and the last-agent shortcut, if S2 justifies it.
 
 ## Critical path, checkpoints and risk
 
 The committed target's schedule is decided by milestone 3:
 - E1 → E2 → I → J2 → J3, with J1 alongside once E2 lands;
 - SC before M2, and M2 before J3;
-- M3 (#295) before milestone 2's implementation relies on version
-  agreement, and before J3 claims it for remote consumers.
+- M3 and V1 (#295) before milestone 2 relies on version agreement, and
+  their remote part before J3 claims it for remote consumers.
 
 Track D, D6 included, finishes well before J2 needs it, and milestone 1 is
 the paper's evidence for data transactions either way.
@@ -545,7 +603,10 @@ here.
   voting is never reported as a successful delivery, and recovering from it
   waits for durability.
 - #402 after D6.
+- #295 after V1.
 - #180 after J3, for interface-preserving updates, and #267 across nodes.
+  Cross-node type and kind changes stay tracked by #166 and unit J of #390,
+  so they remain visible if milestones 4 and 5 slip past the paper.
 - #166 after J4 (stretch).
 - Unit J of #390 after J3 for milestone 3, and fully after J5 (stretch).
 

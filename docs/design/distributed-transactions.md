@@ -639,7 +639,13 @@ Presumed abort comes from R*, and is the usual variant of 2PC:
 - A participant that only read votes "read-only". It logs nothing and takes
   no part in phase 2. Its vote still reports the history of what it read, so
   the `V_new` the coordinator computes from reported histories covers those
-  reads (§7.2).
+  reads (§7.2). Until durability, read-only participants hold their locks
+  until the decision instead (strict two-phase locking), so the
+  coordinator's decision stays the commit point a model can map to the
+  semantics. Released at prepare, a read could be overwritten and committed
+  over before its transaction's decision. The
+  [implementation plan](../plan/distributed-transactions-plan.md) adds the
+  optimization with durability, where it also saves log writes.
 
 A crash before the vote means abort. That fits suspendable execution, where a
 running execution (a task and its stack) can't be saved anyway. **Before the

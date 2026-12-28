@@ -191,19 +191,24 @@ internal propagation after them.
 Then come the internal propagation steps for final defs, described under
 "Common ground".
 
-**Histories.** The implementation gives `U` one transaction ID, and the draft
-has two. Map each implementation ID to its draft events: a value transaction
-to itself, and a code update `U` to `i_U`, together with `n_U` when `U`
-writes a var. An implementation history maps to the union of the images of
-its IDs. The mapping doesn't intersect with relevance. The draft's histories
-may retain IDs from dependencies that later code removed (§5.2), and
-Theorem 5 requires the histories of existing versions to grow by inclusion,
-so dropping such IDs could shrink one. The two events have distinct origins:
-`O(n_U)` is the set of new vars, and it is contained in
-`O(i_U) = dom(p_{i_U})`. A mapped history containing `n_U` also contains
-`i_U`, and `i_U ⪯_T n_U` gives the downward closure Definition 11 needs.
-With #297's writes to existing vars, `O(n_U)` would grow beyond the patch,
-and the mapping still applies.
+**Histories.** The implementation gives `U` one transaction ID, and the
+draft has two. Map an ID to draft events when it enters a history at name
+`f`: a value transaction to itself, and a code update `U` to whichever of
+`i_U` and `n_U` are relevant at `f` at that point (`n_U` exists only when
+`U` writes a var). Once in a history, an event stays, even if later code
+makes it irrelevant there. The draft's histories may retain IDs from
+dependencies that later code removed (§5.2), and Theorem 5 requires the
+histories of existing versions to grow by inclusion. Expanding at entry,
+rather than intersecting the whole mapped history with the current
+relevance, keeps both properties. The mapped histories are ones §6's
+propagation rule can produce, since it adds only events that originate at
+`f` or arrive with projected inputs, and they only grow. If `U` declares
+`var x = 1` and an unrelated `def d = y`, the history at the new `d` gets
+`i_U` but not `n_U`. The two events have distinct origins: `O(n_U)` is the
+set of new vars, and it is contained in `O(i_U) = dom(p_{i_U})`. So wherever
+`n_U` is relevant, `i_U` is too, and `i_U ⪯_T n_U` gives the downward
+closure Definition 11 needs. With #297's writes to existing vars, `O(n_U)`
+would grow beyond the patch, and the mapping still applies.
 
 **Mapped states are well formed.** The implementation's histories are at
 least as large as the draft requires, as checked below. A larger history is

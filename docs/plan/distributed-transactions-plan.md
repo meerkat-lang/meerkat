@@ -333,7 +333,10 @@ Each gates the slices named:
   the draft semantics, or a written correspondence argument, with the
   examples above. Starts at milestone 2's entrance, which is now. Due before
   M2 is accepted as evidence and before milestone 2 is declared complete. It
-  doesn't block Track D, E1 or E2.
+  doesn't block Track D, E1 or E2. A draft is in
+  [combined-code-events.md](../design/combined-code-events.md): it gives a
+  mapping to the draft as it stands and an amendment that makes a patch one
+  event, and recommends the amendment.
 - **M3, version agreement (#295)** (milestones 2 and 3). Start before
   milestone 2's implementation relies on it. Models values from old code
   that are delayed or retained across a patch, including same-type

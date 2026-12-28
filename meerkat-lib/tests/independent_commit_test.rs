@@ -315,7 +315,7 @@ fn out(m: &mut TestNode) -> Value {
 /// `mv` with `rc`'s old `gc`: the pending input waits until `gc` arrives
 /// with the transaction's clock (#104, section 7.3 of the draft semantics).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_def_never_combines_one_participants_commit_with_anothers_old_value() {
+async fn a_def_never_combines_the_local_commit_with_the_remote_old_value() {
     let (mut rc_net, rc_addr) = listening().await;
     let mut m = mid_node(&rc_addr).await;
     let rc = Rc::new(old_writer());
@@ -416,7 +416,9 @@ async fn an_older_reader_waits_for_the_delayed_participant() {
                 );
                 rc.commit();
             };
-            let (result, ()) = tokio::join!(reader, releaser);
+            let (result, ()) = tokio::time::timeout(LIMIT, async { tokio::join!(reader, releaser) })
+                .await
+                .expect("the read and rc's commit finish within LIMIT");
             assert!(result.is_ok(), "the read commits once rc has: {result:?}");
             assert_eq!(rc.died.get(), 0, "an older reader waits rather than dies");
             assert_eq!(out(&mut m), Value::Int { val: 12 }, "out = mv + rc.gc, after both commits");

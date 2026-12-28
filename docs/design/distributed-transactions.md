@@ -869,10 +869,12 @@ outside the semantics. Nothing here asks it to change.
 transactions and code updates, and requires an implementation with no bugs
 that affect its consistency claims. Steps 1–7 of "Order of work" serve that
 claim: they make the implementation atomic under the failures the semantics
-leaves out. Durability, interposition and browser storage come after the
-paper. The paper's performance evaluation includes the cost of transactional
-updates. Flat, parallel decision delivery changes that cost, so measure after
-step 3, and report the decision phase separately from execution.
+leaves out. Step 8 is a stretch goal for the paper (milestones 4 and 5 of the
+[implementation plan](../plan/distributed-transactions-plan.md)).
+Durability, interposition and browser storage come after the paper. The
+paper's performance evaluation includes the cost of transactional updates.
+Flat, parallel decision delivery changes that cost, so measure after step 3,
+and report the decision phase separately from execution.
 
 **[Design for code updates](code-updates.md).** Its "Coordination" section
 runs the type checker again when the update commits, against the
@@ -1065,13 +1067,15 @@ updates work, and plans the model checking that supports them.
    item 3).
 6. Release locks at each node's commit, after the glitch-freedom
    verification and its tests.
-7. #180 on the shared layer: write-set kinds including staged code, the
-   finalize, freeze and prepare phases, checks moved into finalization under
-   definition read locks, code-update steps evaluated by their owners (unit J
-   of #390), interface-dependency registration (#166), and dependents as
-   voting participants. Update the "Coordination" section of
-   [Design for code updates](code-updates.md) to match.
-8. Later:
+7. #180 on the shared layer, for updates that preserve interfaces:
+   write-set kinds including staged code, the finalize, freeze and prepare
+   phases, checks moved into finalization under definition read locks, and
+   code-update steps evaluated by their owners (unit J of #390). Update the
+   "Coordination" section of [Design for code updates](code-updates.md) to
+   match.
+8. For type and kind changes across nodes: interface-dependency registration
+   (#166), and dependents as voting participants.
+9. Later:
    - durability (log, checkpoint, recovery), and which state it saves;
    - interposition at DVM boundaries;
    - durable browser nodes;
@@ -1132,7 +1136,8 @@ scenarios for delayed old values and retained inputs are required too.
 
 ## Effect on existing issues
 
-- **#191:** the milestone in steps 1–7 of "Order of work" assumes the
+- **#191:** the milestone in steps 1–4 and 6 of "Order of work" (the
+  plan's slices D1–D5; step 6 is part of D3's flat delivery) assumes the
   coordinator stays alive and does not cover a participant that restarts
   after voting, which #191's original scope included. That case needs
   durability, and #191's scope now says so. The design's scope still grows
@@ -1142,11 +1147,14 @@ scenarios for delayed old values and retained inputs are required too.
   deliberately prepares for it, though it still doesn't implement it. Item 2's
   reliance on `Commit` being idempotent for an unknown transaction is
   replaced by outcome records. Items 1 and 4 (the obligation and the status
-  query) stand. Item 3 stays open. Flat delivery resolves the
+  query) stand. Item 3 is decided ("Open questions", item 1). Step 5,
+  server coordination for transactions a browser starts, is #402. Flat
+  delivery resolves the
   repeated-decision and intermediate-retirement cases recorded in its
   comments.
 - **#180:** resolved through decisions 3–5 on the shared layer, after #191's
-  decision-phase work.
+  decision-phase work: step 7 for updates that preserve interfaces, and
+  step 8 with #166 for type and kind changes across nodes.
 - **#54 and #302 notes:** under flat delivery inside a domain, a participant
   hears each decision once. The **covered** answer remains for
   sub-coordinators.

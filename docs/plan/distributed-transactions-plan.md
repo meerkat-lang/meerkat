@@ -20,8 +20,9 @@ When the paper's committed milestones (1–3) are complete:
 - a transaction a browser starts is coordinated by its server once it reaches
   beyond the browser, so closing or reloading the page can't leave server
   participants waiting for a decision;
-- code updates finalize and freeze before `Prepare`, and consumers never
-  combine values from different code versions;
+- code updates finalize and freeze before `Prepare`, and every input a
+  consumer uses agrees with the producer version its history selects and
+  with the type its declaration expects (version agreement);
 - the properties the paper claims (atomicity, isolation, consistency and
   glitch freedom) have written definitions tied to the
   [draft semantics](../meerkat-semantics.pdf), with bounded model checks,
@@ -67,8 +68,8 @@ does. They are numbered to keep them apart from the sequential plan's units
 | Milestone | Feature boundary | Slices and units | Evidence |
 | --- | --- | --- | --- |
 | **1. Distributed data transactions with fixed code** (committed) | Scalar vars, defs and actions across nodes; transactional reads and glitch-free propagation. No code update runs during the covered executions. Includes transactions a browser starts (D6), reviewed as a separate slice | D0–D6 | A0, M1, M1b, M1c; the fixed-program properties; safety and conditional progress for D5 and D6; S1; trace validation of decision delivery and status recovery; S2's transaction and propagation costs |
-| **2. Sequential code updates on one node** (committed) | Expression initializers, staged reads, def replacement, final evaluation and atomic publication on one node. Member kinds, value types and latent-effect bounds are preserved (E2's migration restriction stays). Updates whose changed members have owners or consumers on other nodes are outside the claim | The sequential plan's A, B, C, D1, X, E1, E2, F, task 12 and I | SC (combined code and value events, initializer footprints); source order, reads that see earlier steps, final validation and rollback; version agreement for local consumers (M3); the sequential plan's regression matrix |
-| **3. Distributed updates that preserve interfaces** (committed) | Milestone 2's updates spanning owners, including A, then B, then A again. Every member keeps its interface: kind, value type, latent effects and write capabilities | J1–J3, and #295 for remote consumers | M2; the code-update extensions of the properties; version agreement across propagation (M3); trace validation of finalization; S2's cost of distributed updates |
+| **2. Sequential code updates on one node** (committed) | Expression initializers, staged reads, def replacement, final evaluation and atomic publication, initially in an explicitly isolated single-node configuration. Member kinds, value types and latent-effect bounds are preserved, and updates outside that subset are rejected before publication (task IB) | The sequential plan's A, B, C, D1, X, E1, E2, F, task 12 and I; task IB | SC (combined code and value events, initializer footprints); source order, reads that see earlier steps, final validation and rollback; version agreement for local consumers (M3); the sequential plan's regression matrix |
+| **3. Distributed updates that preserve interfaces** (committed) | Milestone 2's updates spanning owners, including A, then B, then A again. Every member keeps its interface: kind, value type, latent effects and write capabilities | J1–J3, task IB, and #295 for remote consumers | M2; the code-update extensions of the properties; version agreement across propagation (M3); trace validation of finalization; S2's cost of distributed updates |
 | **4. Interface-changing updates on one node** (stretch) | Type and kind changes, including their effect on stored functions and actions, within a closed set of local dependencies | The sequential plan's D2, H1 and H2 | Effect-system rules, intermediate checking environments, final compatibility and higher-order obligations; tests of migrations and of incompatible retained code |
 | **5. Distributed interface-changing updates** (stretch) | Milestone 4's changes spanning owners and remote clients | J4, J5 (the sequential plan's H3), and G if peer imports are in scope | M4 (registration, dependent voting, registration races, cross-node type and version agreement); trace validation of registration races; scenario 1 |
 
@@ -84,17 +85,25 @@ each committed milestone:
    adversarial tests and trace validation of selected executions.
 2. In addition, code updates on one node apply atomically and in source
    order, each step seeing the earlier ones, against a semantics that
-   combines installation and initialization. If work stops here, updates
-   that reach another node are rejected (a small change to `try_apply`)
-   rather than left on today's path, which commits locally and then forwards.
+   combines installation and initialization, in an isolated single-node
+   configuration. If work stops here, updates outside that configuration
+   are rejected before publication rather than left on today's path, which
+   commits locally and then forwards. Milestone 2's completion contract
+   specifies how the configuration is established and how other cases are
+   rejected. Checking only whether an update forwards declarations isn't
+   enough: a local declaration can read remote inputs or have remote
+   consumers.
 3. In addition, interface-preserving code updates commit atomically across
-   owners on the same decision layer as data transactions, and consumers
-   never combine values from different code versions.
+   owners on the same decision layer as data transactions, with version
+   agreement for every consumer.
 
 **Completion contract.** Each milestone gets a short section in this plan,
 written before its implementation starts and kept current:
-- **Scope:** accepted programs, excluded cases and how they're rejected,
-  observations, and failure assumptions.
+- **Scope:** accepted programs, excluded cases and how they're rejected
+  before publication, observations, and failure assumptions. Milestone 2's
+  says how its isolated single-node configuration is established. Milestone
+  1's gives the reachability assumptions its progress properties need
+  ("Faults and progress").
 - **Semantics:** the rules and claims involved, and their correspondence
   with the draft.
 - **Implementation:** the execution paths it enables and the restrictions it
@@ -216,15 +225,22 @@ availability assumptions:
   already retired. So the property is that no lost state is ever reported as
   a successful delivery, not that every loss is diagnosed.
 - **Conditional progress,** checked as temporal properties under fairness.
-  Assume that communication between live nodes eventually resumes, and that
-  retries and message handlers eventually run. Then every outstanding
-  decision is delivered, or a fault is recorded for its participant; Prepared
-  and idle Active participants resolve through status queries; orphaned
-  state is removed. With M1c: server participants reach an outcome after a
-  browser originator vanishes.
-- **Excluded behavior:** permanent partitions, loss of the coordinator
-  (other than a browser originator, under D6), and loss of in-memory state
-  after it was acknowledged.
+  Assume that each outstanding participant's node eventually becomes
+  reachable from the coordinator again, in the same or a new incarnation,
+  and that retries and message handlers eventually run. Communication among
+  whichever nodes happen to stay live is not enough. Then every outstanding
+  decision ends in an acknowledgement or, from a new incarnation, an
+  observable terminal fault. Prepared participants, and Active ones of
+  decided or orphaned transactions, resolve through status queries and
+  release their locks. An Active transaction whose originator is still
+  executing is not cleaned up: progress for it is conditioned on the
+  originator finishing, or, with D6, falling silent past the deadline. With
+  M1c: server participants reach an outcome after a browser originator
+  vanishes.
+- **Excluded behavior:** permanent partitions, a participant that never
+  returns (its obligation stays outstanding and is reported at shutdown),
+  loss of the coordinator (other than a browser originator, under D6), and
+  loss of in-memory state after it was acknowledged.
 
 Once durability lands, the restart keeps the prepared record, the refinement
 restriction goes away, and refinement covers every behavior.
@@ -261,7 +277,7 @@ checked on M1 and M1b (milestone 1):
 | Isolation | Conflicting transactions (sharing a var, at least one writing it) are ordered by locks, and the conflict graph over committed transactions is acyclic, so they are conflict-serializable. No total order is asserted on transactions that don't conflict. Each transaction's reads come from one cut | An invariant on a history variable: the conflict graph is acyclic, in a configuration where a three-transaction cycle could form |
 | Consistency | A def's transactional read equals its function applied to the inputs in the transaction's cut | Invariants on A0 |
 | Glitch freedom | Each value a def publishes equals its function applied to the inputs of some cut. This is §7.3's condition that no input lags the merged clock on a shared source. One def's successive values use growing cuts. Different defs may choose cuts that correspond to different orders of unordered transactions | A clock-based invariant on M1b, and the opposite-orders reachability check |
-| Progress | Under the assumptions in "Faults and progress", every decision is delivered or a fault recorded, and every participant's locks are eventually released | Temporal properties on M1 and M1c, with fairness |
+| Progress | Under the assumptions in "Faults and progress", every decision ends in an acknowledgement or a terminal fault, and the locks of decided and orphaned transactions, and of those whose originator finishes or falls silent, are eventually released | Temporal properties on M1 and M1c, with fairness |
 | Durability | After the paper | — |
 
 Code updates extend them (milestones 2 and 3; 4 and 5 as stretch goals):
@@ -270,8 +286,8 @@ Code updates extend them (milestones 2 and 3; 4 and 5 as stretch goals):
 | --- | --- | --- |
 | Staged observations | A read during an update sees a protected base, a cut held by its locks, overlaid with the update's own earlier steps in source order. No other transaction sees the overlay. Derived caches that depend on a staged step are invalidated | M2; the staged read–write–read test (J2) |
 | Definition conflicts | Conflicts include definition reads and binding changes, ordered by definition locks, as well as var reads and writes. With milestone 5, registration conflicts too. The conflict graph stays acyclic | M2's conflict-graph invariant, extended; the `f := g` / `g := f` test (J3) |
-| Combined events | A patch that installs code and initializes values is one event whose causal history and conflict footprint include its initializers' reads. `var y = x` and `var x = 2` are not independent because they name different destinations | Task SC |
-| Version agreement | Every value a consumer combines comes from the code versions its current selection expects. Data clocks don't identify code versions: a code-only replacement can leave every source clock unchanged, so a version needs its own identity, as in the draft's generation fencing (§5) | M3, or a reviewed argument with targeted tests, covering same-type replacements as well as type and kind changes |
+| Combined events | A patch that installs code and initializes values is one event whose causal history and conflict footprint include its initializers' reads. `var y = x` and `var x = 2` are not independent merely because they name different destinations | Task SC |
+| Version agreement | Every input a consumer uses agrees with the producer version selected by the consumer's history and with the type its declaration expects (the draft's §5.1, Definition 12, and §6). Historical values stay valid under compatible historical selections, so a consumer may combine an unchanged member's original version with another member's new one. Data clocks don't identify code versions: a code-only replacement can leave every source clock unchanged, so a version needs its own identity, as in the draft's generation fencing (§5) | M3, or a reviewed argument with targeted tests, covering same-type replacements as well as type and kind changes |
 | Retained code | With milestones 4 and 5: retained code stays well typed against the current bindings, including stored functions and actions | M4; the sequential plan's H-unit tests |
 
 ### Model and spike tasks
@@ -320,8 +336,9 @@ Each gates the slices named:
   event.
   - Add finalize, freeze and prepare, refining A0's patch event.
   - Staged observations over a protected base, and definition locks.
-  - Code versions as tokens. The invariant: no consumer combines values from
-    different code versions.
+  - Code versions as tokens. The invariant: version agreement, as defined
+    above. A consumer combining an unchanged producer with an updated one
+    stays reachable.
   - Covers acceptance scenario 2, and scenario 3 in its code-update form.
 - **M4, registration and interface changes** (milestone 5, stretch). Before
   J4. Adds types as tokens, registration and dependent voting, with the
@@ -405,6 +422,36 @@ D3's coordinator address in requests, D4's votes and D5's obligation. D5
 alone doesn't make transactions a browser starts safe against a closed tab;
 D6 does, and the paper's claim for them waits for it.
 
+### Task IB: enforcing the committed subset (milestones 2 and 3)
+
+Milestones 2 and 3 claim only updates that preserve every member's
+interface, and nothing enforces that yet. E2 keeps main's behavior for
+same-type replacements, including type-preserving def-to-var changes, which
+change kind. Bounds carried in types are design work for the effect-system
+investigation (the sequential plan's D2, milestone 4). IB enforces the
+subset conservatively, without bringing that design forward. Before any
+initializer runs, an update is rejected as unsupported if it:
+- changes a member's kind, including a type-preserving def-to-var or
+  var-to-def change;
+- changes a member's value type;
+- replaces a function- or action-valued member with one whose latent reads
+  or writes, or the member types they expect, aren't covered by the old
+  one's, as the existing effects analysis summarizes them;
+- redeclares a member whose bound the value-based analysis can't establish,
+  such as a var that holds functions or actions.
+
+This narrows main's current behavior on purpose. IB lands with E2 for
+milestone 2 and applies to J3's updates for milestone 3; milestone 4 relaxes
+it as H1 and H2 land. Milestone 2's completion contract states the exact
+rules. Tests:
+- a kind change is rejected, including a type-preserving def-to-var change;
+- a type change is rejected;
+- replacing a function or action with one that reads or writes members
+  beyond the old one's, or expects other types for them, is rejected;
+- replacing one with a body inside those bounds is accepted;
+- each rejection happens before any initializer runs, and leaves state and
+  services unchanged.
+
 ### Track C: code updates (#180; milestones 3 and 5)
 
 These slices replace unit J of the
@@ -417,7 +464,7 @@ I, and Track D through D5. J4 and J5 (stretch) also need its D2, H1, H2 and
 | --- | --- | --- |
 | J1: structured steps on the wire | Code-update steps travel as the structured steps the checker and runtime consume, replacing `format_update_source` (#286, and unit J's original direction). Stable names rather than interner symbols, so the same form serves storage later. After E2 fixes the step representation | Remote updates carry actions, lambdas, `fold`, tables and `if` operands. Round-trip tests |
 | J2: staged code, evaluated by owners | Staged code becomes a kind of write, beside var writes and table appends. Each owner evaluates its own steps as a participant. Reads from other nodes see staged bindings, types, code and values. Commit applies every kind as a deterministic redo. Remote staged execution stays disabled for user programs until J3 lands, as the sequential plan requires; tests reach it directly | A staged read, write and read again across owners A, then B, then A: later reads see earlier steps, derived caches are invalidated, and other transactions never see staged state. A failed step leaves services usable and releases locks |
-| J3: finalize, freeze, prepare | Final def evaluation (from I) and final checks run in finalization, before any vote, under definition read locks on every node (question 4). Finalized def values get the clock and retained inputs propagation would give them. Replaces committing locally and then forwarding. Two reviews if needed: distributed final evaluation and cache handling, then final validation, locking and publication. Atomic code updates are claimed only after both | M2 passes. Scenario 2, and scenario 3 in its code-update form. The `f := g` / `g := f` pair on two nodes: the cyclic combined result can't commit, and a later valid transaction succeeds. A same-type replacement with delayed and retained old values on another node, with an unchanged data clock, checks version agreement (M3). TV on finalization. Closes #180 for interface-preserving updates, and #267 across nodes |
+| J3: finalize, freeze, prepare | Final def evaluation (from I) and final checks run in finalization, before any vote, under definition read locks on every node (question 4). Finalized def values get the clock and retained inputs propagation would give them. Replaces committing locally and then forwarding. Two reviews if needed: distributed final evaluation and cache handling, then final validation, locking and publication. Atomic code updates are claimed only after both | M2 passes. Scenario 2, and scenario 3 in its code-update form. The `f := g` / `g := f` pair on two nodes: the cyclic combined result can't commit, and a later valid transaction succeeds. A same-type replacement with delayed and retained old values on another node, with an unchanged data clock, checks version agreement (M3), and a consumer combining it with an unchanged producer still accepts both. TV on finalization. Closes #180 for interface-preserving updates, and #267 across nodes |
 | J4: interface-dependency registration (stretch) | A node that loads code depending on a remote member registers with its owner (#166), naming members read or written, directly or latently, with expected kind and type. Registration is a transaction taking definition read locks. Owners report registered dependents; dependents finalize and vote. Active remote watches register too (coordinate with #317), and withdrawal shares #108's unsubscribe message. Needs the sequential plan's D2 (the effect system) for stored functions. Registration's transactional lifecycle and its use in voting may be separate PRs | M4's registration race. A stored function and an action that read or write a remote member without subscribing to it are consulted. TV on registration races |
 | J5: cross-node type and kind changes (stretch) | The sequential plan's H3, on this protocol, with #295's fencing | Scenario 1. #295's scenarios for delayed old values and retained inputs. Completes milestone 5 |
 
@@ -439,7 +486,9 @@ added cases, by slice and milestone:
 | Two defs observing independent transactions in opposite orders (allowed); longer conflict cycles (forbidden) | M1b; the isolation configuration | 1 |
 | A browser that disappears at each stage | D6 | 1 |
 | A staged read, write and read again across A, then B, then A | J2 | 3 |
-| A same-type replacement with delayed and retained old values and an unchanged data clock | E2 or I (local consumers), J3 (remote consumers) | 2, 3 |
+| A same-type replacement with delayed and retained old values and an unchanged data clock: the incompatible old inputs are rejected | E2 or I (local consumers), J3 (remote consumers) | 2, 3 |
+| A consumer combining an unchanged producer's original version with an updated producer's new one is accepted | E2 or I (local consumers), J3 (remote consumers) | 2, 3 |
+| Updates outside the committed subset (kind changes, type changes, functions or actions whose effects exceed the old ones) are rejected before publication | IB | 2, 3 |
 | Competing `f := g` and `g := f` on different nodes | J3 | 3 |
 
 The design's earlier tests (delayed `Commit` delivery, transactional

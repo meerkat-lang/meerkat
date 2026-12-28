@@ -570,20 +570,43 @@ Each gates the slices named:
   multi-node tests (`TestNode`s on one tokio runtime, with one recorder that
   orders events and deterministic fault injection), and check the traces
   against the models with TLC, following the trace validation method of
-  Cirstea, Kuppe, Merz and others. Required for decision delivery and status
-  recovery (milestone 1), finalization (milestone 3), and registration races
-  (milestone 5, stretch). The instrumentation lands as its own small PR
-  after D3 and costs about one slice. If it proves too costly, the fallback
-  is a deterministic fault-injection harness whose assertions are derived
-  from the model. Falling back is a decision recorded in this plan. The
-  fallback satisfies a completion contract's conformance item, but it is
-  weaker evidence: passing assertions don't show that recorded executions
-  conform to the model, so the milestone's claim and stopping statement say
-  "model-derived testing" instead of trace validation. Trace validation
-  checks recorded executions against the specification; it doesn't prove the
-  Rust code correct. `test_mkn.py` stays an end-to-end test: aligning logs
-  from separate processes, with no shared order, would blow up the
-  interleavings TLC must consider.
+  Cirstea, Kuppe, Merz and others. TLC looks for a behavior of the model
+  that matches each trace, so a mismatch is either a step the code took
+  that the protocol doesn't allow, or an inaccuracy in the model. Required
+  for decision delivery and status recovery (milestone 1), finalization
+  (milestone 3), and registration races (milestone 5, stretch). Trace
+  validation checks recorded executions against the specification; it
+  doesn't prove the Rust code correct. `test_mkn.py` stays an end-to-end
+  test: aligning logs from separate processes, with no shared order, would
+  blow up the interleavings TLC must consider.
+
+  The fallback is a deterministic fault-injection harness whose assertions
+  are derived from the model. It is weaker evidence: passing assertions show
+  that a run satisfied the properties asserted, not that each step was one
+  the protocol allows, so a step taken in the wrong state can pass until
+  another interleaving exposes it. TV is staged so that the fallback costs
+  nothing extra and the stronger claim stays possible:
+  1. With D2 to D5, build the shared parts first: deterministic fault
+     injection, and M1's invariants as Rust assertions on `Manager` state
+     after each step. Both are needed either way.
+  2. In the instrumentation PR after D3 (about one slice), log events under
+     M1's action names, so the trace spec that maps events to actions stays
+     small.
+  3. Attempt TV for decision delivery and status recovery, the paths
+     milestone 1's atomicity claim depends on. Start with one short trace:
+     one decision, one lost `Commit`, then recovery through a status query.
+  4. Fall back only if that trace still doesn't validate after about a week
+     and the mismatches are mostly artifacts of the mapping rather than
+     findings. Likely causes: one handler taking several M1 steps, or one
+     step spanning several `.await`s, which forces hidden steps into the
+     trace spec until TLC's search is slow or too permissive to mean much;
+     M1 changing faster than the trace spec can follow; or the schedule.
+
+  Falling back is a decision recorded in this plan, before the milestone it
+  affects is declared complete. The fallback then satisfies a
+  completion contract's conformance item, and the milestone's claim and
+  stopping statement say "model-derived testing" instead of trace
+  validation.
 - **S2, measurement.** For milestone 1, after D5: the cost of the decision
   phase and of the `Prepare` round, reported separately from execution and
   `Commit`, and the cost of glitch-free propagation. For milestone 3, after

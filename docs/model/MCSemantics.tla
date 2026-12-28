@@ -41,4 +41,44 @@ SkewDeps == [f \in SkewDefs |-> {"x", "y"}]
 SkewTxns == {"ta", "tb"}
 SkewTxR == [t \in SkewTxns |-> IF t = "ta" THEN {"x"} ELSE {"d"}]
 SkewTxW == [t \in SkewTxns |-> IF t = "ta" THEN {"y"} ELSE {"x"}]
+
+(***************************************************************************)
+(* A third instance, for isolation: a cycle of three transactions. Each   *)
+(* reads, through a def, the var the previous one writes: ta reads x and  *)
+(* writes y, tb reads y and writes z, tc reads z and writes x. Stale      *)
+(* snapshots would close the cycle ta -> tc -> tb -> ta, which no         *)
+(* reciprocal pair shows.                                                  *)
+(***************************************************************************)
+CycleVars == {"x", "y", "z"}
+CycleDefs == {"dx", "dy", "dz"}
+CycleDeps == [f \in CycleDefs |->
+                CASE f = "dx" -> {"x"}
+                  [] f = "dy" -> {"y"}
+                  [] f = "dz" -> {"z"}]
+CycleTxns == {"ta", "tb", "tc"}
+CycleTxR == [t \in CycleTxns |->
+               CASE t = "ta" -> {"dx"}
+                 [] t = "tb" -> {"dy"}
+                 [] t = "tc" -> {"dz"}]
+CycleTxW == [t \in CycleTxns |->
+               CASE t = "ta" -> {"y"}
+                 [] t = "tb" -> {"z"}
+                 [] t = "tc" -> {"x"}]
+
+(***************************************************************************)
+(* A fourth instance with sparse dependencies: each def's sources leave   *)
+(* out some vars, and j joins dx and dy, which share no source. tc reads  *)
+(* j, so its snapshot clock combines two disjoint source sets.            *)
+(***************************************************************************)
+SparseDefs == {"dx", "dy", "j"}
+SparseDeps == [f \in SparseDefs |->
+                 CASE f = "dx" -> {"x"}
+                   [] f = "dy" -> {"y"}
+                   [] f = "j" -> {"dx", "dy"}]
+SparseTxR == [t \in CycleTxns |->
+                CASE t = "ta" -> {} [] t = "tb" -> {"z"} [] t = "tc" -> {"j"}]
+SparseTxW == [t \in CycleTxns |->
+                CASE t = "ta" -> {"z"}
+                  [] t = "tb" -> {"x"}
+                  [] t = "tc" -> {"y"}]
 =============================================================================

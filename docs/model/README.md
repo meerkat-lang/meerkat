@@ -6,7 +6,7 @@ The models planned in the
 
 | Model | Files | Status |
 |---|---|---|
-| A0, the abstract spec | `Semantics.tla`, `MCSemantics.tla`, `MCSemantics.cfg`, `MCSkew.cfg`, `MCOpposite.cfg` | Fixed programs. The code patch event waits for task SC |
+| A0, the abstract spec | `Semantics.tla`, `MCSemantics.tla`, `MCSemantics.cfg`, `MCSkew.cfg`, `MCCycle.cfg`, `MCSparse.cfg`, `MCOpposite.cfg` | Fixed programs. The code patch event waits for task SC |
 | M1, the protocol model | `Protocol.tla` | Not started |
 
 ## Running TLC
@@ -21,6 +21,10 @@ java -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
 java -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
     -config MCSkew.cfg MCSemantics.tla
 java -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
+    -config MCCycle.cfg MCSemantics.tla
+java -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
+    -config MCSparse.cfg MCSemantics.tla
+java -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
     -config MCOpposite.cfg MCSemantics.tla
 ```
 
@@ -34,9 +38,11 @@ Expected results:
 |---|---|---|---|
 | `MCSemantics.cfg` | No error | 62,053 distinct | about 1.5 minutes |
 | `MCSkew.cfg` | No error | 13 distinct | seconds |
+| `MCCycle.cfg` | No error | 79 distinct | seconds |
+| `MCSparse.cfg` | No error | 74 distinct | seconds |
 | `MCOpposite.cfg` | `NoOppositeOrders` **violated** | — | seconds |
 
-The third run must fail. It shows that two defs can observe two independent
+The last run must fail. It shows that two defs can observe two independent
 transactions in opposite orders. If TLC finds no violation, the model imposes
 a global order of transactions that the semantics doesn't require (the plan's
 "No global order of transactions").
@@ -112,13 +118,18 @@ reported the expected failure:
 | Bump each written var's clock separately instead of one `V_new` | `Atomicity` |
 | Leave written vars' clocks out of `V_base` | `Atomicity` |
 | Read a def at its stored clock rather than the snapshot | `Consistency` |
-| Read from a snapshot built from written vars only (`MCSkew.cfg`) | `Isolation` |
+| Read from a snapshot built from written vars only (`MCSkew.cfg`, `MCCycle.cfg`) | `Isolation` |
+| The same, with `Isolation` weakened to detect only reciprocal pairs (`MCCycle.cfg`) | `Isolation` |
 | Drop weak fairness on propagation | `EventuallyComplete` |
 
-In `MCSemantics.cfg`, `Isolation` can't fail even under the last mutation:
-each transaction's `V_base` includes the clocks of the vars it writes, and
-with these four transactions no stale read closes a cycle. The write-skew
-pair in `MCSkew.cfg` is the instance where it can.
+In `MCSemantics.cfg`, `Isolation` can't fail even under the stale-snapshot
+mutation: each transaction's `V_base` includes the clocks of the vars it
+writes, and with these four transactions no stale read closes a cycle. The
+write-skew pair in `MCSkew.cfg` is an instance where it can. `MCCycle.cfg`
+adds the cycle of three transactions the plan asks for (`ta -> tc -> tb ->
+ta` under the mutation), which a check for reciprocal pairs alone misses.
+`MCSparse.cfg` runs every check on defs whose sources leave out some vars,
+which the other instances don't.
 
 ### Not modeled
 

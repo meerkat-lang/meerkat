@@ -6,6 +6,12 @@ semantics. This document is task SC in the
 It does not change the implementation or the
 [sequential design](sequential-code-updates.md).
 
+"The implementation" below means the implementation the sequential design
+specifies, which is planned work (units E2 and I of the
+[sequential plan](../plan/sequential-code-updates-plan.md)). Today's update
+path evaluates var initializers and installs other declarations without
+evaluating them, so this document is not evidence about current behavior.
+
 ## The question
 
 The sequential design commits a code update as one transaction. The
@@ -66,23 +72,45 @@ the locks. This is the same argument the plan uses for data transactions,
 from M1 to A0. It doesn't need Theorem 8. The rest of this document asks what
 that single step is in the draft.
 
-**An atomic block is one patch.** The implementation installs only the last
-binding and value of each member ("Repeated declarations"). Intermediate
-bindings, values and evaluations are internal computation that no other
-transaction observes. So an atomic block maps to one patch. Its declarations
-are the final bindings, whose destinations are distinct as T-Var and T-Def
-require. Its initial values are the final staged values of the vars it
-declares. The draft's sequential composition (§3.3.4) would also install the
-intermediate versions. The collapsed patch is more faithful to the
-implementation, because the implementation never creates them.
+**An atomic block installs one patch.** The implementation evaluates the
+block's steps in source order against its staged view, and installs only the
+last binding and value of each member ("Repeated declarations").
+Intermediate bindings, values and evaluations are internal computation that
+no other transaction observes. So the patch an atomic block installs has the
+final bindings as its declarations, whose destinations are distinct as T-Var
+and T-Def require, and the final staged values of the vars it declares as
+its initial values. The draft's sequential composition (§3.3.4) would also
+install the intermediate versions. The collapsed patch is more faithful to
+the implementation, because the implementation never creates them.
+
+The collapsed patch is the output of evaluation, not its input. Evaluating
+the final declarations alone would give the wrong values: in
+`atomic { update s { var x = x + 1; } update s { var x = x * 2; } }`, the
+final declaration `var x = x * 2` against a committed `x = 1` gives 2, not
+`(1 + 1) * 2 = 4`. So the step that produces the patch takes the ordered
+steps as its input. An intermediate initializer that fails aborts the
+update, and the committed reads of intermediate steps count toward the
+update's reads even when their declarations don't survive.
 
 **Committed reads.** Let `R_u` be the set of committed members that the
-update's evaluation reads. That covers initializers and the defs and
-functions they call. A read of a binding staged by an earlier step is not a
-committed read. When a staged def is read, the committed members that its
-evaluation reads are added to `R_u`. A read of a redeclared member before its
-redeclaration, as in `var x = x + 1`, is a committed read of the old version.
-Final def evaluation is not included in `R_u` (see the next point).
+update's evaluation actually reads, over all its steps. That covers
+initializers and the defs and functions they call. A read of a binding staged
+by an earlier step is not a committed read. When a staged def is read, the
+committed members that its evaluation reads are added to `R_u`. A read of a
+redeclared member before its redeclaration, as in `var x = x + 1`, is a
+committed read of the old version. Final def evaluation is not included in
+`R_u` (see the next point).
+
+`R_u` depends on the values read: an initializer
+`if flag then x else y` reads `x` or `y`, not both. Checking can't know which
+without evaluating. So two sets play different roles:
+- `R_u`, the actual reads, gives the event's causal edges, as the reads of a
+  value transaction do in Client-Transaction. The implementation takes locks
+  on these reads.
+- `R̂_u`, a sound static bound on `R_u` computed without evaluation, covers
+  every branch (as the sequential design's "Checking without execution"
+  requires). It is the footprint for typing and for Theorem 8, which already
+  asks for "common sound read and write bounds".
 
 **Final def evaluation is internal propagation.** Before commit, the
 implementation evaluates every def the update introduces or replaces whose
@@ -184,16 +212,18 @@ expression initializers.
 **Commutation.** Theorem 8 assumes fixed initializers. With expression
 initializers it needs one more premise, and it then follows from the theorem
 as stated. For a code update, put `C_i` = the declared names,
-`R_i = R_u` and `W_i = ∅`, so `M_i = C_i`. Take `R_i*` in the initial
+`R_i = R̂_u` and `W_i = ∅`, so `M_i = C_i`. Take `R_i*` in the initial
 active graph, as T-Par does. Assume Theorem 8's three disjointness premises
 with these sets.
 
 *Corollary.* With these footprints, the conclusion of Theorem 8 holds for
 code updates whose initializers are expressions.
 
-*Argument.* The other operation modifies no name in `R_i*`. So the committed
-values and bindings that `U`'s evaluation reads are the same in both orders,
-and each initializer computes the same value `v_x` in both. With those
+*Argument.* The other operation modifies no name in `R_i*`, which contains
+every committed member `U`'s evaluation can read. So the committed values and
+bindings `U` reads are the same in both orders: its evaluation takes the same
+branches, performs the same actual reads, and computes the same value `v_x`
+for each initializer. With those
 values as its fixed initializers, `U` meets Theorem 8's premise, and the
 theorem gives the conclusion.
 
@@ -218,33 +248,37 @@ Amend §§5–6 so that a code update is one event `t`, with an installation
 patch `p_t`, initializing writes `w_t` and a read set. The changes:
 
 1. **T-Var takes an expression.** It checks `e` and synthesizes its effect
-   `δ`. T-Update then returns `⟨Δ_u, R, ∅⟩`, where `R` is the set of
-   committed reads (`R_u` above), rather than `⟨Δ_u, ∅, ∅⟩`. The judgment
+   `δ`, which covers both branches of a conditional (C-If). T-Update then
+   returns `⟨Δ_u, R, ∅⟩`, where `R` is the static bound on committed reads
+   (`R̂_u` above), rather than `⟨Δ_u, ∅, ∅⟩`. The judgment
    already has the slot. Which environment checks `e` (the preceding view, or
    `Δ ⊎ Δ_u`) is the existing open question on intermediate checking
    environments. This change doesn't settle it.
 2. **Definition 10.** Drop "code installations have `w_t = ∅`". Require that
    `dom(w_t)` consists of versions `p_t` installs, until #297 allows writes to
    existing vars.
-3. **The installation clause (§6).** The step checks typing and acyclicity as
-   before. It evaluates the initializers against the committed state, with
-   the event's earlier staged declarations laid over it. Then it adds one
-   fresh event. That event is ordered after the earlier installations of each
-   name it changes, as now. Following Client-Transaction, it is also ordered
-   after `A_f` for each committed read `f`, including old versions of names it
-   redeclares. New source versions start concrete, each holding the value
-   written by `w_t`, with history `H*_x` computed in the extended log, as for
-   any source write. New def versions start at `˝`, as now. Evaluation is a
-   premise of the step, so failure means no step.
+3. **The installation clause (§6).** The step takes the update's ordered
+   steps as input, not only the collapsed patch. It checks typing and
+   acyclicity as before. It evaluates the steps in source order against the
+   committed state, with the earlier steps' staged declarations and values laid
+   over it, and only then forms the collapsed patch `p_t` and the final writes
+   `w_t`. Then it adds one fresh event. That event is ordered after the earlier
+   installations of each name it changes, as now. Following Client-Transaction,
+   it is also ordered after `A_f` for each actual committed read `f` in `R_u`,
+   including old versions of names it redeclares and reads by steps that don't
+   survive. New source versions start concrete, each holding the value written
+   by `w_t`, with history `H*_x` computed in the extended log, as for any
+   source write. New def versions start at `˝`, as now. Evaluation is a premise
+   of the step, so failure means no step.
 4. **Consequences.** Definition 11 needs no change: `K@H` already makes `t`
-   mandatory at each source it writes, and an event that installs only defs
-   is still not mandatory. In Definition 12, the remark that a new source's
-   literal "does not agree until an initializing value transaction has
-   written that version" no longer arises, because the installing event
-   writes it. Theorem 6's premise that each active source version "is initial
-   or has a committed write" becomes an invariant.
+   mandatory at each source it writes, and an event that installs only defs is
+   still not mandatory. In Definition 12, the remark that a new source's
+   literal "does not agree until an initializing value transaction has written
+   that version" no longer arises, because the installing event writes it.
+   Theorem 6's premise that each active source version "is initial or has a
+   committed write" becomes an invariant.
 5. **Theorem 8.** Use the footprints from Alternative A's corollary:
-   `R_i = R_u`, `W_i = ∅` and `M_i = C_i`. Drop "by separate writes". The
+   `R_i = R̂_u`, `W_i = ∅` and `M_i = C_i`. Drop "by separate writes". The
    proof idea is unchanged: the other operation doesn't touch `R_i*`, so the
    initializers compute the same values in both orders.
 

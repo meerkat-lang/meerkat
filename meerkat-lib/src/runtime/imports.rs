@@ -216,6 +216,9 @@ impl<'a> Imports<'a> {
         };
         let service = codec::decode_source_response(path, source)?;
         if service != expected {
+            log::warn!(
+                "Ignoring import reply for '{service}': request {request_id} expected '{expected}'"
+            );
             return Ok(Vec::new());
         }
         self.on_recv_source(source, &service, base_dir)
@@ -426,32 +429,30 @@ impl<'a> Imports<'a> {
     /// Errors:
     ///   `Error`: If retry limit has been exceeded for any request
     pub fn poll_timeouts(&mut self) -> Result<Vec<ImportCommand>> {
+        self.poll_timeouts_at(Instant::now())
+    }
+
+    fn poll_timeouts_at(&mut self, now: Instant) -> Result<Vec<ImportCommand>> {
         let mut to_retry = Vec::new();
-        let mut failed_service = None;
 
         for (msg_id, pending) in &self.pending_network {
-            let elapsed = pending.start_time.elapsed().as_secs();
-            if elapsed >= INDIVIDUAL_IMPORT_TIMEOUT_SECS {
-                let next_retry = pending.retry_count + 1;
-                if next_retry > MAX_IMPORT_RETRIES {
-                    failed_service = Some((pending.service_name.clone(), MAX_IMPORT_RETRIES));
-                    break;
+            // A retry retires the previous request ID. Give slow peers a
+            // longer window each time, or every reply could arrive too late.
+            let timeout = INDIVIDUAL_IMPORT_TIMEOUT_SECS * (1 + u64::from(pending.retry_count));
+            if now.duration_since(pending.start_time).as_secs() >= timeout {
+                if pending.retry_count >= MAX_IMPORT_RETRIES {
+                    return Err(Error::Message(format!(
+                        "Import fetch failed for service '{}' after {} retries: no reply within {timeout}s",
+                        pending.service_name, MAX_IMPORT_RETRIES
+                    )));
                 }
                 to_retry.push(*msg_id);
             }
         }
 
-        let cause = format!("no reply within {}s", INDIVIDUAL_IMPORT_TIMEOUT_SECS);
-        if let Some((svc, max_retries)) = failed_service {
-            return Err(Error::Message(format!(
-                "Import fetch failed for service '{}' after {} retries: {}",
-                svc, max_retries, cause
-            )));
-        }
-
         let mut retry_cmds = Vec::new();
         for msg_id in to_retry {
-            if let Some(cmd) = self.on_send_failure(msg_id, &cause)? {
+            if let Some(cmd) = self.on_send_failure(msg_id, "no reply")? {
                 retry_cmds.push(cmd);
             }
         }
@@ -795,6 +796,70 @@ mod tests {
             panic!("expected an import request")
         };
         *request_id
+    }
+
+    fn one_pending_import(interner: &mut Interner, retries: u8) -> (Imports<'_>, u64, MessageId) {
+        let ast = parser::parse_string("import A\n", interner).unwrap();
+        let peer = "/ip4/127.0.0.1/tcp/9000";
+        let urls = HashMap::from([("A".into(), peer.into())]);
+        let (mut imports, cmds) = Imports::new(
+            interner,
+            urls,
+            &ast,
+            Path::new(""),
+            "/ip4/127.0.0.1/tcp/8000",
+        )
+        .unwrap();
+        let sent = MessageId(7);
+        imports.register_sent_command(sent, "A".into(), peer.into(), retries);
+        (imports, request_id(&cmds[0]), sent)
+    }
+
+    #[test]
+    fn slow_peer_can_answer_a_retry_after_the_first_attempt_timed_out() {
+        use std::time::Duration;
+
+        let mut interner = Interner::new();
+        let (mut imports, first, sent) = one_pending_import(&mut interner, 0);
+        let start = imports.pending_network[&sent].start_time;
+        let timeout = Duration::from_secs(INDIVIDUAL_IMPORT_TIMEOUT_SECS);
+        let retry = imports
+            .poll_timeouts_at(start + timeout)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let current = request_id(&retry);
+        let (_, service, url, count) = retry;
+        let sent = MessageId(8);
+        imports.register_sent_command(sent, service, url, count);
+
+        // Simulate a round trip just longer than the initial deadline.
+        let start = imports.pending_network[&sent].start_time;
+        let arrival = start + timeout + Duration::from_millis(500);
+        assert!(imports.poll_timeouts_at(arrival).unwrap().is_empty());
+        imports.on_code_error(first, "late").unwrap();
+        imports
+            .on_code_response(current, "A.mkt", "service A {}", Path::new(""))
+            .unwrap();
+        assert!(imports.is_done());
+    }
+
+    #[test]
+    fn final_import_timeout_reports_the_last_response_window() {
+        use std::time::Duration;
+
+        let mut interner = Interner::new();
+        let (mut imports, _, sent) = one_pending_import(&mut interner, MAX_IMPORT_RETRIES);
+        let seconds = INDIVIDUAL_IMPORT_TIMEOUT_SECS * (1 + u64::from(MAX_IMPORT_RETRIES));
+        let deadline = imports.pending_network[&sent].start_time + Duration::from_secs(seconds);
+        assert!(imports
+            .poll_timeouts_at(deadline - Duration::from_millis(1))
+            .unwrap()
+            .is_empty());
+        let err = imports.poll_timeouts_at(deadline).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains(&format!("no reply within {seconds}s")));
     }
 
     #[test]

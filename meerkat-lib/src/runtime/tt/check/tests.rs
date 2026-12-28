@@ -1578,3 +1578,31 @@ fn test_insert_inferred_row_diagnostics() {
         ))
     );
 }
+
+/// Verify that an action can't assign to a def, in a service or a test block,
+/// even through a local of the same name, since an assignment always writes
+/// the member. Assignments to vars and to other locals are still accepted
+/// (#293)
+#[test]
+fn test_assign_to_def_is_rejected() {
+    let rejected = Err("type check error: cannot assign to def 'd' in service 's'.".to_string());
+    let service = "service s { var x = 1; def d = x + 1;";
+    for body in [
+        "pub def bump = action { d = 10; }; }",
+        "pub def f = action { let d = 1; d = 2; }; }",
+        "} @test(s) { d = 10; }",
+    ] {
+        assert_eq!(
+            check_source(&format!("{service} {body}")),
+            rejected,
+            "{body}"
+        );
+    }
+    for body in [
+        "pub def setx = action { x = 5; }; }",
+        "pub def f = action { let z = 1; z = 2; }; }",
+        "} @test(s) { x = 5; }",
+    ] {
+        assert_eq!(check_source(&format!("{service} {body}")), Ok(()), "{body}");
+    }
+}

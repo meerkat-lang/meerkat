@@ -1644,6 +1644,20 @@ impl Manager {
         tid: &TxnId,
     ) -> Result<(ServiceNetId, Symbol), Blocked> {
         self.ensure_service_visible(service, Some(tid))?;
+        // The type checker rejects this too, but a write can arrive from
+        // code this node didn't check, such as another node's (#293)
+        if self
+            .services
+            .get(&service)
+            .is_some_and(|svc| svc.defs.contains_key(&member))
+        {
+            return Err(EvalError::TypeError(format!(
+                "cannot assign to def '{}' in service '{}'",
+                self.interner.get(member),
+                self.interner.get(service)
+            ))
+            .into());
+        }
         self.lock(tid, Want::Write(service, member, false))?;
         let key = (self.service_net_id_for_name(service), member);
         self.invalidate(tid, key.clone());

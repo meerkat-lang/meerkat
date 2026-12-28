@@ -335,6 +335,11 @@ pub enum Error {
         service: Symbol,
         member: Symbol,
     },
+    /// An action assigns to a def, whose value only its expression may set (#293)
+    AssignToDef {
+        service: Symbol,
+        member: Symbol,
+    },
 }
 
 impl std::fmt::Display for Error {
@@ -384,6 +389,13 @@ impl std::fmt::Display for Error {
                     f,
                     "dependency cycle detected at service '{:?}', member '{:?}'.",
                     service, member
+                )
+            }
+            Error::AssignToDef { service, member } => {
+                write!(
+                    f,
+                    "cannot assign to def '{:?}' in service '{:?}'.",
+                    member, service
                 )
             }
         }
@@ -933,6 +945,22 @@ impl<'a, 'b> Context<'a, 'b> {
                 Ok(())
             }
             ActionStmt::Assign { name, expr } => {
+                // Only a var's value may be assigned; a def's comes from its
+                // expression (#293). Checked before locals: an assignment
+                // always writes the service's member, even one a local
+                // shadows, and a test block binds members as locals
+                if let Some(svc) = self.current_service {
+                    let is_def = self
+                        .find_service_decls(svc)?
+                        .iter()
+                        .any(|d| matches!(d, Decl::DefDecl { name: def, .. } if def == name));
+                    if is_def {
+                        return Err(Error::AssignToDef {
+                            service: svc,
+                            member: *name,
+                        });
+                    }
+                }
                 let ty = if let Some(local_ty) = env.find(*name) {
                     local_ty.clone()
                 } else if let Some(svc) = self.current_service {

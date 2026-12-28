@@ -170,11 +170,11 @@ transcribes the rules; its review confirms that the clock order is the
 intended order of transactions, and that isolation is stated over conflicts.
 
 Atomicity, isolation, consistency and glitch freedom are claimed for
-executions in which no participant restarts after voting, as M1's
-refinement is checked ("Faults and progress"). Before durability, such a
-restart loses the participant's prepared writes, and so does a browser
-originator that vanishes after voting with local writes. For those
-executions the claim is the weaker safety property: the loss is never
+executions in which no participant loses its state after voting: none
+restarts after voting, and no browser originator vanishes after voting with
+local writes. M1's refinement is checked on the same executions ("Faults and
+progress"). Before durability, either event loses the participant's prepared
+writes. For those executions the claim is the weaker safety property: the loss is never
 reported as a successful delivery, and the coordinator records a fault if
 it observes the loss. Reporting a fault doesn't restore atomicity.
 

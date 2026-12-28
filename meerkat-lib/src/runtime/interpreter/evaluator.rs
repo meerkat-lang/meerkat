@@ -278,17 +278,18 @@ async fn eval_inner(
                         return Ok(Value::Bool { val: val1 == val2 });
                     }
                     (Value::Range { start: s1, end: e1 }, Value::Range { start: s2, end: e2 }) => {
+                        // Empty ranges are equal whatever their bounds, since
+                        // each of them equals `[]`
+                        let both_empty = s1 >= e1 && s2 >= e2;
                         return Ok(Value::Bool {
-                            val: s1 == s2 && e1 == e2,
+                            val: both_empty || (s1 == s2 && e1 == e2),
                         });
                     }
-                    (Value::List { .. }, Value::Range { .. })
-                    | (Value::Range { .. }, Value::List { .. }) => {
-                        if let (Some(l1), Some(l2)) =
-                            (val1.to_list_elements(), val2.to_list_elements())
-                        {
-                            return Ok(Value::Bool { val: l1 == l2 });
-                        }
+                    (Value::List { vals }, Value::Range { start, end })
+                    | (Value::Range { start, end }, Value::List { vals }) => {
+                        return Ok(Value::Bool {
+                            val: list_equals_range(vals, *start, *end),
+                        });
                     }
                     _ => {}
                 }
@@ -476,6 +477,19 @@ fn record_field(val: &Value, field: Symbol) -> Result<Value, EvalError> {
             "member access on a non-record value".to_string(),
         )),
     }
+}
+
+/// Whether a list has the same elements as `start..end`
+///
+/// The range isn't built: its bounds can come from a remote write or from a
+/// peer, and a list of all its elements may not fit in memory.
+fn list_equals_range(vals: &[Value], start: i32, end: i32) -> bool {
+    let range_len = (i64::from(end) - i64::from(start)).max(0);
+    i64::try_from(vals.len()) == Ok(range_len)
+        && vals
+            .iter()
+            .zip(start..end)
+            .all(|(v, i)| *v == Value::Int { val: i })
 }
 
 async fn eval_tuple(
@@ -972,17 +986,6 @@ mod tests {
         let range_val = eval(&range_expr, &[], &mut ctx).await.unwrap();
         assert_eq!(range_val, Value::Range { start: 0, end: 3 });
 
-        // Test range evaluates to list elements correctly
-        let elements = range_val.to_list_elements().unwrap();
-        assert_eq!(
-            elements,
-            vec![
-                Value::Int { val: 0 },
-                Value::Int { val: 1 },
-                Value::Int { val: 2 },
-            ]
-        );
-
         // Test equality between list and range
         let eq_expr = Expr::Binop {
             op: BinOp::Eq,
@@ -1019,6 +1022,60 @@ mod tests {
         };
         let eq_val_2 = eval(&eq_expr_2, &[], &mut ctx).await.unwrap();
         assert_eq!(eq_val_2, Value::Bool { val: true });
+    }
+
+    /// A list and a range compare by their elements, without building the
+    /// range: one with the largest bounds would need far more memory than the
+    /// node has.
+    #[tokio::test]
+    async fn test_list_and_range_equality() {
+        let mut handle = ManagerHandle::new(Manager::new(Interner::new()));
+        let mut ctx = EvalContext {
+            handle: &mut handle,
+            service_name: Symbol::empty(),
+            txn: None,
+        };
+
+        let int = |val: i32| Expr::Literal {
+            val: Value::Int { val },
+        };
+        let list = |vals: &[i32]| Expr::List(vals.iter().map(|n| int(*n)).collect());
+        let range = |start: i32, end: i32| Expr::Range {
+            start: Box::new(int(start)),
+            end: Box::new(int(end)),
+        };
+
+        let cases = [
+            (list(&[1]), range(0, i32::MAX), false),
+            (list(&[1]), range(i32::MIN, i32::MAX), false),
+            (list(&[]), range(i32::MAX, i32::MIN), true),
+            (list(&[]), range(5, 5), true),
+            (list(&[]), range(0, 1), false),
+            (list(&[0, 1, 2]), range(0, 3), true),
+            (list(&[0, 1, 3]), range(0, 3), false),
+            (list(&[0, 1]), range(0, 3), false),
+            (list(&[0, 1, 2, 3]), range(0, 3), false),
+            (list(&[-1, 0]), range(-1, 1), true),
+            (range(0, 0), range(5, 5), true),
+            (range(0, 0), range(5, 4), true),
+            (range(0, 0), range(0, 1), false),
+            (range(0, 3), range(0, 3), true),
+            (range(0, 3), range(1, 4), false),
+        ];
+        for (left, right, expected) in cases {
+            for (expr1, expr2) in [(&left, &right), (&right, &left)] {
+                let eq = Expr::Binop {
+                    op: BinOp::Eq,
+                    expr1: Box::new(expr1.clone()),
+                    expr2: Box::new(expr2.clone()),
+                };
+                assert_eq!(
+                    eval(&eq, &[], &mut ctx).await.unwrap(),
+                    Value::Bool { val: expected },
+                    "{expr1:?} == {expr2:?}"
+                );
+            }
+        }
     }
 
     /// Two records compare by the same equality lists already use for their

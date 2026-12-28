@@ -22,7 +22,21 @@ issues and branches before starting a unit.
 | After E2 and F | K (#297: statements other than updates in `atomic` blocks); its table-migration test lands with or after T2 |
 | After task 12 and E2 | I (def steps and def reads during an update: #267 on one node), then H2 (full local type/kind migration execution) |
 | After local migration and the required peer/protocol support | H3 (distributed client validation and Sources evidence) |
-| Designed alongside #28, built after #213 | J (remote participation: #180, and #267 across nodes) |
+| After E2, I and the decision layer of the [distributed transactions plan](distributed-transactions-plan.md) | J (remote participation: #180, and #267 across nodes), planned there as slices J1–J5 |
+
+**Paper milestones (2026-12-28).** The
+[distributed transactions plan](distributed-transactions-plan.md) groups
+these units into feature milestones for the first paper. Milestone 2
+(sequential code updates on one node, committed) is A, B, C, D1, X, E1, E2,
+F, task 12 and I, with E2's migration restriction kept. It also rejects
+kind changes that E2 would otherwise keep from main, such as type-preserving
+def-to-var changes, and function or action replacements whose effects exceed
+the old ones or can't be established (task IB in that plan, which extends
+the effects analysis to summarize actions' reads and writes). Milestone 4
+(interface-changing updates on one node) is D2, H1 and H2, and milestone 5
+adds H3 and G; both are stretch goals. D2's effect-system investigation
+starts as soon as E1 lands, because its report decides whether milestone 4
+joins the paper's target. T and K are application support, outside the milestones.
 
 #265 can close when its agreed availability/ordering evidence passes through
 static checks and real execution, not merely when E lands. Include G if peer
@@ -458,6 +472,9 @@ flight or retained in an input cache from an old version when the update
 commits. Coordinate with J for
 atomic migrations spanning owners. Individual static metadata/checking work
 can land earlier, but remote execution claims require protocol evidence.
+Remote clients are found through interface-dependency registration (#166),
+and they vote on the update: slices J4 and J5 of the
+[distributed transactions plan](distributed-transactions-plan.md).
 
 ### Task 12 (separate workstream)
 
@@ -573,6 +590,15 @@ Migrating table rows with `let old = s.t;`, a re-declaration of `t`, and
 which E2 refuses until T2; land that test with or after T2.
 
 ### J. Remote participation (#180, and #267 across nodes)
+
+**Update, 2026-12-28:** review subject 1 is decided by
+[Distributed transactions](../design/distributed-transactions.md):
+owner-evaluated steps on a transaction layer shared with data transactions,
+with finalization, a freeze and an explicit `Prepare`. The
+[distributed transactions plan](distributed-transactions-plan.md) replaces
+the review subjects below with slices J1–J5, after E2, I and its own
+decision-layer slices. The evidence listed here still applies. The original
+text follows.
 
 Designed with #191 alongside #28, built after #213. #286 (serializing tables,
 `fold`, `map`, actions and lambdas in remote updates) is a

@@ -494,8 +494,8 @@ decided commit and then forgotten it:
 Node incarnations make that last distinction possible ("Requirements on the
 in-memory design now").
 
-What the caller sees while acknowledgements are outstanding is an open
-question ("Open questions").
+The caller sees success once the decision is recorded, even while
+acknowledgements are outstanding ("Open questions", item 1).
 
 ### Releasing locks at each node's commit
 
@@ -639,7 +639,13 @@ Presumed abort comes from R*, and is the usual variant of 2PC:
 - A participant that only read votes "read-only". It logs nothing and takes
   no part in phase 2. Its vote still reports the history of what it read, so
   the `V_new` the coordinator computes from reported histories covers those
-  reads (§7.2).
+  reads (§7.2). Until durability, read-only participants hold their locks
+  until the decision instead (strict two-phase locking), so the
+  coordinator's decision stays the commit point a model can map to the
+  semantics. Released at prepare, a read could be overwritten and committed
+  over before its transaction's decision. The
+  [implementation plan](../plan/distributed-transactions-plan.md) adds the
+  optimization with durability, where it also saves log writes.
 
 A crash before the vote means abort. That fits suspendable execution, where a
 running execution (a task and its stack) can't be saved anyway. **Before the
@@ -867,12 +873,14 @@ outside the semantics. Nothing here asks it to change.
 
 **[The roadmap](../plan/roadmap.md).** The first paper claims atomicity for
 transactions and code updates, and requires an implementation with no bugs
-that affect its consistency claims. Steps 1–6 of "Order of work" serve that
+that affect its consistency claims. Steps 1–7 of "Order of work" serve that
 claim: they make the implementation atomic under the failures the semantics
-leaves out. Durability, interposition and browser storage come after the
-paper. The paper's performance evaluation includes the cost of transactional
-updates. Flat, parallel decision delivery changes that cost, so measure after
-step 3, and report the decision phase separately from execution.
+leaves out. Step 8 is a stretch goal for the paper (milestones 4 and 5 of the
+[implementation plan](../plan/distributed-transactions-plan.md)).
+Durability, interposition and browser storage come after the paper. The
+paper's performance evaluation includes the cost of transactional updates.
+Flat, parallel decision delivery changes that cost, so measure after step 3,
+and report the decision phase separately from execution.
 
 **[Design for code updates](code-updates.md).** Its "Coordination" section
 runs the type checker again when the update commits, against the
@@ -991,15 +999,21 @@ update history it says replay needs comes from the log described here.
 ## Open questions
 
 1. **What the caller sees** after the decision but before every
-   acknowledgement (#191, item 3). Options:
-   - success once the decision is recorded, with outstanding participants
-     reported separately;
-   - an error, as after #189;
-   - success, with shutdown blocking on or reporting outstanding
-     acknowledgements.
+   acknowledgement (#191, item 3). Decided on 2026-12-27: success once the
+   decision is recorded, the standard 2PC answer. After the decision the
+   outcome can't change, and an error would invite a retry that applies the
+   transaction twice. Two things go with it:
+   - a fault, such as an **unknown** reply to `Commit`, is reported through
+     diagnostics that `@test` can see;
+   - shutdown waits for outstanding deliveries, up to a deadline, and
+     reports any still outstanding when it exits. That narrows the window
+     without closing it. Before durability, a coordinator that exits with
+     deliveries outstanding loses them, as a crash would, and participants
+     that haven't received the decision stay Prepared.
 
-   With retry and status queries in place, the first is the honest 2PC
-   answer.
+   Before durability, "recorded" means in memory, so success means the
+   transaction commits unless the coordinator crashes, within the scope in
+   "Goals and scope".
 2. **Glitch freedom** when locks are released at each node's commit ("Releasing
    locks at each node's commit"). Whether `forward_commit`'s current rule
    guards anything besides transactional reads.
@@ -1033,6 +1047,10 @@ update history it says replay needs comes from the log described here.
 
 ## Order of work
 
+The [implementation plan](../plan/distributed-transactions-plan.md) breaks
+these steps into reviewable slices, orders them with the sequential code
+updates work, and plans the model checking that supports them.
+
 1. Node incarnations on every reply under a transaction, checked from first
    contact, including seeding request ids (#397).
 2. Explicit transaction states at each node: a Prepared state, outcome
@@ -1048,15 +1066,22 @@ update history it says replay needs comes from the log described here.
    idle Active participants with the `Commit` payload in a committed reply,
    the shutdown contract, and the caller-visible outcome. Extend
    `commit_failure_test.rs` as #191's item 7 describes.
-5. Release locks at each node's commit, after the glitch-freedom
+5. Server coordination for transactions a browser starts: the browser
+   registers the transaction with its server before the first remote
+   request, and the server aborts an undecided transaction whose originator
+   stays silent past a deadline ("Requirements on the in-memory design now",
+   item 3).
+6. Release locks at each node's commit, after the glitch-freedom
    verification and its tests.
-6. #180 on the shared layer: write-set kinds including staged code, the
-   finalize, freeze and prepare phases, checks moved into finalization under
-   definition read locks, code-update steps evaluated by their owners (unit J
-   of #390), interface-dependency registration (#166), and dependents as
-   voting participants. Update the "Coordination" section of
-   [Design for code updates](code-updates.md) to match.
-7. Later:
+7. #180 on the shared layer, for updates that preserve interfaces:
+   write-set kinds including staged code, the finalize, freeze and prepare
+   phases, checks moved into finalization under definition read locks, and
+   code-update steps evaluated by their owners (unit J of #390). Update the
+   "Coordination" section of [Design for code updates](code-updates.md) to
+   match.
+8. For type and kind changes across nodes: interface-dependency registration
+   (#166), and dependents as voting participants.
+9. Later:
    - durability (log, checkpoint, recovery), and which state it saves;
    - interposition at DVM boundaries;
    - durable browser nodes;
@@ -1117,7 +1142,8 @@ scenarios for delayed old values and retained inputs are required too.
 
 ## Effect on existing issues
 
-- **#191:** the milestone in steps 1–6 of "Order of work" assumes the
+- **#191:** the milestone in steps 1–4 and 6 of "Order of work" (the
+  plan's slices D1–D5; step 6 is part of D3's flat delivery) assumes the
   coordinator stays alive and does not cover a participant that restarts
   after voting, which #191's original scope included. That case needs
   durability, and #191's scope now says so. The design's scope still grows
@@ -1127,11 +1153,14 @@ scenarios for delayed old values and retained inputs are required too.
   deliberately prepares for it, though it still doesn't implement it. Item 2's
   reliance on `Commit` being idempotent for an unknown transaction is
   replaced by outcome records. Items 1 and 4 (the obligation and the status
-  query) stand. Item 3 stays open. Flat delivery resolves the
+  query) stand. Item 3 is decided ("Open questions", item 1). Step 5,
+  server coordination for transactions a browser starts, is #402. Flat
+  delivery resolves the
   repeated-decision and intermediate-retirement cases recorded in its
   comments.
 - **#180:** resolved through decisions 3–5 on the shared layer, after #191's
-  decision-phase work.
+  decision-phase work: step 7 for updates that preserve interfaces, and
+  step 8 with #166 for type and kind changes across nodes.
 - **#54 and #302 notes:** under flat delivery inside a domain, a participant
   hears each decision once. The **covered** answer remains for
   sub-coordinators.

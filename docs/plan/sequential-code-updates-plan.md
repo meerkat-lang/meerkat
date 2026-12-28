@@ -31,7 +31,8 @@ these units into feature milestones for the first paper. Milestone 2
 F, task 12 and I, with E2's migration restriction kept. It also rejects
 kind changes that E2 would otherwise keep from main, such as type-preserving
 def-to-var changes, and function or action replacements whose effects exceed
-the old ones (task IB in that plan). Milestone 4
+the old ones or can't be established (task IB in that plan, which extends
+the effects analysis to summarize actions' reads and writes). Milestone 4
 (interface-changing updates on one node) is D2, H1 and H2, and milestone 5
 adds H3 and G; both are stretch goals. D2's effect-system investigation
 starts as soon as E1 lands, because its report decides whether milestone 4

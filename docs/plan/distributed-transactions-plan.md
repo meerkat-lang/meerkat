@@ -134,7 +134,7 @@ Checked 2026-12-28 on `main`, after #399 merged. Paths are under
 | `runtime/txn.rs` `TxnEntry::participants_frozen` | Freezes commit recipients before commit | D3, D4 |
 | `runtime/manager/mod.rs` `begin_participant_commit` | Refuses to commit while an execution is still running (`active_execs == 0` guard) | D4 (becomes a no vote) |
 | `runtime/manager/mod.rs` `commit_stamp` | Computes `V_new` from `participant_history` reported in `ActionResponse` | D4 (histories reported with votes) |
-| `net/types.rs` `MeerkatMessage` | `ActionResponse` carries `history` and `writes`; responses carry `success` flags (#178) | D1, D2, D3 |
+| `net/types.rs` `MeerkatMessage` | `ActionResponse` carries `history` and `writes`; responses carry `success` flags (#178) | #178's PR, then D1, D2, D3 |
 | `runtime/update.rs` `try_apply` | Evaluates initializers, installs and commits locally, then sends `UpdateServiceRequest` as source text (`format_update_source`) | J1, J2, J3 |
 | `runtime/update.rs` `install` | Reruns static checks and `check_graphs` at commit | J3 (checks move to finalization) |
 | `runtime/manager/mod.rs` `admit_update` | A remote owner installs and commits on its own; it never votes | J2, J3 |
@@ -463,9 +463,20 @@ initializer runs, an update is rejected as unsupported if it:
 - changes a member's value type;
 - replaces a function- or action-valued member with one whose latent reads
   or writes, or the member types they expect, aren't covered by the old
-  one's, as the existing effects analysis summarizes them;
-- redeclares a member whose bound the value-based analysis can't establish,
-  such as a var that holds functions or actions.
+  one's;
+- replaces a member whose bounds IB can't establish, or redeclares a var
+  that holds functions or actions.
+
+The existing effects analysis (`runtime/graphs/effects.rs`) summarizes the
+reads of functions, but it gives actions no summary (`Expr::Action` yields
+none) and records no writes. So IB extends it with the minimum needed: an
+action's reads and writes, with the member types it expects, collected from
+its body and, transitively, from the actions and functions it calls when
+the analysis can resolve the callee. When it can't, as for a call through a
+function- or action-valued var or a parameter, the bounds aren't
+established and a replacement is rejected. That keeps updates to what an
+action does in the committed milestones, while higher-order cases wait for
+the effect system (milestone 4).
 
 This narrows main's current behavior on purpose. Existing tests of
 def-to-var changes, such as the `test_update_def_to_var_*` tests in
@@ -477,8 +488,12 @@ rules. Tests:
 - a kind change is rejected, including a type-preserving def-to-var change;
 - a type change is rejected;
 - replacing a function or action with one that reads or writes members
-  beyond the old one's, or expects other types for them, is rejected;
-- replacing one with a body inside those bounds is accepted;
+  beyond the old one's, or expects other types for them, is rejected,
+  including an action that writes an additional member;
+- replacing a function, or an action whose callees are all resolved, with a
+  body inside those bounds is accepted;
+- replacing an action that calls through a function- or action-valued var
+  is rejected, because its bounds can't be established;
 - each rejection happens before any initializer runs, and leaves state and
   services unchanged.
 
@@ -539,7 +554,7 @@ added cases, by slice and milestone:
 | A staged read, write and read again across A, then B, then A | J2 | 3 |
 | A same-type replacement with delayed and retained old values and an unchanged data clock: the incompatible old inputs are rejected | V1 (local and remote consumers), J3 | 2, 3 |
 | A consumer combining an unchanged producer's original version with an updated producer's new one is accepted | V1, J3 | 2, 3 |
-| Updates outside the committed subset (kind changes, type changes, functions or actions whose effects exceed the old ones) are rejected before publication | IB | 2, 3 |
+| Updates outside the committed subset (kind changes, type changes, functions or actions whose effects exceed the old ones or can't be established) are rejected before publication | IB | 2, 3 |
 | Competing `f := g` and `g := f` on different nodes | J3 | 3 |
 
 The design's earlier tests (delayed `Commit` delivery, transactional
@@ -598,7 +613,7 @@ here.
 ## Issue closure
 
 - #397 after D1.
-- #178 after D2.
+- #178 after its own PR, which lands before D2.
 - #191 after D5, in its narrowed scope: a participant that restarts after
   voting is never reported as a successful delivery, and recovering from it
   waits for durability.

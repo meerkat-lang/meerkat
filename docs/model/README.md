@@ -26,6 +26,8 @@ java -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
     -config MCSparse.cfg MCSemantics.tla
 java -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
     -config MCOpposite.cfg MCSemantics.tla
+java -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
+    -config MCAntiDep.cfg MCSemantics.tla
 ```
 
 `-noGenerateSpecTE` stops TLC from writing a trace module next to the spec.
@@ -41,11 +43,21 @@ Expected results:
 | `MCCycle.cfg` | No error | 79 distinct | seconds |
 | `MCSparse.cfg` | No error | 74 distinct | seconds |
 | `MCOpposite.cfg` | `NoOppositeOrders` **violated** | — | seconds |
+| `MCAntiDep.cfg` | `NoCutSkipsAntiDependency` **violated** | — | seconds |
 
-The last run must fail. It shows that two defs can observe two independent
-transactions in opposite orders. If TLC finds no violation, the model imposes
-a global order of transactions that the semantics doesn't require (the plan's
-"No global order of transactions").
+The last two runs must fail:
+- `MCOpposite.cfg` shows that two defs can observe two independent
+  transactions in opposite orders. If TLC finds no violation, the model
+  imposes a global order of transactions that the semantics doesn't require
+  (the plan's "No global order of transactions").
+- `MCAntiDep.cfg` shows that a cut is causal, not a prefix of a serialization
+  order. `t4` reads `x` through `d2` and writes `y`, then `t1` overwrites
+  `x`. Locks order `t4` before `t1`, but their clocks are incomparable, so
+  `d1` can show `t1`'s `x` with the `y` from before `t4`. Vector clocks carry
+  write-write and write-read causality, not read-write anti-dependencies;
+  carrying those would require each writer to learn the clocks of earlier
+  readers. If TLC finds no violation, the model orders cuts by conflicts,
+  which propagation by vector clocks can't do.
 
 ## A0: what it transcribes
 
@@ -100,7 +112,9 @@ A0 should confirm each one.
    `base`. `t1 -> t2` holds when `t2` overwrites `t1`'s write, reads it or a
    later write, or overwrites a value `t1` read. The clock order alone misses
    the last kind of edge, which is why the plan states isolation over
-   conflicts.
+   conflicts, and glitch freedom over the clock order. A def's cut is
+   therefore causal, not a prefix of a serialization order, as
+   `MCAntiDep.cfg` shows.
 6. **Pending queues are sets.** Each pair on an edge has a distinct clock, so
    a multiset adds nothing.
 7. **The partial order of transactions** is clock domination
@@ -116,7 +130,7 @@ reported the expected result:
 |---|---|
 | Drop the glitch check in `Propagate` | `Agrees` |
 | Bump each written var's clock separately instead of one `V_new` | `Atomicity` |
-| Leave written vars' clocks out of `V_base` | `Atomicity` |
+| Leave written vars' clocks out of `V_base` | `Atomicity`, `WritesOrdered` |
 | Read a def at its stored clock rather than the snapshot | `Consistency` |
 | Read from a snapshot built from written vars only (`MCSkew.cfg`, `MCCycle.cfg`) | `Isolation` |
 | The same, with `Isolation` weakened to detect only reciprocal pairs (`MCCycle.cfg`) | Nothing: the weakened check misses the cycle |
@@ -130,6 +144,9 @@ adds the cycle of three transactions the plan asks for (`ta -> tc -> tb ->
 ta` under the mutation), which a check for reciprocal pairs alone misses.
 `MCSparse.cfg` runs every check on defs whose sources leave out some vars,
 which the other instances don't.
+
+A configuration that gives `Deps` a cycle fails at once: the spec's `ASSUME`
+checks acyclicity before `Sources` can recurse without end.
 
 ### Not modeled
 

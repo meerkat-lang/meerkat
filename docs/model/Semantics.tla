@@ -40,6 +40,16 @@ ASSUME /\ Vars \cap Defs = {}
        /\ \A t \in Txns : TxW[t] \subseteq Vars /\ TxW[t] # {}
        /\ Init \notin Txns
 
+\* Above(f): the names f reads transitively. A cycle through f has at most
+\* Cardinality(Defs) edges, so that many expansions of Deps[f] reach it.
+\* Checked here so that a cyclic configuration fails at once, rather than
+\* when Sources recurses without end.
+Expand(S) == S \cup UNION {Deps[g] : g \in S \cap Defs}
+RECURSIVE ExpandN(_, _)
+ExpandN(S, k) == IF k = 0 THEN S ELSE ExpandN(Expand(S), k - 1)
+Above(f) == ExpandN(Deps[f], Cardinality(Defs))
+ASSUME \A f \in Defs : f \notin Above(f)
+
 Edges == UNION {{<<g, f>> : g \in Deps[f]} : f \in Defs}
 
 \* Sources(n): the vars from which n is transitively reachable (section 7.3).
@@ -78,6 +88,11 @@ VARIABLES
 
 vars == <<store, clock, retained, pending, committed, stamp, base,
           readSnap, seenAt>>
+
+\* The history variables are part of vars, so a model that refines Next,
+\* such as M1b, maps them too. For seenAt, it carries an auxiliary
+\* variable updated as Propagate updates it, which is how it reuses
+\* NoOppositeOrders through the refinement mapping.
 
 \* A var's value is the identifier of the transaction that last wrote it,
 \* so every write is distinguishable. A def's value is the record of the
@@ -190,8 +205,9 @@ Propagate(f, c) ==
                          ELSE IF e[1] = f THEN pending[e] \cup {<<v, Vt>>}
                          ELSE pending[e]]
         \* History: record which relevant transactions f now incorporates
-        \* for the first time. n counts f's distinct incorporation steps
-        \* that added a transaction; it is local to f.
+        \* for the first time, at position n: one more than the number of
+        \* transactions f has already incorporated. So n grows, by one or
+        \* more, with each step that adds a transaction. It is local to f.
         /\ seenAt' = [seenAt EXCEPT ![f] =
                         [t \in Txns |->
                            IF /\ seenAt[f][t] = 0
@@ -205,7 +221,9 @@ Next ==
     \/ \E t \in Txns : ClientTxn(t)
     \/ \E f \in Defs : \E c \in Candidates(f) : Propagate(f, c)
 
-Spec == InitState /\ [][Next]_vars
+\* SafetySpec lets a refining model check safety separately from fairness.
+SafetySpec == InitState /\ [][Next]_vars
+Spec == SafetySpec
         /\ \A f \in Defs : WF_vars(\E c \in Candidates(f) : Propagate(f, c))
 
 -----------------------------------------------------------------------------
@@ -221,6 +239,17 @@ Covers(V, t) == Leq(stamp[t], V)
 \* A clock names a cut, a set of committed transactions closed downward
 \* under the clock order, and contains each transaction whole: if it
 \* covers one of t's writes, it covers t (Lemma 7).
+\*
+\* The clock order carries write-write and write-read causality, not
+\* read-write anti-dependencies. If t1 reads x = 0 and writes y, and t2
+\* then overwrites x, locks order t1 before t2, yet their clocks are
+\* incomparable. So a cut is causal, not a prefix of a serialization
+\* order: a def on {x, y} may show t2's x with the y from before t1.
+\* That is expected of propagation by vector clocks. Carrying such edges
+\* would require each writer to learn the clocks of earlier readers.
+\* Isolation is therefore stated over conflicts, and glitch freedom over
+\* the clock order; NoCutSkipsAntiDependency below checks that the
+\* observation is reachable.
 AllOrNone(V) ==
     \A t \in committed :
         (\E w \in TxW[t] : V[w] >= stamp[t][w]) => Covers(V, t)
@@ -232,8 +261,20 @@ Atomicity ==
     /\ \A e \in Edges : AllOrNone(retained[e][2])
     /\ \A e \in Edges : \A p \in pending[e] : AllOrNone(p[2])
 
-\* No clock is ahead of the committed state.
-ClocksBounded == \A n \in Names : Leq(clock[n], Latest)
+\* No clock is ahead of the committed state, and no input, retained or in
+\* transit, is ahead of its producer.
+ClocksBounded ==
+    /\ \A n \in Names : Leq(clock[n], Latest)
+    /\ \A e \in Edges : Leq(retained[e][2], clock[e[1]])
+    /\ \A e \in Edges : \A p \in pending[e] : Leq(p[2], clock[e[1]])
+
+\* Two committed writes to the same var have distinct stamps on it
+\* (Definition 8, clause 2). WriterAt and the write-write case of
+\* Conflict rely on this; A0 has it by construction, and a model checking
+\* these invariants on its own, outside the refinement, checks it here.
+WritesOrdered ==
+    \A t1, t2 \in committed :
+        t1 # t2 => \A x \in TxW[t1] \cap TxW[t2] : stamp[t1][x] # stamp[t2][x]
 
 \* Glitch freedom: each def's value, and each value in transit, equals
 \* the program applied to the inputs of the cut its clock names
@@ -288,6 +329,16 @@ GrowingCuts == [][\A f \in Defs : Leq(clock[f], clock'[f])]_vars
 \* finite, so this is an eventually-always property.
 Complete == \A f \in Defs : store[f] = SnapValue(f)
 EventuallyComplete == <>[]Complete
+
+\* The anti-dependency reachability check. A def's clock covers t2 but not
+\* t1, although t1 read a var that t2 later overwrote. This must be
+\* reachable: cuts follow the clock order, which has no read-write edges
+\* (see AllOrNone). TLC checks it by reporting this invariant violated.
+NoCutSkipsAntiDependency ==
+    ~ \E f \in Defs : \E t1, t2 \in committed :
+        /\ \E x \in ReadVars[t1] \cap TxW[t2] : base[t1][x] < stamp[t2][x]
+        /\ Covers(clock[f], t2)
+        /\ ~ Covers(clock[f], t1)
 
 \* The opposite-orders reachability check. Two defs observe two
 \* transactions in opposite orders. This must be reachable: the semantics

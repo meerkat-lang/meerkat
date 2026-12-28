@@ -32,9 +32,9 @@ MCInit == "init"
 
 (***************************************************************************)
 (* A second instance, for isolation: the write-skew pair. ta reads x and  *)
-(* writes y; tb reads y and writes x. If either read a stale snapshot,    *)
-(* the two would form a conflict cycle. The def d makes both reads go     *)
-(* through the snapshot of a def as well as of a var.                     *)
+(* writes y; tb reads d, so both x and y, and writes x. If either read a  *)
+(* stale snapshot, the two would form a conflict cycle. The def d makes   *)
+(* tb's reads go through the snapshot of a def as well as of a var.       *)
 (***************************************************************************)
 SkewDefs == {"d"}
 SkewDeps == [f \in SkewDefs |-> {"x", "y"}]

@@ -334,9 +334,12 @@ EventuallyComplete == <>[]Complete
 \* t1, although t1 read a var that t2 later overwrote. This must be
 \* reachable: cuts follow the clock order, which has no read-write edges
 \* (see AllOrNone). TLC checks it by reporting this invariant violated.
+\* The def must depend on a var t1 writes, so it could observe t1; on a
+\* sparse graph a def that can't would otherwise be a vacuous witness.
 NoCutSkipsAntiDependency ==
     ~ \E f \in Defs : \E t1, t2 \in committed :
         /\ \E x \in ReadVars[t1] \cap TxW[t2] : base[t1][x] < stamp[t2][x]
+        /\ TxW[t1] \cap SourcesOf[f] # {}
         /\ Covers(clock[f], t2)
         /\ ~ Covers(clock[f], t1)
 

@@ -79,10 +79,12 @@ names the rule it transcribes:
 | `Agrees` | The plan's glitch freedom: every value, stored or in transit, is the program applied to one cut |
 | `Consistency` | The plan's consistency: a transaction's reads come from one cut, `V_base` |
 | `Isolation` | The plan's isolation: the conflict graph over committed transactions is acyclic |
+| `WritesOrdered` | Definition 8, clause 2: two writes to one var have distinct stamps |
 | `QueueKnowsLatest` | Definition 8, clause 7 |
 | `GrowingCuts` | One def's successive values use growing cuts |
 | `EventuallyComplete` | Value completion (Definition 9) and Theorems 6–7: after the last commit, every def reaches the snapshot value |
-| `NoOppositeOrders` | The reachability check (expected to fail) |
+| `NoOppositeOrders` | Reachability check (expected to fail): two defs observe two independent transactions in opposite orders |
+| `NoCutSkipsAntiDependency` | Reachability check (expected to fail): a cut can contain a transaction without an earlier one that read a var it overwrote |
 
 There is no global order of transactions. Each name has its own store and
 clock, and each edge its own queue. The history variables are all per

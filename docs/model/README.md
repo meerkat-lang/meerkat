@@ -6,7 +6,7 @@ The models planned in the
 
 | Model | Files | Status |
 |---|---|---|
-| A0, the abstract spec | `Semantics.tla`, `MCSemantics.tla`, `MCSemantics.cfg`, `MCSkew.cfg`, `MCCycle.cfg`, `MCSparse.cfg`, `MCOpposite.cfg` | Fixed programs. The code patch event waits for task SC |
+| A0, the abstract spec | `Semantics.tla`, `MCSemantics.tla`, `MCSemantics.cfg`, `MCSkew.cfg`, `MCCycle.cfg`, `MCSparse.cfg`, `MCOpposite.cfg`, `MCAntiDep.cfg` | Fixed programs. The code patch event waits for task SC |
 | M1, the protocol model | `Protocol.tla` | Not started |
 
 ## Running TLC
@@ -47,17 +47,20 @@ Expected results:
 
 The last two runs must fail:
 - `MCOpposite.cfg` shows that two defs can observe two independent
-  transactions in opposite orders. If TLC finds no violation, the model
-  imposes a global order of transactions that the semantics doesn't require
-  (the plan's "No global order of transactions").
+  transactions in opposite orders. If TLC finds no violation, the model is
+  more restricted than expected. One possible cause is a global order of
+  transactions that the semantics doesn't require (the plan's "No global
+  order of transactions"); another is a lost step, such as propagation.
 - `MCAntiDep.cfg` shows that a cut is causal, not a prefix of a serialization
   order. `t4` reads `x` through `d2` and writes `y`, then `t1` overwrites
   `x`. Locks order `t4` before `t1`, but their clocks are incomparable, so
   `d1` can show `t1`'s `x` with the `y` from before `t4`. Vector clocks carry
   write-write and write-read causality, not read-write anti-dependencies;
   carrying those would require each writer to learn the clocks of earlier
-  readers. If TLC finds no violation, the model orders cuts by conflicts,
-  which propagation by vector clocks can't do.
+  readers. If TLC finds no violation, the model is more restricted than
+  expected. One possible cause is ordering cuts by conflicts, which
+  propagation by vector clocks can't do; another is a lost step, such as
+  propagation.
 
 ## A0: what it transcribes
 
@@ -142,8 +145,7 @@ writes, and with these four transactions no stale read closes a cycle. The
 write-skew pair in `MCSkew.cfg` is an instance where it can. `MCCycle.cfg`
 adds the cycle of three transactions the plan asks for (`ta -> tc -> tb ->
 ta` under the mutation), which a check for reciprocal pairs alone misses.
-`MCSparse.cfg` runs every check on defs whose sources leave out some vars,
-which the other instances don't.
+`MCSparse.cfg` runs every check on defs whose sources leave out some vars.
 
 A configuration that gives `Deps` a cycle fails at once: the spec's `ASSUME`
 checks acyclicity before `Sources` can recurse without end.

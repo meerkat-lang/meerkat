@@ -1616,4 +1616,16 @@ fn test_assign_only_to_vars() {
     ] {
         assert_eq!(check_source(&format!("{service} {body}")), Ok(()), "{body}");
     }
+    // ...so a value of the local's type, not the member's, is a mismatch
+    assert_eq!(
+        check_source(&format!(
+            "{service} pub def f = action {{ let x = \"a\"; x = \"b\"; }}; }}"
+        )),
+        Err("type check error: type mismatch: expected int, found string.".to_string())
+    );
+    // A table is a writable member too
+    assert_eq!(
+        check_source("service s { table t { a: int, }; } @test(s) { t = []; }"),
+        Ok(())
+    );
 }

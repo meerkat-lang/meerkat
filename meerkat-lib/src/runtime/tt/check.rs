@@ -977,7 +977,7 @@ impl<'a, 'b> Context<'a, 'b> {
                             member: *name,
                         })
                     }
-                    Some(_) => {}
+                    Some(Decl::VarDecl { .. } | Decl::TableDecl { .. }) => {}
                     None if env.find(*name).is_some() => {
                         return Err(Error::AssignToNonMember {
                             service: svc,

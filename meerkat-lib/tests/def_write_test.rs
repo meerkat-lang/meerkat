@@ -64,6 +64,12 @@ async fn runtime_refuses_a_remote_write_to_a_def() {
         error.to_string().contains("cannot assign to def 'd'"),
         "{error}"
     );
+    owner.wait_until(|m| m.txns.is_empty()).await;
+    assert_eq!(
+        owner.stored_value(s, d),
+        Value::Int { val: 2 },
+        "the refused write leaves the def's value alone"
+    );
 
     let write_var = [remote_do(assign(client_x, 5))];
     let result = tokio::select! {

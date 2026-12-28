@@ -68,7 +68,7 @@ does. They are numbered to keep them apart from the sequential plan's units
 | Milestone | Feature boundary | Slices and units | Evidence |
 | --- | --- | --- | --- |
 | **1. Distributed data transactions with fixed code** (committed) | Scalar vars, defs and actions across nodes; transactional reads and glitch-free propagation. No code update runs during the covered executions. Includes transactions a browser starts (D6), reviewed as a separate slice | D0–D6 | A0, M1, M1b, M1c; the fixed-program properties; safety and conditional progress for D5 and D6; S1; trace validation of decision delivery and status recovery; S2's transaction and propagation costs |
-| **2. Sequential code updates on one node** (committed) | Expression initializers, staged reads, def replacement, final evaluation and atomic publication, initially in an explicitly isolated single-node configuration. Member kinds, value types and latent-effect bounds are preserved, and updates outside that subset are rejected before publication (task IB) | The sequential plan's A, B, C, D1, X, E1, E2, F, task 12 and I; task IB; V1's local part | SC (combined code and value events, initializer footprints); source order, reads that see earlier steps, final validation and rollback; version agreement for local consumers (M3); the sequential plan's regression matrix |
+| **2. Sequential code updates on one node** (committed) | Expression initializers, staged reads, def replacement, final evaluation and atomic publication, initially in an explicitly isolated single-node configuration. Member kinds, value types and latent-effect bounds are preserved, and updates outside that subset are rejected before publication (task IB) | The sequential plan's A, B, C, D1, X, E1, E2, F, task 12 and I; task IB; V1's local part | SC (combined code and value events, initializer footprints); source order, reads that see earlier steps, final validation and rollback; version agreement for local consumers (M3); the sequential plan's regression matrix, as it applies to milestone 2 |
 | **3. Distributed updates that preserve interfaces** (committed) | Milestone 2's updates spanning owners, including A, then B, then A again. Every member keeps its interface: kind, value type, latent effects and write capabilities | J1–J3, task IB, and V1's remote part | M2; the code-update extensions of the properties; version agreement across propagation (M3); trace validation of finalization; S2's cost of distributed updates |
 | **4. Interface-changing updates on one node** (stretch) | Type and kind changes, including their effect on stored functions and actions, within a closed set of local dependencies | The sequential plan's D2, H1 and H2 | Effect-system rules, intermediate checking environments, final compatibility and higher-order obligations; tests of migrations and of incompatible retained code |
 | **5. Distributed interface-changing updates** (stretch) | Milestone 4's changes spanning owners and remote clients | J4, J5 (the sequential plan's H3), and G if peer imports are in scope | M4 (registration, dependent voting, registration races, cross-node type and version agreement); trace validation of registration races; scenario 1 |
@@ -81,8 +81,13 @@ each committed milestone:
 1. Distributed transactions over scalar vars, defs and actions are atomic,
    conflict-serializable and glitch-free while code is fixed, under the
    stated failure model: the coordinator stays alive, a browser originator
-   may vanish, and nothing is durable. Evidence: bounded model checks,
-   adversarial tests and trace validation of selected executions.
+   may vanish, and nothing is durable. These claims cover executions in
+   which no participant loses its state after voting. When one does,
+   including a browser that loses its local writes after voting, the loss
+   is never reported as a successful delivery, and the coordinator reports
+   a fault if it observes the loss. Evidence: bounded model checks,
+   adversarial tests and trace validation of selected executions, or
+   model-derived fault-injection tests if TV falls back.
 2. In addition, code updates on one node apply atomically and in source
    order, each step seeing the earlier ones, against a semantics that
    combines installation and initialization, in an isolated single-node
@@ -97,8 +102,9 @@ each committed milestone:
    owners on the same decision layer as data transactions, with version
    agreement for every consumer.
 
-**Completion contract.** Each milestone gets a short section in this plan,
-written before its implementation starts and kept current:
+**Completion contract.** Each milestone gets a short section in this plan
+("Completion contracts"), written before its implementation starts and kept
+current:
 - **Scope:** accepted programs, excluded cases and how they're rejected
   before publication, observations, and failure assumptions. Milestone 2's
   says how its isolated single-node configuration is established. Milestone
@@ -119,6 +125,212 @@ stated scope. Each milestone's evidence work starts with its design: specify
 the observations, obligations, model boundary and acceptance scenarios
 first, and use them to find design problems before the feature is enabled.
 There is no separate verification phase after the features are built.
+
+## Completion contracts
+
+Drafts for milestones 1 and 2, 2026-12-28, for review before their
+implementation starts. Milestone 3's is written before J2.
+
+### Milestone 1: distributed data transactions with fixed code
+
+**Scope.**
+- *Accepted programs:* services with scalar vars, defs and actions, spread
+  over server nodes and browser clients. Transactions come from actions,
+  `@test` blocks and client statements. They include transactional reads,
+  compute-on-read across nodes, and propagation to defs on other nodes.
+- *Excluded:*
+  - Executions in which a code update runs. Updates still work as on main,
+    but the claims don't cover executions that contain one, so nothing is
+    rejected.
+  - Tables, which the implementation supports as application support
+    outside the semantic claims.
+  - Interposition at DVM boundaries.
+- *Observations:* the committed value of each var at its owner; each value a
+  def publishes, at every node that receives it; each value a transaction
+  reads; and the outcome the caller sees (success once the decision is
+  recorded, faults through diagnostics `@test` can see).
+- *Failure assumptions:* the coordinator is a server and stays alive. Once
+  D6 lands, a browser originator, whose server coordinates its
+  transactions, may vanish at any point. An exit with deliveries still
+  outstanding past the shutdown deadline loses them and is excluded, as a
+  coordinator crash would be (question 1). Participants may
+  refuse, be slow or unreachable, or restart: before voting, the transaction
+  aborts; after voting, the loss is never reported as a successful delivery.
+  Messages may be lost, duplicated or reordered. Nothing is durable.
+  Progress additionally assumes that each outstanding participant becomes
+  reachable again, in the same or a new incarnation, that retries and
+  handlers run, and that each originator finishes or falls silent ("Faults
+  and progress").
+
+**Semantics.** Client-Transaction (§3.3.1), Simultaneous Bump (§7.2) and the
+glitch-freedom check (§7.3), with the partial order of transactions their
+clocks define. The claims are the fixed-program rows of "The properties":
+atomicity, isolation, consistency, glitch freedom and progress. A0
+transcribes the rules; its review confirms that the clock order is the
+intended order of transactions, and that isolation is stated over conflicts.
+
+Atomicity, isolation, consistency and glitch freedom are claimed for
+executions in which no participant loses its state after voting: none
+restarts after voting, and no browser originator vanishes after voting with
+local writes. M1's refinement is checked on the same executions ("Faults and
+progress"). Before durability, either event loses the participant's prepared
+writes. For those executions the claim is the weaker safety property: the loss is never
+reported as a successful delivery, and the coordinator records a fault if
+it observes the loss. Reporting a fault doesn't restore atomicity.
+
+**Implementation.**
+- *Enabled by D0–D6:* prompt failure detection; incarnations; explicit
+  states and outcome records; participant reporting and flat, parallel
+  delivery; a `Prepare` round for every distributed transaction; the
+  decision as an obligation, with retries and status queries; and server
+  coordination for transactions a browser starts.
+- *Enforced:* strict two-phase locking, with read-only participants holding
+  their locks until the decision; a no vote from a participant still
+  executing or holding no state; refusal of work under an aborted
+  transaction, and of `Commit` to an Active participant once D4 lands; an
+  **unknown** reply to `Commit` reported as a fault. Neither the read-only
+  optimization nor the last-agent shortcut is enabled. Transactions on one
+  node send nothing and are unchanged.
+
+**Evidence,** by strength:
+- *Review:* Jonathan Aldrich's review of A0's transcription
+  (`docs/model/Semantics.tla` and its README), consulting Anrui, as "The
+  abstract spec (A0) and the protocol model (M1)" assigns it. It is the
+  link between the models and the semantics.
+- *Argument:* with strict two-phase locking, the coordinator's decision can
+  serve as the commit point. Until a participant applies the decision it
+  holds its locks, so no other transaction can tell whether the writes have
+  been applied. The argument is written down with the models; the
+  refinement mapping relies on it.
+- *Bounded model checks* (TLC, each configuration in the manifest):
+  - M1 refines A0 on behaviors without a restart after a vote, and its
+    safety property holds on every behavior;
+  - the conflict graph stays acyclic in the three-transaction configuration;
+  - glitch freedom holds on M1b, and the opposite-orders state is reachable
+    on A0 and on M1b;
+  - on M1c, the coordinator's abort on silence and the originator's request
+    for the decision never both take effect;
+  - the progress properties hold on M1 and M1c under fairness.
+- *Adversarial tests:* the design's scenarios 3–7; lost decision and status
+  messages followed by restored connectivity; a browser disappearing at each
+  stage; #191's item 7 tests; S1's tests; diamonds and cycles of
+  participants (#302); D5's shutdown at its deadline, with outstanding
+  deliveries reported, and an **unknown** reply to `Commit` that a `@test`
+  block observes as a fault; and D6's `test_browser.py` case, in which a
+  click whose transaction writes server state commits, and closing the page
+  mid-transaction leaves the server usable.
+- *Conformance:* trace validation of decision delivery and status recovery,
+  on in-process multi-node tests. If TV falls back (task TV), its
+  model-derived fault-injection tests satisfy this item, and the claim is
+  stated as model-derived testing, not as conformance of recorded
+  executions to the model.
+- *Not provided:* checks beyond bounded instances (O1 is optional);
+  durability.
+
+**Evaluation.** A representative example across two or three server nodes
+and a browser client, with a def over vars on several nodes, such as the
+transfer and `mid_view` shapes from #191 or the todo case study. S2's
+measurements, after #385 is fixed: execution, `Prepare` and `Commit` times;
+loopback and emulated wide-area round trips; scaling with contention and
+with participants; propagation with and without the glitch-freedom check.
+A comparison point such as DREAM belongs to the paper's evaluation and
+isn't required for completion.
+
+**Stopping statement.** As in "Feature milestones", item 1.
+
+**To settle before implementation,** none of which blocks starting D0, D1,
+A0 or M1:
+- how long outcome records are kept (question 3), before D2 merges;
+- the status-query interval and the shutdown deadline, before D5;
+- the form of fault diagnostics that `@test` sees, before D5;
+- D6's silence deadline, before D6.
+
+### Milestone 2: sequential code updates on one node
+
+**Scope.**
+- *Configuration:* an isolated single node, which no other node can read
+  from or be read by. On the CLI, that is a run that doesn't serve (no
+  `--server`), doesn't watch (no `--watch`, which connects to receive
+  change notifications), and imports no remote service: such a node never
+  listens or dials, so no peer can subscribe to its members, and it reads
+  none of theirs. In tests, it is a `TestNode` with no network. The node
+  applying an update checks the condition when the update starts: no
+  network layer, and no remote services. The check doesn't depend on
+  the flags, so it also catches a mode that connects for another reason.
+  The node runs one update at a time, and each update's steps run
+  sequentially.
+- *Accepted updates:* update blocks, and `atomic` blocks of sequential
+  updates, with expression initializers. Steps declare new vars and defs, or
+  redeclare existing ones: a var takes its new initializer's value, and a
+  def is replaced. Reads see earlier steps in source order. Defs get a final
+  evaluation (from I), and the update is published atomically. Other
+  statements in `atomic` blocks, such as `let`, assignments, `insert` and
+  new services, are unit K and outside this milestone. Every member keeps
+  its kind, its value type and its latent-effect bounds (task IB).
+- *Excluded, and how:*
+  - Updates outside IB's subset, rejected before any initializer runs.
+  - Table declarations in updates, reported as unsupported until T2.
+  - An interim restriction until I lands, gone at completion: updates that
+    read a def needing staged code or recomputation, which E2 refuses as
+    unsupported before any initializer runs.
+  - Updates on a node outside the isolated configuration. While milestone 3
+    is under way they keep main's behavior, outside the claim. Only if the
+    checkpoint when milestone 1 completes ("Critical path, checkpoints and
+    risk") decides to stop at milestone 2 is the isolation check built:
+    such updates are then rejected before any initializer runs, and the
+    check and its tests become part of completion.
+
+  Every rejection leaves state and services unchanged.
+- *Observations:* member values and def values after each update; values
+  read by later steps of the same update; `@test` assertions; and the
+  inputs local consumers combine, for version agreement.
+- *Failure assumptions:* one node. A failed step aborts the update and rolls
+  it back. A crash loses everything, as nothing is durable.
+
+**Semantics.** Patches (§5); `atomic` blocks as sequential composition
+(§3.3.4); version agreement (§5.1, Definition 12, and §6); and the combined
+code and value event, whose correspondence with the draft is task SC. The
+claims are the "Staged observations", "Combined events" and "Version
+agreement" rows of "The properties", restricted to one node.
+
+**Implementation.**
+- *Enabled:* the sequential plan's A, B, C, D1, X, E1, E2, F, task 12 and I;
+  task IB; V1's local part.
+- *Enforced:* IB's restrictions; E2's refusals until I; table steps until
+  T2; the isolation check, only if the checkpoint stops work here.
+
+**Evidence,** by strength:
+- *Arguments:* SC's correspondence between combined events and the draft;
+  a short argument that IB's subset preserves interfaces; M3's local part,
+  or a reviewed argument for version agreement with local consumers.
+- *Tests:* the cases of the sequential plan's regression matrix that apply
+  to milestone 2's units and subset, with IB's rejections in place of
+  successful kind and type migrations, and table, unit K and cross-node
+  cases deferred to later milestones; source order (`var y =
+  x; var x = 2;` gives `y == 1`); repeated declarations; reads of earlier
+  steps; rollback leaving services usable; IB's tests; V1's local tests (a
+  same-type replacement with retained inputs and unchanged clocks, and an
+  unchanged producer combined with an updated one); a table declaration in
+  an update reported as unsupported, leaving state unchanged; and, if it is
+  built, the isolation check rejecting an update on a node with a network
+  layer or a remote service.
+- *Not provided:* a model of update execution itself. On one node it is
+  sequential, so tests and SC's argument carry it; models start with
+  milestone 3's M2.
+
+**Evaluation.** A live update to a running single-node application, such as
+the todo case study's services run from the REPL (`-f ... --interactive`,
+without `--server`, `--watch` or `-i`) or in a `TestNode` with no network:
+replace a def and add a var whose initializer reads existing state. The
+browser UI needs `--server`, so it waits for milestone 3. Measure the time
+to check and apply an update as it grows, and the cost of a rolled-back
+update.
+
+**Stopping statement.** As in "Feature milestones", item 2.
+
+**To settle before implementation:** nothing further. IB lands with E2
+(Task IB). If the checkpoint stops work at milestone 2, the isolation check
+goes where an update starts to apply, in `try_apply`.
 
 ## Current implementation evidence
 
@@ -358,16 +570,43 @@ Each gates the slices named:
   multi-node tests (`TestNode`s on one tokio runtime, with one recorder that
   orders events and deterministic fault injection), and check the traces
   against the models with TLC, following the trace validation method of
-  Cirstea, Kuppe, Merz and others. Required for decision delivery and
-  status recovery (milestone 1), finalization (milestone 3), and
-  registration races (milestone 5, stretch). The instrumentation lands as
-  its own small PR after D3 and costs about one slice. If it proves too
-  costly, the fallback is a deterministic fault-injection harness whose
-  assertions are derived from the model. This checks recorded executions
-  against the specification; it doesn't prove the Rust code correct.
-  `test_mkn.py` stays an end-to-end test: aligning logs from separate
-  processes, with no shared order, would blow up the interleavings TLC must
-  consider.
+  Cirstea, Kuppe, Merz and others. TLC looks for a behavior of the model
+  that matches each trace, so a mismatch is either a step the code took
+  that the protocol doesn't allow, or an inaccuracy in the model. Required
+  for decision delivery and status recovery (milestone 1), finalization
+  (milestone 3), and registration races (milestone 5, stretch). Trace
+  validation checks recorded executions against the specification; it
+  doesn't prove the Rust code correct. `test_mkn.py` stays an end-to-end
+  test: aligning logs from separate processes, with no shared order, would
+  blow up the interleavings TLC must consider.
+
+  The fallback is a deterministic fault-injection harness whose assertions
+  are derived from the model. It is weaker evidence: passing assertions show
+  that a run satisfied the properties asserted, not that each step was one
+  the protocol allows, so a step taken in the wrong state can pass until
+  another interleaving exposes it. TV is staged so that the fallback costs
+  nothing extra and the stronger claim stays possible:
+  1. With D2 to D5, build the shared parts first: deterministic fault
+     injection, and M1's invariants as Rust assertions on `Manager` state
+     after each step. Both are needed either way.
+  2. In the instrumentation PR after D3 (about one slice), log events under
+     M1's action names, so the trace spec that maps events to actions stays
+     small.
+  3. Attempt TV for decision delivery and status recovery, the paths
+     milestone 1's atomicity claim depends on. Start with one short trace:
+     one decision, one lost `Commit`, then recovery through a status query.
+  4. Fall back only if that trace still doesn't validate after about a week
+     and the mismatches are mostly artifacts of the mapping rather than
+     findings. Likely causes: one handler taking several M1 steps, or one
+     step spanning several `.await`s, which forces hidden steps into the
+     trace spec until TLC's search is slow or too permissive to mean much;
+     M1 changing faster than the trace spec can follow; or the schedule.
+
+  Falling back is a decision recorded in this plan, before the milestone it
+  affects is declared complete. The fallback then satisfies a
+  completion contract's conformance item, and the milestone's claim and
+  stopping statement say "model-derived testing" instead of trace
+  validation.
 - **S2, measurement.** For milestone 1, after D5: the cost of the decision
   phase and of the `Prepare` round, reported separately from execution and
   `Commit`, and the cost of glitch-free propagation. For milestone 3, after

@@ -5,6 +5,9 @@
    - Key theorems include type soundness, atomicity for transactions and code updates, and glitch freedom for data propagation
  - Implementation: consistent with the theory, no bugs that affect major consistency / semantic claims, robust enough to support the application case studies and performance evaluation.
    - Implementation may extend the theory in various ways, such as tables
+   - For distributed data transactions with fixed code (milestone 1 of the [distributed transactions plan](distributed-transactions-plan.md)), atomicity, isolation, consistency and glitch freedom are claimed for executions in which no participant loses its state after voting (a restart, or a browser originator vanishing with local writes), as M1's refinement is checked ("Faults and progress"). For such a loss, the claim is that it is never reported as a successful delivery. Code updates have their own claims and evidence (milestones 2 and 3)
+   - Safety is enforced
+   - Progress, under appropriate assumptions
  - Performance evaluation: answer research questions about the implementation.  These might include:
    - Is our implementation reasonably efficient compared to related applications?  DREAM is a possible comparison point.
    - What is the cost imposed by our consistency rules for (A) transactional updates and (B) glitch-free propagation?

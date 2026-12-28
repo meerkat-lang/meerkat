@@ -326,12 +326,17 @@ Each gates the slices named:
   Use `mid_view` from #191. Either flat delivery is safe as it stands, or a
   `DepState` fix becomes slice D3a.
 
-  Both checks pass on current code
-  (`meerkat-lib/tests/independent_commit_test.rs`). `mid_view` stays at its old value until the delayed participant's input
-  arrives with the transaction's clock. A later read sends a locked lookup
-  and waits for that participant's commit. So no D3a is planned. The tests
-  stand in for the delayed participant with a network peer, so D3 should
-  rerun them with real nodes once flat delivery exists.
+  Both checks pass on current code, with the participants' commits in either
+  order (`meerkat-lib/tests/independent_commit_test.rs`). A subscriber
+  records every value `mid` publishes: `mid_view` keeps its old value until
+  the other participant's input arrives with the transaction's clock. A later
+  read sends a locked lookup to the delayed participant. Under wait-die, an
+  older reader waits for that participant's commit, and a younger one dies on
+  each attempt, never committing a value from the cache. So no D3a is
+  planned. A younger reader that exhausts its retries while a commit is
+  delayed is a liveness question (#345), which today's tree delivery has too.
+  The tests stand in for the delayed participant with a network peer, so D3
+  should rerun them with real nodes once flat delivery exists.
 - **SC, combined code and value events** (milestone 2). Owner: Jonathan
   Aldrich, consulting Anrui. The sequential design leaves open how its
   combined install-and-initialize commits correspond to the draft's separate

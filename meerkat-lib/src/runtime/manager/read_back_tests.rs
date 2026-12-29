@@ -1719,10 +1719,11 @@ async fn abort_wakes_a_waiting_originator_but_cannot_undo_its_commit() {
             }
         }
         assert!(origin.with(|m| m.txns.is_empty()));
-        // Nothing more is sent: no second abort, no reply to the late success
+        // A keepalive already in flight can arrive after the response.
+        // No second abort or reply to the late success should follow.
         let more = tokio::time::timeout(
             Duration::from_millis(200),
-            serving(&mut origin, receive(&mut peer)),
+            serving(&mut origin, receive_reply(&mut peer)),
         )
         .await;
         assert!(more.is_err(), "{more:?}");
@@ -2132,7 +2133,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                 // each message travels on its own stream, so one forwarded at
                 // once can overtake the replies before it
                 let mut aborts = Vec::new();
-                let request = receive(&mut peer).await;
+                let request = receive_reply(&mut peer).await;
                 let (request_id, tid, reply_to, lock) = match request {
                     MeerkatMessage::LookupRequest {
                         request_id,
@@ -2189,7 +2190,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                 )
                 .await;
                 assert!(matches!(
-                    receive(&mut peer).await,
+                    receive_reply(&mut peer).await,
                     MeerkatMessage::LockResponse {
                         request_id: 9000,
                         success: true,
@@ -2211,7 +2212,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                 // A read-back into the suspended execution is served: it
                 // reads what the transaction sees, where a replacement being
                 // built has no `x` yet
-                let callback_reply = receive(&mut peer).await;
+                let callback_reply = receive_reply(&mut peer).await;
                 let served = match &callback_reply {
                     MeerkatMessage::LookupResponse {
                         request_id: 9001, ..
@@ -4286,13 +4287,13 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
     let script = async {
         let MeerkatMessage::LockRequest {
             request_id, txn_id, ..
-        } = receive(&mut peer).await
+        } = receive_reply(&mut peer).await
         else {
             panic!("expected the lock group's request for `r`");
         };
         send(&mut peer, &address.0, lock_input(9910, &txn_id, "s", "x")).await;
         assert!(matches!(
-            receive(&mut peer).await,
+            receive_reply(&mut peer).await,
             MeerkatMessage::LockResponse {
                 request_id: 9910,
                 success: true,
@@ -4310,12 +4311,13 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
             },
         )
         .await;
-        let MeerkatMessage::UpdateServiceRequest { request_id, .. } = receive(&mut peer).await
+        let MeerkatMessage::UpdateServiceRequest { request_id, .. } =
+            receive_reply(&mut peer).await
         else {
             panic!("expected the forwarded update");
         };
         send(&mut peer, &address.0, lock_input(9911, &txn_id, "s", "x")).await;
-        let reply = receive(&mut peer).await;
+        let reply = receive_reply(&mut peer).await;
         assert!(
             matches!(
                 reply,
@@ -4336,7 +4338,7 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
             },
         )
         .await;
-        let MeerkatMessage::Commit { request_id, .. } = receive(&mut peer).await else {
+        let MeerkatMessage::Commit { request_id, .. } = receive_reply(&mut peer).await else {
             panic!("expected the participant commit");
         };
         // The originator still holds its execution guard here. It must
@@ -4344,7 +4346,7 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
         for (id, service) in [(9912, "late"), (9913, "s")] {
             send(&mut peer, &address.0, lock_input(id, &txn_id, service, "x")).await;
             assert!(matches!(
-                receive(&mut peer).await,
+                receive_reply(&mut peer).await,
                 MeerkatMessage::LockResponse { request_id, success: false, .. }
                     if request_id == id
             ));

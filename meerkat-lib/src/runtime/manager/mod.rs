@@ -2904,6 +2904,9 @@ impl Manager {
                         Ok(changed.map(|changed| (clock, changed)))
                     });
                 if let Ok(Some((clock, changed))) = begun {
+                    // Keep the requester waiting for our response while we
+                    // wait for the participants further down the chain.
+                    self.start_serving(&reply_to, request_id);
                     return Some(Work::ForwardCommit {
                         request_id,
                         reply_to,
@@ -3403,7 +3406,7 @@ impl Manager {
     }
 
     /// Register a request that is not entered in a transaction (a read or
-    /// action outside one, or a forwarded abort) as being served, for
+    /// action outside one, or a forwarded commit or abort) as being served, for
     /// keepalives until `finish_serving` answers it
     pub(crate) fn start_serving(&mut self, reply_to: &str, request_id: u64) {
         self.served.insert((reply_to.to_string(), request_id));

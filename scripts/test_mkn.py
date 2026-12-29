@@ -544,23 +544,31 @@ def test_mkn_second_interrupt_kills_stubborn_node():
     orchestrator = None
     with tempfile.TemporaryDirectory(prefix="mkn-second-signal-") as temp_dir:
         pid_path = os.path.join(temp_dir, "child.pid")
+        term_path = os.path.join(temp_dir, "child.term")
         manifest_path = os.path.join(temp_dir, "manifest.json")
         child_code = (
-            "import os, signal, sys, time; "
-            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-            "open(sys.argv[1], 'w').write(str(os.getpid())); "
-            "time.sleep(60)"
+            "import os, signal, sys, time\n"
+            "pid_path, term_path = sys.argv[1:3]\n"
+            "def on_term(signum, frame):\n"
+            "    with open(term_path + '.tmp', 'w', encoding='utf-8') as f: f.write('term')\n"
+            "    os.replace(term_path + '.tmp', term_path)\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "with open(pid_path + '.tmp', 'w', encoding='utf-8') as f: f.write(str(os.getpid()))\n"
+            "os.replace(pid_path + '.tmp', pid_path)\n"
+            "time.sleep(60)\n"
         )
         manifest = {
             "settings": {
                 "startup_timeout": 30.0,
                 "monitor_poll_interval": 0.05,
-                "terminate_timeout": 3.0,
+                "terminate_timeout": 10.0,
             },
             "nodes": [{
                 "alias": "stubborn",
                 "type": "server",
-                "cmd": [sys.executable, "-c", child_code, pid_path],
+                "cmd": [sys.executable, "-c", child_code, pid_path, term_path],
             }],
         }
         with open(manifest_path, "w", encoding="utf-8") as manifest_file:
@@ -573,6 +581,7 @@ def test_mkn_second_interrupt_kills_stubborn_node():
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
+            start_new_session=True,
         )
         try:
             deadline = time.monotonic() + 5.0
@@ -584,11 +593,14 @@ def test_mkn_second_interrupt_kills_stubborn_node():
                 child_pid = int(pid_file.read())
 
             os.kill(orchestrator.pid, signal.SIGINT)
-            # The first signal enters cleanup and blocks in wait() because the
-            # child deliberately ignores SIGTERM. Interrupt that wait again.
-            time.sleep(0.15)
-            if orchestrator.poll() is not None:
-                return False
+            # The child publishes this marker only after the first cleanup has
+            # sent SIGTERM and entered its wait. This avoids timing-based sleeps.
+            deadline = time.monotonic() + 5.0
+            while not os.path.isfile(term_path):
+                if orchestrator.poll() is not None or time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.01)
+
             os.kill(orchestrator.pid, signal.SIGINT)
             orchestrator.wait(timeout=8.0)
 
@@ -604,8 +616,13 @@ def test_mkn_second_interrupt_kills_stubborn_node():
                         return True
             return False
         finally:
+            # Kill the isolated process group even if the orchestrator exited
+            # before the child PID was read or published.
+            try:
+                os.killpg(orchestrator.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
             if orchestrator.poll() is None:
-                orchestrator.kill()
                 orchestrator.wait(timeout=3.0)
             if child_pid is not None:
                 try:

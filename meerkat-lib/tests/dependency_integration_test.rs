@@ -398,9 +398,19 @@ fn recursive_reference_in_a_checked_lambda_suggests_an_annotation() {
 }
 
 #[test]
+fn recursive_action_suggests_a_type_annotation() {
+    let input = "service s { def act = action { do act; }; }";
+    let err = check_program(input).unwrap_err();
+    assert!(err.contains("recursive member 'act'"), "{err}");
+    assert!(err.contains("add a type annotation"), "{err}");
+    check_program("service s { def act: unit = action { do act; }; }").unwrap();
+}
+
+#[test]
 fn applying_a_lambda_eagerly_keeps_the_cycle_diagnostic() {
     for input in [
         "service s { def a = (fn () => a + 1)(); }",
+        "service s { var a = (fn () => a + 1)(); }",
         "service s { def f = fn () => a + 1; def a = f(); }",
         "service s { def a = f(); def f = fn () => a + 1; }",
     ] {

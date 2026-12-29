@@ -45,7 +45,6 @@
 //! - Type structure depth limit: Enforces `limits::MAX_TYPE_DEPTH`
 
 use crate::runtime::ast::{ActionStmt, BinOp, Decl, Expr, Field, Stmt, TableType, UnOp, Value};
-use crate::runtime::graphs::effects;
 use crate::runtime::interner::Symbol;
 use crate::runtime::tt::types::{Param, RecordType, ServiceType, TupleType, Type};
 use crate::runtime::Env;
@@ -339,6 +338,7 @@ pub enum Error {
     RecursiveMemberNeedsAnnotation {
         service: Symbol,
         member: Symbol,
+        cycle: Vec<(Symbol, Symbol)>,
     },
     /// An action assigns to a def, whose value only its expression may set (#293)
     AssignToDef {
@@ -402,7 +402,9 @@ impl std::fmt::Display for Error {
                     service, member
                 )
             }
-            Error::RecursiveMemberNeedsAnnotation { service, member } => {
+            Error::RecursiveMemberNeedsAnnotation {
+                service, member, ..
+            } => {
                 write!(
                     f,
                     "cannot infer the type of recursive member '{:?}' in service '{:?}'. Please add a type annotation.",
@@ -461,8 +463,8 @@ pub struct Context<'a, 'b> {
     /// Type environments for services that are declared locally in this program
     local_services: &'b mut Env<'static, ServiceType>,
     checking_stack: Vec<(Symbol, Symbol)>,
-    /// Stack length when entering the innermost lambda body.
-    lambda_boundary: usize,
+    /// Stack length when entering the innermost lambda or action body.
+    deferred_boundary: usize,
     current_service: Option<Symbol>,
 }
 
@@ -483,7 +485,7 @@ impl<'a, 'b> Context<'a, 'b> {
             program,
             local_services,
             checking_stack: Vec::new(),
-            lambda_boundary: 0,
+            deferred_boundary: 0,
             current_service: None,
         }
     }
@@ -611,14 +613,12 @@ impl<'a, 'b> Context<'a, 'b> {
         // ensure type inference terminates and avoids stack overflows.
         let key = (service_name, member_name);
         if let Some(start) = self.checking_stack.iter().position(|&member| member == key) {
-            // Crossing a lambda is only a hint. A call during initialization
-            // can force the body immediately, even through another member.
-            if start < self.lambda_boundary
-                && effects::reads_are_acyclic(self.program, &self.checking_stack[start..])
-            {
+            // The caller checks whether initialization forces this body.
+            if start < self.deferred_boundary {
                 return Err(Error::RecursiveMemberNeedsAnnotation {
                     service: service_name,
                     member: member_name,
+                    cycle: self.checking_stack[start..].to_vec(),
                 });
             }
             return Err(Error::RecursiveTypeInference {
@@ -639,14 +639,14 @@ impl<'a, 'b> Context<'a, 'b> {
         res
     }
 
-    fn in_lambda_body(
+    fn in_deferred_body(
         &mut self,
         check: impl FnOnce(&mut Self) -> Result<Type, Error>,
     ) -> Result<Type, Error> {
-        let outer = self.lambda_boundary;
-        self.lambda_boundary = self.checking_stack.len();
+        let outer = self.deferred_boundary;
+        self.deferred_boundary = self.checking_stack.len();
         let result = check(self);
-        self.lambda_boundary = outer;
+        self.deferred_boundary = outer;
         result
     }
 
@@ -955,6 +955,20 @@ impl<'a, 'b> Context<'a, 'b> {
         Ok(())
     }
 
+    fn check_action_body(
+        &mut self,
+        stmts: &[ActionStmt],
+        env: &Env<'_, Type>,
+    ) -> Result<Type, Error> {
+        self.in_deferred_body(|ctx| {
+            let mut action_env = Env::new(Some(env));
+            for stmt in stmts {
+                ctx.check_action_stmt(stmt, &mut action_env)?;
+            }
+            Ok(Type::Unit)
+        })
+    }
+
     /// Type check an action statement
     ///
     /// Args:
@@ -1155,17 +1169,11 @@ impl<'a, 'b> Context<'a, 'b> {
                         found: Box::new(Type::Tuple(tuple_ty)),
                     });
                 }
-                let actual_ret =
-                    self.in_lambda_body(|ctx| ctx.check_expr(body, expected_ret, &mut local_env))?;
+                let actual_ret = self
+                    .in_deferred_body(|ctx| ctx.check_expr(body, expected_ret, &mut local_env))?;
                 Ok(Type::Func(expected_param.clone(), Box::new(actual_ret)))
             }
-            (Expr::Action(stmts), Type::Unit) => {
-                let mut action_env = Env::new(Some(env));
-                for stmt in stmts {
-                    self.check_action_stmt(stmt, &mut action_env)?;
-                }
-                Ok(Type::Unit)
-            }
+            (Expr::Action(stmts), Type::Unit) => self.check_action_body(stmts, env),
             (Expr::If { cond, expr1, expr2 }, _) => {
                 self.check_expr(cond, &Type::Bool, env)?;
                 let ty1 = self.check_expr(expr1, expected, env)?;
@@ -1221,13 +1229,7 @@ impl<'a, 'b> Context<'a, 'b> {
                     return_ty,
                     ..
                 } => self.infer_function_type(params, body, return_ty.as_ref(), env, type_depth),
-                Value::ActionClosure { stmts, .. } => {
-                    let mut action_env = Env::new(Some(env));
-                    for stmt in stmts {
-                        self.check_action_stmt(stmt, &mut action_env)?;
-                    }
-                    Ok(Type::Unit)
-                }
+                Value::ActionClosure { stmts, .. } => self.check_action_body(stmts, env),
                 Value::Int { .. }
                 | Value::Bool { .. }
                 | Value::String { .. }
@@ -1347,13 +1349,7 @@ impl<'a, 'b> Context<'a, 'b> {
                     Err(Error::NotAFunction)
                 }
             }
-            Expr::Action(stmts) => {
-                let mut action_env = Env::new(Some(env));
-                for stmt in stmts {
-                    self.check_action_stmt(stmt, &mut action_env)?;
-                }
-                Ok(Type::Unit)
-            }
+            Expr::Action(stmts) => self.check_action_body(stmts, env),
             Expr::FieldAccess { record, field } => match self.infer(record, env, type_depth)? {
                 Type::Record(rec) => rec
                     .field_type(*field)
@@ -1491,7 +1487,7 @@ impl<'a, 'b> Context<'a, 'b> {
             Type::Tuple(tuple_ty)
         };
         check_type(&p_ty, type_depth + 1)?;
-        let r_ty = self.in_lambda_body(|ctx| {
+        let r_ty = self.in_deferred_body(|ctx| {
             if let Some(annotated_ret) = return_ty {
                 check_type(annotated_ret, type_depth + 1)?;
                 ctx.check_expr(body, annotated_ret, &mut local_env)

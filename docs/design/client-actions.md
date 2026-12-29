@@ -93,8 +93,12 @@ expressions. `Html` contains evaluated text nodes and elements with ordinary
 attributes or event handlers. The WASM renderer creates DOM nodes and
 attaches each listener to its own element. A reactive replacement rebuilds
 both markup and handlers; handler values participate in HTML equality even
-when the visible text is unchanged. Focus and input selection are restored
-at the same tree position when that control is replaced.
+when the visible text is unchanged. Focus and input/textarea selection, including
+direction, are restored at the same element-tree position when that control is
+replaced. Text-node changes do not shift this position. The renderer suppresses
+change/blur events caused by replacement and the single queued select event
+caused by restoring a selection; later user selections still invoke actions.
+This is positional restoration, not a keyed DOM diff.
 
 Interpolated strings become text content or attribute values, never markup.
 Interpolated `Html` values contribute their already-structured nodes. Display
@@ -108,6 +112,11 @@ It checks matching tags, duplicate attributes, and nesting depth. Literal
 `amp`, `lt`, `gt`, `quot`, `apos`, `nbsp`, and numeric character references
 are decoded. It does not implement the browser's optional-end-tag repair or
 the complete HTML named-entity catalogue. Source markup must state its tree.
+Interpolated expressions support line comments and nested block comments.
+Script elements are rejected: constructing live script nodes would execute
+code that was inert in the previous string renderer. SVG elements use the SVG
+namespace, preserve case-sensitive names such as `viewBox`, and switch back
+to the HTML namespace inside `foreignObject`.
 
 Boolean-valued interpolations in boolean attributes such as `checked`,
 `disabled` and `selected` add or omit that attribute. An input with `onchange`
@@ -217,6 +226,7 @@ the text it displays.
 whose `html` renders a value together with a button bound to an action on an
 imported service.  It works in the browser client, and `scripts/test_browser.py`
 clicks its button in headless Chromium. `client_controls.mkt` adds separate
-local and server buttons, text inputs,
-and a checkbox. The browser regression checks their distinct actions,
-reactive rebinding, focus during typing, and text/attribute interpolation.
+local and server buttons, text inputs, a textarea, a checkbox, and SVG. The
+browser regression checks their distinct actions, reactive rebinding, focus
+and caret preservation during typing, selection-event counts, SVG namespaces,
+and text/attribute interpolation.

@@ -77,7 +77,7 @@ impl Parser {
             .ch()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
         {
-            name.push(c.to_ascii_lowercase());
+            name.push(c);
             self.at += 1;
         }
         if name.is_empty() {
@@ -94,14 +94,14 @@ impl Parser {
         while self.at < self.tokens.len() {
             if !self.eat('<') {
                 let mut segments = Vec::new();
-                self.segments(&mut segments, |c| c == '<')?;
+                self.segments(&mut segments, |c, _| c == '<')?;
                 nodes.push(TemplateNode::Text(segments));
                 continue;
             }
             if self.eat('/') {
                 let name = self.name()?;
                 self.space();
-                if !self.eat('>') || closing != Some(name.as_str()) {
+                if !self.eat('>') || !closing.is_some_and(|tag| tag.eq_ignore_ascii_case(&name)) {
                     return Err(format!("unexpected HTML closing tag </{name}>"));
                 }
                 return Ok(nodes);
@@ -130,6 +130,15 @@ impl Parser {
                 continue;
             }
             let tag = self.name()?;
+            // Creating live DOM script nodes would execute text which the old
+            // innerHTML renderer kept inert. Templates have no script escape hatch.
+            if tag
+                .rsplit(':')
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case("script"))
+            {
+                return Err("script elements are not supported in HTML templates".into());
+            }
             let mut attributes = Vec::new();
             let self_closing;
             loop {
@@ -158,26 +167,26 @@ impl Parser {
                             let quote = self.ch().filter(|c| matches!(c, '\'' | '"'));
                             if let Some(q) = quote {
                                 self.at += 1;
-                                self.segments(&mut value, |c| c == q)?;
+                                self.segments(&mut value, |c, _| c == q)?;
                                 if !self.eat(q) {
                                     return Err("unterminated HTML attribute".into());
                                 }
                             } else {
-                                self.segments(&mut value, |c| {
-                                    c.is_whitespace() || matches!(c, '>' | '/')
+                                self.segments(&mut value, |c, next| {
+                                    c.is_whitespace() || c == '>' || (c == '/' && next == Some('>'))
                                 })?;
                                 if value.is_empty() {
                                     return Err("expected an HTML attribute value".into());
                                 }
                             }
                         }
-                        if name.starts_with("on") {
+                        if name.to_ascii_lowercase().starts_with("on") {
                             let [Segment::Expr(index)] = value.as_slice() else {
                                 return Err(
                                     "HTML event attributes require one interpolated handler".into(),
                                 );
                             };
-                            Attribute::Handler(name, *index)
+                            Attribute::Handler(name.to_ascii_lowercase(), *index)
                         } else {
                             Attribute::Value(name, value)
                         }
@@ -186,14 +195,16 @@ impl Parser {
                     Attribute::Value(name, _) | Attribute::Handler(name, _) => name,
                 };
                 if attributes.iter().any(|a| match a {
-                    Attribute::Value(n, _) | Attribute::Handler(n, _) => n == name,
+                    Attribute::Value(n, _) | Attribute::Handler(n, _) => {
+                        n.eq_ignore_ascii_case(name)
+                    }
                 }) {
                     return Err(format!("duplicate HTML attribute {name}"));
                 }
                 attributes.push(attr);
             }
-            if tag == "input" && attributes.iter().any(|a| matches!(a, Attribute::Handler(event, _) if event == "onchange"))
-                && attributes.iter().any(|a| matches!(a, Attribute::Value(name, parts) if name == "type" && parts.iter().any(|p| matches!(p, Segment::Expr(_))))) {
+            if tag.eq_ignore_ascii_case("input") && attributes.iter().any(|a| matches!(a, Attribute::Handler(event, _) if event == "onchange"))
+                && attributes.iter().any(|a| matches!(a, Attribute::Value(name, parts) if name.eq_ignore_ascii_case("type") && parts.iter().any(|p| matches!(p, Segment::Expr(_))))) {
                 return Err("an input with onchange needs a literal type attribute so its event payload type is known".into());
             }
             let children = if self_closing || is_void(&tag) {
@@ -216,12 +227,22 @@ impl Parser {
     fn segments(
         &mut self,
         result: &mut Vec<Segment>,
-        stop: impl Fn(char) -> bool,
+        stop: impl Fn(char, Option<char>) -> bool,
     ) -> Result<(), String> {
         let mut text = String::new();
         while let Some(token) = self.tokens.get(self.at) {
             match token {
-                Token::Char(c) if stop(*c) => break,
+                Token::Char(c)
+                    if stop(
+                        *c,
+                        match self.tokens.get(self.at + 1) {
+                            Some(Token::Char(next)) => Some(*next),
+                            _ => None,
+                        },
+                    ) =>
+                {
+                    break
+                }
                 Token::Char(c) => text.push(*c),
                 Token::Expr(index) => {
                     if !text.is_empty() {
@@ -244,7 +265,7 @@ impl Parser {
 }
 pub(super) fn is_void(tag: &str) -> bool {
     matches!(
-        tag,
+        tag.to_ascii_lowercase().as_str(),
         "area"
             | "base"
             | "br"
@@ -269,7 +290,10 @@ fn entities(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at + 1..];
-        if let Some(end) = rest.find(';') {
+        if let Some(end) = rest
+            .find(['&', ';'])
+            .filter(|&end| rest.as_bytes()[end] == b';')
+        {
             let name = &rest[..end];
             let decoded = match name {
                 "amp" => Some('&'),
@@ -312,11 +336,11 @@ fn render_segments(parts: &[Segment], values: &[Value], interner: &Interner) -> 
     }
     Some(text)
 }
-fn payload(event: &str, attributes: &[Attribute]) -> EventPayload {
+fn payload(tag: &str, event: &str, attributes: &[Attribute]) -> EventPayload {
     match event {
         "oninput" => EventPayload::String,
         "onchange" => {
-            let checkbox = attributes.iter().any(|a| matches!(a, Attribute::Value(name, parts) if name == "type" && matches!(parts.as_slice(), [Segment::Text(t)] if t.eq_ignore_ascii_case("checkbox"))));
+            let checkbox = tag.eq_ignore_ascii_case("input") && attributes.iter().any(|a| matches!(a, Attribute::Value(name, parts) if name.eq_ignore_ascii_case("type") && matches!(parts.as_slice(), [Segment::Text(t)] if t.eq_ignore_ascii_case("checkbox"))));
             if checkbox {
                 EventPayload::Bool
             } else {
@@ -329,6 +353,7 @@ fn payload(event: &str, attributes: &[Attribute]) -> EventPayload {
 pub(super) fn handlers(nodes: &[TemplateNode], out: &mut Vec<(usize, EventPayload)>) {
     for node in nodes {
         if let TemplateNode::Element {
+            tag,
             attributes,
             children,
             ..
@@ -336,7 +361,7 @@ pub(super) fn handlers(nodes: &[TemplateNode], out: &mut Vec<(usize, EventPayloa
         {
             for attr in attributes {
                 if let Attribute::Handler(event, index) = attr {
-                    out.push((*index, payload(event, attributes)));
+                    out.push((*index, payload(tag, event, attributes)));
                 }
             }
             handlers(children, out);
@@ -372,7 +397,7 @@ pub(super) fn render(
                     attrs.push(match attr {
                         Attribute::Value(name, parts) => {
                             let boolean = matches!(
-                                name.as_str(),
+                                name.to_ascii_lowercase().as_str(),
                                 "checked"
                                     | "disabled"
                                     | "selected"
@@ -403,7 +428,7 @@ pub(super) fn render(
                         }
                         Attribute::Handler(event, index) => HtmlAttribute::Handler {
                             event: event.clone(),
-                            payload: payload(event, attributes),
+                            payload: payload(tag, event, attributes),
                             value: values.get(*index)?.clone(),
                         },
                     });

@@ -198,22 +198,12 @@ pub fn parse_template(
                 text.truncate(*start);
             }
             builder.push_text(std::mem::take(&mut text).as_str());
-            // #39: brace depth counting does not account for a `}` inside a
-            // string literal within the interpolation (e.g. `{ "}" }`); such a
-            // brace would desync the counter. This mirrors the analogous
-            // paren-depth limitation documented in the html lexer; making both
-            // string-aware is tracked as a follow-up.
             let mut depth: usize = 1;
             let mut frag = String::new();
             let mut closed = false;
-            let mut in_string = false;
-            for (_, ic) in chars.by_ref() {
-                if ic == '"' {
-                    in_string = !in_string;
-                    frag.push(ic);
-                    continue;
-                }
-                if in_string {
+            let mut lexical = lex::InterpolationLex::default();
+            while let Some((_, ic)) = chars.next() {
+                if !lexical.structural(ic, chars.peek().map(|(_, c)| *c)) {
                     frag.push(ic);
                     continue;
                 }

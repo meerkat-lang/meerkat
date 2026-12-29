@@ -167,3 +167,108 @@ fn literal_entities_nested_html_and_boolean_attributes_keep_their_structure() {
         assert_eq!(children[2], HtmlNode::Text("AB\u{a0}".into()));
     }
 }
+
+#[test]
+fn unquoted_urls_and_paths_preserve_internal_slashes() {
+    let mut interner = Interner::new();
+    for (markup, expected) in [
+        (
+            "<a href=https://example.com/path>link</a>",
+            "https://example.com/path",
+        ),
+        ("<img src=/images/icon.svg/>", "/images/icon.svg"),
+    ] {
+        let html = parse_template(markup, &mut interner)
+            .unwrap()
+            .render(&[], &interner)
+            .unwrap();
+        let [HtmlNode::Element { attributes, .. }] = html.nodes() else {
+            panic!("element")
+        };
+        assert!(matches!(&attributes[0], HtmlAttribute::Text { value, .. } if value == expected));
+    }
+}
+
+#[test]
+fn only_checkbox_inputs_have_boolean_change_payloads() {
+    check("service s { var text = \"\"; pub def html = (<select type='checkbox' onchange={fn(v: string) => action { text = v; }}><option>one</option></select>); }").unwrap();
+    let mut interner = Interner::new();
+    let html = parse_template(
+        "<select type='checkbox' onchange={handler}></select>",
+        &mut interner,
+    )
+    .unwrap()
+    .render(&[Value::Int { val: 0 }], &interner)
+    .unwrap();
+    let [HtmlNode::Element { attributes, .. }] = html.nodes() else {
+        panic!("select")
+    };
+    assert!(attributes.iter().any(|attr| matches!(
+        attr,
+        HtmlAttribute::Handler {
+            payload: EventPayload::String,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn interpolation_comments_do_not_change_string_or_delimiter_state() {
+    for comment in ["/* \" ) } */", "/* outer /* \" } */ ) */", "// \" ) }\n"] {
+        check(&format!("service s {{ var x = 0; pub def html = (<button onclick={{action {{ {comment} x = 1; }}}}>go</button>); }}")).unwrap();
+    }
+}
+
+#[test]
+fn template_scripts_are_rejected_including_svg_and_mixed_case() {
+    for markup in [
+        "<script>{payload}</script>",
+        "<ScRiPt src='example.js'></ScRiPt>",
+        "<svg><script>{payload}</script></svg>",
+        "<svg><svg:script>{payload}</svg:script></svg>",
+    ] {
+        assert!(
+            parse_template(markup, &mut Interner::new()).is_err(),
+            "{markup}"
+        );
+    }
+}
+
+#[test]
+fn svg_names_and_attributes_keep_their_case() {
+    let mut interner = Interner::new();
+    let html = parse_template(
+        "<svg viewBox='0 0 20 20'><foreignObject width='20'></foreignObject></svg>",
+        &mut interner,
+    )
+    .unwrap()
+    .render(&[], &interner)
+    .unwrap();
+    let [HtmlNode::Element {
+        attributes,
+        children,
+        ..
+    }] = html.nodes()
+    else {
+        panic!("svg")
+    };
+    assert!(matches!(&attributes[0], HtmlAttribute::Text { name, .. } if name == "viewBox"));
+    assert!(matches!(&children[0], HtmlNode::Element { tag, .. } if tag == "foreignObject"));
+}
+
+#[test]
+fn entity_decoding_preserves_unknown_references_and_long_ampersand_runs() {
+    let mut interner = Interner::new();
+    let text = format!("{}&unknown;&amp;", "&".repeat(100_000));
+    let html = parse_template(&format!("<p>{text}</p>"), &mut interner)
+        .unwrap()
+        .render(&[], &interner)
+        .unwrap();
+    let [HtmlNode::Element { children, .. }] = html.nodes() else {
+        panic!("p")
+    };
+    assert_eq!(
+        children,
+        &[HtmlNode::Text(format!("{}&unknown;&", "&".repeat(100_000)))]
+    );
+}

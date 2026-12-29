@@ -66,6 +66,59 @@ fn skip_multi_line_comments<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Skip {
     Skip
 }
 
+/// Lexical trivia inside an interpolation. Both HTML scanners use this so
+/// strings and nested comments cannot change brace or parenthesis depth.
+#[derive(Default)]
+pub(super) struct InterpolationLex {
+    string: bool,
+    line_comment: bool,
+    block_depth: usize,
+    skip_next: bool,
+}
+impl InterpolationLex {
+    pub(super) fn structural(&mut self, c: char, next: Option<char>) -> bool {
+        if self.skip_next {
+            self.skip_next = false;
+            return false;
+        }
+        if self.line_comment {
+            if matches!(c, '\n' | '\r') {
+                self.line_comment = false;
+            }
+            return false;
+        }
+        if self.block_depth > 0 {
+            if c == '/' && next == Some('*') {
+                self.block_depth += 1;
+                self.skip_next = true;
+            } else if c == '*' && next == Some('/') {
+                self.block_depth -= 1;
+                self.skip_next = true;
+            }
+            return false;
+        }
+        if self.string {
+            if c == '"' {
+                self.string = false;
+            }
+            return false;
+        }
+        match (c, next) {
+            ('"', _) => self.string = true,
+            ('/', Some('/')) => {
+                self.line_comment = true;
+                self.skip_next = true;
+            }
+            ('/', Some('*')) => {
+                self.block_depth = 1;
+                self.skip_next = true;
+            }
+            _ => return true,
+        }
+        false
+    }
+}
+
 // #39: Lex an html literal of the form `( <...> )`. The opening `(` and the
 // following `<` have already been consumed by the token regex. Starting with
 // paren depth 1 (for that `(`), scan forward until the matching `)` brings the
@@ -83,24 +136,29 @@ fn lex_html_literal<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Option<&'b str> {
     let mut braces = 0usize;
     let mut in_tag = true;
     let mut quote = None;
-    for (consumed, &byte) in rem.as_bytes().iter().enumerate() {
+    let mut chars = rem.char_indices().peekable();
+    let mut expression = InterpolationLex::default();
+    while let Some((consumed, c)) = chars.next() {
+        if braces > 0 && !expression.structural(c, chars.peek().map(|(_, c)| *c)) {
+            continue;
+        }
         if let Some(q) = quote {
-            if byte == q {
+            if c == q {
                 quote = None;
             }
             continue;
         }
-        if (braces > 0 && byte == b'"') || (braces == 0 && in_tag && matches!(byte, b'"' | b'\'')) {
-            quote = Some(byte);
+        if braces == 0 && in_tag && matches!(c, '"' | '\'') {
+            quote = Some(c);
             continue;
         }
-        match byte {
-            b'{' => braces += 1,
-            b'}' => braces = braces.saturating_sub(1),
-            b'<' if braces == 0 => in_tag = true,
-            b'>' if braces == 0 => in_tag = false,
-            b'(' => depth += 1,
-            b')' => {
+        match c {
+            '{' => braces += 1,
+            '}' => braces = braces.saturating_sub(1),
+            '<' if braces == 0 => in_tag = true,
+            '>' if braces == 0 => in_tag = false,
+            '(' => depth += 1,
+            ')' => {
                 depth -= 1;
                 if depth == 0 {
                     // Extend the token through the closing `)` (a byte count;

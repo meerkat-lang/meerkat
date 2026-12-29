@@ -198,6 +198,7 @@ fn render_html(
         actions,
         load,
         &mut handlers,
+        false,
     )?;
     let focus = focused_control(&doc, &root);
     // Removing a focused dirty input can synchronously fire change/blur.
@@ -214,39 +215,65 @@ fn render_html(
     page(|p| p.handlers = handlers);
     Ok(())
 }
+#[derive(PartialEq, Eq)]
+struct Selection {
+    start: u32,
+    end: u32,
+    direction: String,
+}
+fn selection(element: &web_sys::Element) -> Option<Selection> {
+    let (start, end, direction) =
+        if let Some(input) = element.dyn_ref::<web_sys::HtmlInputElement>() {
+            (
+                input.selection_start(),
+                input.selection_end(),
+                input.selection_direction(),
+            )
+        } else {
+            let area = element.dyn_ref::<web_sys::HtmlTextAreaElement>()?;
+            (
+                area.selection_start(),
+                area.selection_end(),
+                area.selection_direction(),
+            )
+        };
+    Some(Selection {
+        start: start.ok()??,
+        end: end.ok()??,
+        direction: direction.ok()??,
+    })
+}
 struct FocusedControl {
     path: Vec<u32>,
     tag: String,
-    selection: Option<(u32, u32)>,
+    selection: Option<Selection>,
 }
 fn focused_control(doc: &web_sys::Document, root: &web_sys::Element) -> Option<FocusedControl> {
     let focused = doc.active_element()?;
-    let mut node: web_sys::Node = focused.clone().into();
+    let mut node = focused.clone();
     let mut path = Vec::new();
     while !node.is_same_node(Some(root.as_ref())) {
-        let parent = node.parent_node()?;
-        let children = parent.child_nodes();
+        let parent = node.parent_element()?;
+        // Text interpolation can add/remove text nodes without moving controls.
+        let children = parent.children();
         path.push((0..children.length()).find(|&i| {
             children
                 .item(i)
-                .is_some_and(|child| child.is_same_node(Some(&node)))
+                .is_some_and(|child| child.is_same_node(Some(node.as_ref())))
         })?);
         node = parent;
     }
-    let selection = focused
-        .dyn_ref::<web_sys::HtmlInputElement>()
-        .and_then(|input| Some((input.selection_start().ok()??, input.selection_end().ok()??)));
     Some(FocusedControl {
         path,
         tag: focused.tag_name(),
-        selection,
+        selection: selection(&focused),
     })
 }
 fn restore_focus(root: &web_sys::Element, focus: Option<FocusedControl>) {
     let Some(focus) = focus else { return };
-    let mut node: web_sys::Node = root.clone().into();
+    let mut node = root.clone();
     for i in focus.path.into_iter().rev() {
-        let Some(child) = node.child_nodes().item(i) else {
+        let Some(child) = node.children().item(i) else {
             return;
         };
         node = child;
@@ -258,10 +285,30 @@ fn restore_focus(root: &web_sys::Element, focus: Option<FocusedControl>) {
         return;
     }
     let _ = element.focus();
-    if let (Some(input), Some((start, end))) =
-        (node.dyn_ref::<web_sys::HtmlInputElement>(), focus.selection)
-    {
-        let _ = input.set_selection_range(start, end);
+    if let Some(desired) = focus.selection {
+        let before = selection(&node);
+        let result = if let Some(input) = node.dyn_ref::<web_sys::HtmlInputElement>() {
+            input.set_selection_range_with_direction(desired.start, desired.end, &desired.direction)
+        } else if let Some(area) = node.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+            area.set_selection_range_with_direction(desired.start, desired.end, &desired.direction)
+        } else {
+            return;
+        };
+        if result.is_ok() && selection(&node) != before {
+            // Changing selection queues a select event (HTML's selection algorithm).
+            // Consume just that event on this new node, before its action listeners;
+            // subsequent user selections must still run their handlers.
+            let suppress =
+                Closure::once_into_js(|event: web_sys::Event| event.stop_immediate_propagation());
+            let options = web_sys::AddEventListenerOptions::new();
+            options.set_capture(true);
+            options.set_once(true);
+            let _ = node.add_event_listener_with_callback_and_add_event_listener_options(
+                "select",
+                suppress.unchecked_ref(),
+                &options,
+            );
+        }
     }
 }
 
@@ -272,6 +319,7 @@ fn append_nodes(
     actions: &RuntimeHandle,
     load: u64,
     handlers: &mut Vec<EventClosure>,
+    in_svg: bool,
 ) -> Result<(), JsValue> {
     use meerkat_lib::runtime::html::{HtmlAttribute, HtmlNode};
     for node in nodes {
@@ -282,7 +330,12 @@ fn append_nodes(
                 attributes,
                 children,
             } => {
-                let element = doc.create_element(tag)?;
+                let svg = in_svg || tag.eq_ignore_ascii_case("svg");
+                let element = if svg {
+                    doc.create_element_ns(Some("http://www.w3.org/2000/svg"), tag)?
+                } else {
+                    doc.create_element(tag)?
+                };
                 for attr in attributes {
                     match attr {
                         HtmlAttribute::Text { name, value } => {
@@ -306,7 +359,15 @@ fn append_nodes(
                         }
                     }
                 }
-                append_nodes(doc, element.as_ref(), children, actions, load, handlers)?;
+                append_nodes(
+                    doc,
+                    element.as_ref(),
+                    children,
+                    actions,
+                    load,
+                    handlers,
+                    svg && !tag.eq_ignore_ascii_case("foreignObject"),
+                )?;
                 element.into()
             }
         };

@@ -541,6 +541,37 @@ def run_browser_test(
                     expect(controls.locator("#echo")).to_have_text(injected)
                     expect(controls.locator("body")).to_have_attribute("data-clicks-finished", "9", timeout=timeout_ms)
                     expect(controls.locator("body")).to_have_attribute("data-clicks-failed", "0")
+                    # Textareas preserve a mid-text caret across reactive updates.
+                    area = controls.locator("#area")
+                    area.focus()
+                    area.evaluate("e => e.setSelectionRange(2, 2)")
+                    for finished, letter, expected, caret in [(10, "X", "abXcd", 3), (11, "Y", "abXYcd", 4)]:
+                        controls.keyboard.type(letter)
+                        expect(controls.locator("body")).to_have_attribute("data-clicks-finished", str(finished), timeout=timeout_ms)
+                        expect(area).to_have_value(expected, timeout=timeout_ms)
+                        expect(area).to_be_focused()
+                        assert area.evaluate("e => e.selectionStart") == caret
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-finished", "11", timeout=timeout_ms)
+
+                    # Restoring selection queues a native select event. It must
+                    # not run an action, while later user selections still do.
+                    selectable = controls.locator("#selectable")
+                    selectable.focus()
+                    for count, selection_start, selection_end, direction in [(1, 1, 2, "forward"), (2, 0, 3, "backward")]:
+                        selectable.evaluate("(e, range) => e.setSelectionRange(...range)", [selection_start, selection_end, direction])
+                        expect(controls.locator("#selections")).to_have_text(str(count), timeout=timeout_ms)
+                        expect(selectable).to_be_focused()
+                        assert selectable.evaluate("e => [e.selectionStart, e.selectionEnd]") == [selection_start, selection_end]
+                        assert selectable.evaluate("e => e.selectionDirection") == direction
+                        controls.wait_for_timeout(150)
+                        expect(controls.locator("#selections")).to_have_text(str(count))
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-finished", "13", timeout=timeout_ms)
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-submitted", "13")
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-failed", "0")
+                    assert controls.locator("#icon").evaluate("e => e.namespaceURI") == "http://www.w3.org/2000/svg"
+                    assert controls.locator("#dot").evaluate("e => e.getBBox().width") == 10
+                    expect(controls.locator("#icon")).to_have_attribute("viewBox", "0 0 20 20")
+                    assert controls.locator("#svg-html").evaluate("e => e.namespaceURI") == "http://www.w3.org/1999/xhtml"
                     controls.close()
 
                     # 7. Loading a file whose html is not HTML into the same

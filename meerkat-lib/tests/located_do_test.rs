@@ -37,6 +37,7 @@ def after a write | do a.bump; @b do (if a.y == 9 T); | ok 8 1 0
 branches that name other services | @b do (if a.x == 7 then c.inc else a.bump); @b do (if a.x == 0 then a.bump else c.inc); | ok 7 0 2
 member in a list and in a loop | @b do action { for n in [a.x] { do (if n == a.x T); } }; | ok 7 1 0
 local, latest binding | let n = 1; let n = 3; @b do (if n == 3 T); | ok 7 1 0
+local that hides a page | let p = (<p>hi</p>); let p = 1; @b do (if p == 1 T); | ok 7 1 0
 local named like a member of both | let x = 9; @b do (if x == 9 T); | ok 7 1 0
 field of a local, service of that name | let r = {f: 1}; @b do (if r.f == 1 T); | ok 7 1 0
 service no local hides | @b do (if r.f == 2 T); | ok 7 1 0

@@ -214,12 +214,15 @@ pub(crate) fn capture_env<T: Clone>(
     env: &[(Symbol, T)],
     free_vars: &HashSet<Symbol>,
 ) -> Vec<(Symbol, T)> {
-    let hidden = |i: usize, name| env[i + 1..].iter().any(|(later, _)| later == name);
-    env.iter()
-        .enumerate()
-        .filter(|(i, (name, _))| free_vars.contains(name) && !hidden(*i, name))
-        .map(|(_, binding)| binding.clone())
-        .collect()
+    let mut retained = HashSet::new();
+    let mut captured: Vec<_> = env
+        .iter()
+        .rev()
+        .filter(|(name, _)| free_vars.contains(name) && retained.insert(*name))
+        .cloned()
+        .collect();
+    captured.reverse();
+    captured
 }
 
 // async_recursion adds a bare #[must_use] to a fn that returns a boxed Future.
@@ -1521,5 +1524,14 @@ mod tests {
                 "Map body reading missing member",
             );
         });
+    }
+
+    #[test]
+    fn a_closure_captures_the_visible_bindings_in_order() {
+        let mut interner = Interner::new();
+        let [a, b, c] = ["a", "b", "c"].map(|name| interner.insert(name));
+        let env = [(b, 1), (a, 2), (c, 3), (b, 4), (c, 5)];
+        let captured = capture_env(&env, &HashSet::from([a, b]));
+        assert_eq!(captured, [(a, 2), (b, 4)]);
     }
 }

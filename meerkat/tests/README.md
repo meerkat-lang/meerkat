@@ -143,3 +143,51 @@ parks a contended request in the server's wait queue, but an originator has no
 queue to park in, so it waits by running the transaction again:
 
     cargo test --test originator_wait_test
+
+## Standalone fixture tests
+
+Run the standalone `.mkt` and `.meerkat` fixture suite with:
+
+    cargo test -p meerkat --test fixtures
+
+`meerkat/tests/fixtures.rs` invokes the `meerkat` CLI with `-f <path> --local`
+(which does not open a network socket) and covers the top-level fixtures below:
+
+- **Positive `@test` fixtures (16)**: `test_types.mkt`, `type_annotations.mkt`,
+  `test_lists.mkt`, `test_two.mkt`, `test_cross_service_txn.mkt`,
+  `net_orch1.mkt` (asserts both `@test(node1_a) passed` and
+  `@test(node1_b) passed`), `s1.mkt` (also used by `scripts/test_browser.py`),
+  `test7.meerkat` (also run by `scripts/test_mkn.py`), `client_button.mkt`
+  (placeholder `@test(s1) { assert(true); }`; also used by
+  `scripts/test_browser.py`), `dist_ryow_local_write.mkt`,
+  `dist_ryow_nested.mkt`, `dist_ryow_two_remotes.mkt`, `poke_s1.mkt` (also used
+  by `scripts/test_browser.py`), `test_client.mkt`, `test_distrib.mkt`, and
+  `test_import.mkt`.
+- **Positive static-check fixture (1)**: `test_typecheck_delayed_fwd.mkt`
+  (no `@test` block; exits `0` under `--local` and `--check --local`).
+- **Expected-failure static-check fixtures (3)**: `test_cycle.mkt`
+  (`dependency cycle detected`), `test_nameres_lexical.mkt` (`illegal eager
+  forward reference or dependency cycle on 'x'`), and
+  `test_typecheck_hof_delayed_fwd.mkt` (`illegal eager forward reference or
+  dependency cycle on 'a'`).
+
+The remaining top-level files are intentionally excluded from `fixtures.rs`:
+
+- **Browser / server helper fixtures without `@test` (9)**: `html_client.mkt`,
+  `html_local_shadows_import.mkt`, and `html_not_html.mkt` (exits `0` in CLI
+  `--local` mode and is rejected only by the browser renderer) are exercised by
+  `scripts/test_browser.py`; `html_local.mkt` is not currently exercised by
+  `scripts/test_browser.py` or `scripts/test_mkn.py`; `dist_commit_server.mkt`,
+  `ryow_a.mkt`, `ryow_b.mkt`, `ryow_c.mkt`, and `ryow_mid.mkt` are peer helper
+  files imported by distributed fixtures.
+- **Multi-node / remote-import fixtures lacking local peer filenames (3)**:
+  `dist_commit_client.mkt` (imports `na`), `net_orch2.mkt` (imports `node1_a`),
+  and `net_orch3.mkt` (imports `node2`).
+- **Legacy / stale fixtures (8)**: `closure_bug.mkt`, `test0.meerkat`, and
+  `test_func_update.meerkat` (`cannot infer type.`), `test1.meerkat` (legacy
+  `fn x,y =>` syntax), `test_cross_action.mkt` (`dependency cycle detected` at
+  `s1.action1`), `test_mutual_services.mkt` (`Service 'B' not found`),
+  `test_update.mkt` (eager forward reference error on `is_celsius`; referenced
+  as planned work in `docs/plan/sequential-code-updates-plan.md`), and
+  `test_nameres_warnings.mkt` (stale Issue `#34` prototype importing nonexistent
+  `s2`).

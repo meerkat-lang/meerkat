@@ -407,6 +407,8 @@ async fn refused_before_it_runs() {
         "@b do action { x = 1; };",
         "@b do action { insert {v: 1} into t };",
         "@b do action { for i in [1] { x = i; } };",
+        "@b do action { do action { x = 1; }; };",
+        "@b do action { let k = action { x = 1; }; do k; };",
         "@b do (fn () => action { x = 1; })();",
     ] {
         let error = parse_string(body, &mut Node::new().interner).unwrap_err();

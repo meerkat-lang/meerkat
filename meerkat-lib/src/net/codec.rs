@@ -2875,6 +2875,77 @@ mod service_code_tests {
         }
     }
 
+    /// A literal can hold an action: itself, or in a function, a list or a record
+    #[test]
+    fn do_at_refuses_a_write_inside_a_literal() {
+        let mut interner = Interner::new();
+        let [b, x] = ["b", "x"].map(|name| interner.insert(name));
+        let action = |stmt: &ActionStmt, env| Value::ActionClosure {
+            stmts: vec![stmt.clone()],
+            env,
+            service_net_id: crate::net::ServiceNetId::new("b"),
+        };
+        let function = |body, env| Value::Closure {
+            params: Vec::new(),
+            body: Box::new(body),
+            env,
+            service_name: b,
+            return_ty: None,
+        };
+        let var = || Expr::Variable { name: x };
+        let call = ActionStmt::Do(var());
+        let assign = ActionStmt::Assign {
+            name: x,
+            expr: var(),
+        };
+        let insert = ActionStmt::Insert {
+            row: var(),
+            table_name: x,
+        };
+        for (stmt, accepted) in [(&call, true), (&assign, false), (&insert, false)] {
+            let act = action(stmt, Vec::new());
+            let in_a_loop = ActionStmt::For {
+                var: x,
+                iterable: var(),
+                body: vec![stmt.clone()],
+            };
+            let nested = ActionStmt::Do(Expr::Action(vec![stmt.clone()]));
+            let over_a_literal = ActionStmt::For {
+                var: x,
+                iterable: Expr::Literal { val: act.clone() },
+                body: Vec::new(),
+            };
+            for val in [
+                act.clone(),
+                action(&in_a_loop, Vec::new()),
+                action(&nested, Vec::new()),
+                action(&over_a_literal, Vec::new()),
+                action(&call, vec![(x, act.clone())]),
+                function(Expr::Action(vec![stmt.clone()]), Vec::new()),
+                function(Expr::Literal { val: act.clone() }, Vec::new()),
+                function(var(), vec![(x, act.clone())]),
+                Value::List {
+                    vals: vec![act.clone()],
+                },
+                Value::Record {
+                    fields: vec![(x, act.clone())],
+                },
+            ] {
+                let expr = Expr::Literal { val };
+                let at = ActionStmt::DoAt {
+                    service: b,
+                    expr: expr.clone(),
+                };
+                // A plain `do` may call an action that writes
+                for (stmt, accepted) in [(at, accepted), (ActionStmt::Do(expr), true)] {
+                    let encoded = encode_action_stmt(&stmt, &interner).unwrap();
+                    let decoded = decode_action_stmt(encoded, &mut interner).ok();
+                    assert_eq!(decoded, accepted.then_some(stmt));
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_service_is_referred_to_by_name_or_by_identity() {
         let peer = libp2p::PeerId::random();

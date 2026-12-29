@@ -168,6 +168,24 @@ impl Value {
             }
         }
     }
+
+    /// Whether the code the value holds, in closures it is or contains, assigns
+    /// or inserts (`Expr::contains_write`)
+    pub fn contains_write(&self) -> bool {
+        let captured = |env: &[(Symbol, Value)]| env.iter().any(|(_, v)| v.contains_write());
+        match self {
+            Value::Closure { body, env, .. } => body.contains_write() || captured(env),
+            Value::ActionClosure { stmts, env, .. } => {
+                stmts.iter().any(ActionStmt::contains_write) || captured(env)
+            }
+            Value::List { vals } => vals.iter().any(Value::contains_write),
+            Value::Record { fields } => captured(fields),
+            Value::Html(html) => html.handlers().iter().any(|(_, v)| v.contains_write()),
+            Value::Int { .. } | Value::Bool { .. } | Value::String { .. } | Value::Range { .. } => {
+                false
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -310,17 +328,14 @@ impl Expr {
         "an assignment or insert cannot appear inside the operand of `@service do`";
 
     /// Whether the expression contains an assignment or an `insert`, at any
-    /// depth: in an action literal, a function body or a loop body
+    /// depth: in an action literal, a function body, a loop body or the
+    /// closures of its literals
     pub fn contains_write(&self) -> bool {
-        fn writes(stmts: &[ActionStmt]) -> bool {
-            stmts.iter().any(|stmt| match stmt {
-                ActionStmt::Assign { .. } | ActionStmt::Insert { .. } => true,
-                ActionStmt::For { body, .. } => writes(body),
-                _ => false,
-            })
+        match self {
+            Expr::Literal { val } => val.contains_write(),
+            Expr::Action(stmts) => stmts.iter().any(ActionStmt::contains_write),
+            _ => self.children().into_iter().any(Expr::contains_write),
         }
-        matches!(self, Expr::Action(stmts) if writes(stmts))
-            || self.children().into_iter().any(Expr::contains_write)
     }
 
     /// Whether name resolution has rewritten every `x.f` in it, including in
@@ -349,6 +364,22 @@ impl ActionStmt {
             ActionStmt::For { iterable, body, .. } => std::iter::once(iterable)
                 .chain(body.iter().flat_map(ActionStmt::exprs))
                 .collect(),
+        }
+    }
+
+    /// Whether the statement is an assignment or an `insert`, or contains one
+    /// (`Expr::contains_write`)
+    pub fn contains_write(&self) -> bool {
+        match self {
+            ActionStmt::Assign { .. } | ActionStmt::Insert { .. } => true,
+            ActionStmt::Let { expr, .. }
+            | ActionStmt::Expr(expr)
+            | ActionStmt::Do(expr)
+            | ActionStmt::DoAt { expr, .. }
+            | ActionStmt::Assert(expr, _) => expr.contains_write(),
+            ActionStmt::For { iterable, body, .. } => {
+                iterable.contains_write() || body.iter().any(ActionStmt::contains_write)
+            }
         }
     }
 }

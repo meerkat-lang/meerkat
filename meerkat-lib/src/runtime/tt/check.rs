@@ -335,6 +335,19 @@ pub enum Error {
         service: Symbol,
         member: Symbol,
     },
+    /// An action assigns to a def, whose value only its expression may set (#293)
+    AssignToDef {
+        service: Symbol,
+        member: Symbol,
+    },
+    /// An action assigns to a name that is not a member of its service, such
+    /// as a `let` local: an assignment always writes a member
+    AssignToNonMember {
+        service: Symbol,
+        name: Symbol,
+    },
+    /// A brace literal mixes named (`name: value`) and positional elements
+    MixedNamedAndPositional,
 }
 
 impl std::fmt::Display for Error {
@@ -385,6 +398,23 @@ impl std::fmt::Display for Error {
                     "dependency cycle detected at service '{:?}', member '{:?}'.",
                     service, member
                 )
+            }
+            Error::AssignToDef { service, member } => {
+                write!(
+                    f,
+                    "cannot assign to def '{:?}' in service '{:?}'.",
+                    member, service
+                )
+            }
+            Error::AssignToNonMember { service, name } => {
+                write!(
+                    f,
+                    "cannot assign to '{:?}': it is not a var of service '{:?}'.",
+                    name, service
+                )
+            }
+            Error::MixedNamedAndPositional => {
+                write!(f, "a brace literal cannot mix named and positional values.")
             }
         }
     }
@@ -937,13 +967,35 @@ impl<'a, 'b> Context<'a, 'b> {
                 Ok(())
             }
             ActionStmt::Assign { name, expr } => {
-                let ty = if let Some(local_ty) = env.find(*name) {
-                    local_ty.clone()
-                } else if let Some(svc) = self.current_service {
-                    self.type_of_member(svc, *name)?
-                } else {
+                // An assignment always writes the service's member, even one
+                // a local shadows, so it is checked against the member, not
+                // against locals. A def's value comes from its expression
+                // (#293), and a local, such as one bound by `let`, can't be
+                // assigned at all
+                let Some(svc) = self.current_service else {
                     return Err(Error::UnboundVariable(*name));
                 };
+                match self
+                    .find_service_decls(svc)?
+                    .iter()
+                    .find(|d| d.name() == *name)
+                {
+                    Some(Decl::DefDecl { .. }) => {
+                        return Err(Error::AssignToDef {
+                            service: svc,
+                            member: *name,
+                        })
+                    }
+                    Some(Decl::VarDecl { .. } | Decl::TableDecl { .. }) => {}
+                    None if env.find(*name).is_some() => {
+                        return Err(Error::AssignToNonMember {
+                            service: svc,
+                            name: *name,
+                        })
+                    }
+                    None => return Err(Error::UnboundVariable(*name)),
+                }
+                let ty = self.type_of_member(svc, *name)?;
                 self.check_expr(expr, &ty, env)?;
                 Ok(())
             }
@@ -990,6 +1042,16 @@ impl<'a, 'b> Context<'a, 'b> {
     ) -> Result<Type, Error> {
         self.inc_depth()?;
         let res = match (expr, expected) {
+            (Expr::Tuple { val }, Type::Tuple(_))
+                if val.iter().any(|e| matches!(e, Expr::KeyVal { .. })) =>
+            {
+                // A brace literal with named elements is a record, not a tuple
+                let found = self.infer(expr, env, 1)?;
+                Err(Error::TypeMismatch {
+                    expected: Box::new(expected.clone()),
+                    found: Box::new(found),
+                })
+            }
             (Expr::Tuple { val }, Type::Tuple(tuple_ty)) => {
                 if val.len() != tuple_ty.len() {
                     return Err(Error::InvalidTupleArity);
@@ -1177,6 +1239,8 @@ impl<'a, 'b> Context<'a, 'b> {
                     }
                     let rec = RecordType::new(fields).map_err(|_| Error::CannotInferType)?;
                     Ok(Type::Record(rec))
+                } else if val.iter().any(|e| matches!(e, Expr::KeyVal { .. })) {
+                    Err(Error::MixedNamedAndPositional)
                 } else if val.is_empty() {
                     Ok(Type::Unit)
                 } else if val.len() < 2 {

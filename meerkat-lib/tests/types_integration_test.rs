@@ -993,6 +993,23 @@ fn test_test_block_type_checks_imported_member() {
     assert!(check_program(input).is_err());
 }
 
+#[test]
+fn record_field_expressions_in_projections_and_named_rows() {
+    let input = "
+        service s {
+            def sum: int = {f: 1 + 2}.f;
+            def product: int = {f: 2 * 3}.f;
+            def equal: bool = {f: 1 == 1}.f;
+            def range_ok: bool = {xs: 0..3}.xs == [0, 1, 2];
+            def second: int = {f: 1, g: 2 + 3}.g;
+            def choice: int = {f: if true then 1 else 2}.f;
+            table items { amount: int, };
+            def add = action { insert {amount: 2 + 3} into items };
+        }
+    ";
+    assert_eq!(check_program(input), Ok(()));
+}
+
 /// Verify that a dot reads a field of any record, and only of one that has it
 #[test]
 fn test_integration_chained_field_access() {

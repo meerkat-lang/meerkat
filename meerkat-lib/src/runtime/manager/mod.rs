@@ -1669,6 +1669,20 @@ impl Manager {
         tid: &TxnId,
     ) -> Result<(ServiceNetId, Symbol), Blocked> {
         self.ensure_service_visible(service, Some(tid))?;
+        // The type checker rejects this too, but a write can arrive from
+        // code this node didn't check, such as another node's (#293)
+        if self
+            .services
+            .get(&service)
+            .is_some_and(|svc| svc.defs.contains_key(&member))
+        {
+            return Err(EvalError::TypeError(format!(
+                "cannot assign to def '{}' in service '{}'",
+                self.interner.get(member),
+                self.interner.get(service)
+            ))
+            .into());
+        }
         self.lock(tid, Want::Write(service, member, false))?;
         let key = (self.service_net_id_for_name(service), member);
         self.invalidate(tid, key.clone());
@@ -2915,6 +2929,9 @@ impl Manager {
                         Ok(changed.map(|changed| (clock, changed)))
                     });
                 if let Ok(Some((clock, changed))) = begun {
+                    // Keep the requester waiting for our response while we
+                    // wait for the participants further down the chain.
+                    self.start_serving(&reply_to, request_id);
                     return Some(Work::ForwardCommit {
                         request_id,
                         reply_to,
@@ -3024,9 +3041,19 @@ impl Manager {
     }
 
     /// All RPC kinds share the reply table, including nested requests.
+    ///
+    /// Ids start at the wall clock in nanoseconds, so a restarted node does not
+    /// reuse an id whose late reply may still arrive.
     pub(crate) fn next_request_id() -> u64 {
         use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        use std::sync::LazyLock;
+        use web_time::{SystemTime, UNIX_EPOCH};
+        static NEXT_ID: LazyLock<AtomicU64> = LazyLock::new(|| {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(1, |elapsed| elapsed.as_nanos() as u64);
+            AtomicU64::new(nanos)
+        });
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     }
 
@@ -3410,7 +3437,7 @@ impl Manager {
     }
 
     /// Register a request that is not entered in a transaction (a read or
-    /// action outside one, or a forwarded abort) as being served, for
+    /// action outside one, or a forwarded commit or abort) as being served, for
     /// keepalives until `finish_serving` answers it
     pub(crate) fn start_serving(&mut self, reply_to: &str, request_id: u64) {
         self.served.insert((reply_to.to_string(), request_id));
@@ -4476,6 +4503,20 @@ mod tests {
         state.seed(at(2));
         assert_eq!(state.retained, Some(at(2)));
         assert_eq!(state.pending, VecDeque::from([at(3)]));
+    }
+
+    /// A restarted node starts above the ids its previous process used (#397).
+    /// Without the clock, ids start at 1 and never get near 2020
+    #[test]
+    fn request_ids_start_at_the_clock_and_increase() {
+        const NANOS_AT_2020: u64 = 1_577_836_800_000_000_000;
+        let first = Manager::next_request_id();
+        let second = Manager::next_request_id();
+        assert!(
+            first > NANOS_AT_2020,
+            "{first} is not seeded from the clock"
+        );
+        assert!(second > first);
     }
 
     // #24: cross_service_deps pulls out exactly the (service, member) symbols

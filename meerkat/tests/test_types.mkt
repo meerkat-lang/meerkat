@@ -51,8 +51,8 @@ service type_inference_demo {
     def folded_val =
         fold(users.id, fn (acc: int, item: int) => acc + item, 0);
 
-    // Key-value expression construct
-    def kv_expr = test_key : 42;
+    // A record with one named field
+    def kv_expr = {test_key: 42};
 
     // Mutable variables for state tracking
     var mutable_val = 10;
@@ -161,5 +161,6 @@ service cross_service_ref_demo {
         (if (val == 0) then 1 else recurse(val - 1));
 
     // Verification checks of properties using assertions
+    assert(kv_expr.test_key == 42);
     assert((checked_local > 0) && (inferred_local == {10, "local"}));
 }

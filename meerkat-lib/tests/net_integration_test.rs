@@ -1326,6 +1326,26 @@ async fn test_events_received_during_import_resolution_reach_the_next_receiver()
         },
     };
     inject.send(lookup(1)).unwrap();
+    // A reply left over from an earlier bootstrap must neither abort this
+    // import nor satisfy it, even when the requested path is the same.
+    for msg in [
+        MeerkatMessage::ServiceCodeError {
+            request_id: 0,
+            error: "earlier request".into(),
+        },
+        MeerkatMessage::ServiceCodeResponse {
+            request_id: 0,
+            path: "RemoteSvc.mkt".into(),
+            source: "not valid Meerkat".into(),
+        },
+    ] {
+        inject
+            .send(NetworkEvent::MessageReceived {
+                peer: "peer".into(),
+                msg,
+            })
+            .unwrap();
+    }
     inject.send(lookup(2)).unwrap();
 
     let dir_local = unique_test_dir("requeue_local_dir");

@@ -168,16 +168,6 @@ impl Value {
             }
         }
     }
-
-    pub fn to_list_elements(&self) -> Option<Vec<Value>> {
-        match self {
-            Value::List { vals } => Some(vals.clone()),
-            Value::Range { start, end } => {
-                Some((*start..*end).map(|v| Value::Int { val: v }).collect())
-            }
-            _ => None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

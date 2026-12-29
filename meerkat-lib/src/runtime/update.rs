@@ -784,9 +784,8 @@ fn format_if_branch(expr: &Expr, interner: &Interner) -> String {
 }
 
 fn format_field_value(expr: &Expr, interner: &Interner) -> String {
-    // The parser currently gives `name: value` unary precedence, so a value
-    // that binds more loosely keeps its grouping until that changes:
-    // `{xs: (0..n)}` must not become `{(xs: 0)..n}`.
+    // Keep grouping for updates forwarded to older parsers that give
+    // `name: value` unary precedence and read `{xs: 0..n}` as `{(xs: 0)..n}`.
     if matches!(
         expr,
         Expr::Range { .. } | Expr::Map { .. } | Expr::Fold { .. }

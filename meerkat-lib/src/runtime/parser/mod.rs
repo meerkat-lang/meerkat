@@ -268,6 +268,39 @@ mod tests {
     use super::*;
     use crate::runtime::interner::Interner;
 
+    #[test]
+    fn record_fields_take_full_expressions() {
+        let mut interner = Interner::new();
+        for value in [
+            "1 + 2",
+            "2 * 3",
+            "1 == 1",
+            "0..3",
+            "if true then 1 else 2",
+            "-1",
+            "{g: 2 + 3}.g",
+        ] {
+            let expected = format!("{{f: ({value}), next: 4}}");
+            let source = format!("{{f: {value}, next: 4,}}");
+            assert_eq!(
+                parse_expr_fragment(&source, &mut interner).unwrap(),
+                parse_expr_fragment(&expected, &mut interner).unwrap(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn field_labels_are_only_allowed_in_braces() {
+        let mut interner = Interner::new();
+        for source in ["f: 1", "[f: 1]", "call(f: 1)", "{f: g: 1}"] {
+            assert!(
+                parse_expr_fragment(source, &mut interner).is_err(),
+                "{source}"
+            );
+        }
+    }
+
     /// Verify that parsing an identifier exceeding the limit
     /// returns an error
     #[test]

@@ -224,8 +224,8 @@ Params: Vec<Param> = {
     "(" <e:Param> ")" => vec![e],
 }
 
-Args: Vec<Expr> = {
-    <mut v:(<Expr> ",")*> <e:Expr?> =>
+Args<T>: Vec<T> = {
+    <mut v:(<T> ",")*> <e:T?> =>
     match e {
         None => v,
         Some(e) => {
@@ -235,16 +235,23 @@ Args: Vec<Expr> = {
     }
 }
 
+// Only brace literals can name their elements. A field value is a full
+// expression, delimited by the next comma or closing brace.
+TupleElement: Expr = {
+    <i:Ident> ":" <e:Expr> => Expr::KeyVal { name: i, value: Box::new(e) },
+    Expr => <>,
+}
+
 SubExpr: Expr = {
     <n:Number> => Expr::Literal { val: Value::Int { val: n } },
     <b:Bool> => Expr::Literal { val: Value::Bool { val: b } },
     <s: "strlit"> => Expr::Literal { val: Value::String { val: s.to_owned() } },
     <i:Ident> => Expr::Variable { name: i },
-    "{" <args: Args> "}" => Expr::Tuple {val: args},
-    "[" <args: Args> "]" => Expr::List(args),
+    "{" <args:Args<TupleElement>> "}" => Expr::Tuple {val: args},
+    "[" <args:Args<Expr>> "]" => Expr::List(args),
     "(" <Expr> ")" => <>,
 
-    <expr:SubExpr> "(" <args:Args> ")" =>
+    <expr:SubExpr> "(" <args:Args<Expr>> ")" =>
         Expr::Call { func: Box::new(expr), args },
 
     // A plain name may be a service, so name resolution decides what it is.
@@ -275,9 +282,6 @@ pub Expr: Expr = {
     "!" <e:Expr> => {
         Expr::Unop { expr: Box::new(e), op: UnOp::Not }
     },
-    <i: Ident> ":" <e: Expr> => Expr::KeyVal {name: i, value: Box::new(e)},
-
-
 
     #[precedence(level="2")] #[assoc(side="left")]
     <e1:Expr> "*" <e2:Expr> => {

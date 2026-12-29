@@ -222,16 +222,22 @@ impl TestNode {
         stmt: &ActionStmt,
         env: &mut Vec<(Symbol, Value)>,
         clock: &mut VClock,
+        code_history: &mut crate::runtime::txn::CodeVersions,
     ) -> Result<Option<Value>, EvalError> {
-        let (stmt, mut state) = (stmt.clone(), (env.clone(), clock.clone()));
-        let (result, (new_env, new_clock)) = self
+        let (stmt, mut state) = (
+            stmt.clone(),
+            (env.clone(), clock.clone(), code_history.clone()),
+        );
+        let (result, (new_env, new_clock, new_history)) = self
             .run(|mut h| async move {
-                let (env, clock) = &mut state;
-                let result = h.execute_statement(service, &stmt, env, clock).await;
+                let (env, clock, history) = &mut state;
+                let result = h
+                    .execute_statement(service, &stmt, env, clock, history)
+                    .await;
                 (result, state)
             })
             .await;
-        (*env, *clock) = (new_env, new_clock);
+        (*env, *clock, *code_history) = (new_env, new_clock, new_history);
         result
     }
 

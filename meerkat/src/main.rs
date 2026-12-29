@@ -831,6 +831,7 @@ async fn run_lock_test_client(
             // lock and granting it to the waiting older one. It only holds a lock,
             // so there is nothing to stamp
             let commit = MeerkatMessage::Commit {
+                code_history: Default::default(),
                 request_id: 99,
                 txn_id: younger,
                 reply_to: client.reply_to.clone(),

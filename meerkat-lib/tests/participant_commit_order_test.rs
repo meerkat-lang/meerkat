@@ -70,7 +70,8 @@ async fn middle_node(rc_net: &mut NetworkActor, rc_addr: &Address) -> TestNode {
             (
                 Value::Int { val: 1 },
                 Some(HashMap::new()),
-                Some(HashSet::from([(rc, cv)]))
+                Some(HashSet::from([(rc, cv)])),
+                Default::default()
             ),
             "the initial subscription carries gc's initial value and zero clock"
         );
@@ -112,6 +113,7 @@ async fn serve_rc(rc_net: &mut NetworkActor) {
                     ..
                 } => {
                     let msg = MeerkatMessage::LookupResponse {
+                        code_versions: Default::default(),
                         request_id,
                         value,
                         clock: Some(clock),
@@ -131,6 +133,7 @@ async fn serve_rc(rc_net: &mut NetworkActor) {
                         reply_to.clone(),
                     ));
                     let msg = MeerkatMessage::Update {
+                        code_versions: Default::default(),
                         listener_service,
                         listener_def,
                         source_service: "rc".to_string(),
@@ -147,6 +150,7 @@ async fn serve_rc(rc_net: &mut NetworkActor) {
                     ..
                 } => {
                     let msg = MeerkatMessage::ActionResponse {
+                        code_history: Default::default(),
                         request_id,
                         success: true,
                         error: None,
@@ -180,6 +184,7 @@ async fn serve_rc(rc_net: &mut NetworkActor) {
                         .cloned();
                     if let Some((listener_service, listener_def, to)) = subscriber {
                         let msg = MeerkatMessage::Update {
+                            code_versions: Default::default(),
                             listener_service,
                             listener_def,
                             source_service: "rc".to_string(),
@@ -239,7 +244,8 @@ fn assert_committed_and_recomputed(m: &mut Manager) {
         (
             Value::Int { val: 11 },
             Some(commit_clock),
-            Some(HashSet::from([(rc, cv)]))
+            Some(HashSet::from([(rc, cv)])),
+            Default::default()
         ),
         "the refreshed cache preserves rc.gc's committed value and the clock \
          rc's write was stamped with"
@@ -330,6 +336,7 @@ async fn test_propagation_does_not_use_cached_participant_values() {
                     Value::Int { val: 1 },
                     Some(HashMap::new()),
                     Some(HashSet::from([(rc, cv)])),
+                    Default::default(),
                 )),
             )
     });

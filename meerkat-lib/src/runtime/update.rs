@@ -481,16 +481,79 @@ impl Transaction {
             let read_clock = manager.transaction_history(manager.txn(tid)).0;
             manager.write_clock(read_clock, &write_set)?
         };
+        // Every declaration installed by this local commit belongs to the
+        // same patch. Its values carry the patch's complete version selection,
+        // so downstream joins cannot observe only half of a multi-member edit.
+        let generation = manager
+            .services
+            .values()
+            .flat_map(|service| service.code_versions.values())
+            .map(crate::runtime::txn::CodeVersions::latest)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| EvalError::RuntimeError("code version exhausted".into()))?;
+        let mut history: std::collections::BTreeMap<String, u64> = declared(&self.updates)
+            .flat_map(|(svc, decls)| decls.iter().map(move |decl| (*svc, decl.name())))
+            .filter_map(|(svc, member)| {
+                manager.services.get(&svc).map(|service| {
+                    (
+                        format!("{}/{}", service.id.0, manager.interner.get(member)),
+                        generation,
+                    )
+                })
+            })
+            .collect();
+        // A later patch includes the earlier patches whose declarations it
+        // replaces, and the code histories observed by its initializers.
+        for versions in declared(&self.updates)
+            .flat_map(|(svc, decls)| {
+                decls.iter().filter_map(|decl| {
+                    manager
+                        .services
+                        .get(svc)?
+                        .vars
+                        .get(&decl.name())
+                        .map(|state| &state.code_versions)
+                })
+            })
+            .chain([&manager.txn(tid).code_history])
+        {
+            for (name, version) in &versions.history {
+                let known = history.entry(name.clone()).or_default();
+                *known = (*known).max(*version);
+            }
+        }
+        // Reject an unrepresentable receipt before mutating installed code.
+        crate::net::codec::validate_code_versions(&crate::runtime::txn::CodeVersions {
+            reads: Default::default(),
+            history: history.clone(),
+        })
+        .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+        for (svc, decls) in declared(&self.updates) {
+            if let Some(service) = manager.services.get_mut(svc) {
+                for decl in decls {
+                    let own = crate::runtime::txn::CodeVersions::installed(
+                        format!("{}/{}", service.id.0, manager.interner.get(decl.name())),
+                        generation,
+                        history.clone(),
+                    );
+                    service.code_versions.insert(decl.name(), own);
+                }
+            }
+        }
         for ((svc_name, var_name), val) in std::mem::take(&mut self.values) {
             if let Some(service) = manager.services.get_mut(&svc_name) {
                 if let Some(var_state) = service.vars.get_mut(&var_name) {
                     var_state.value = val;
                     var_state.vector_clock = clock.clone();
                     var_state.sources = Some(HashSet::from([(svc_name, var_name)]));
+                    var_state.code_versions = service.code_versions[&var_name].clone();
                 } else {
                     let mut state = crate::runtime::txn::VarState::new(val);
                     state.vector_clock = clock.clone();
                     state.sources = Some(HashSet::from([(svc_name, var_name)]));
+                    state.code_versions = service.code_versions[&var_name].clone();
                     service.vars.insert(var_name, state);
                 }
             }

@@ -1,0 +1,331 @@
+//! Code-only replacements must not be undone by reordered propagation.
+use meerkat_lib::net::{codec, Address};
+use meerkat_lib::runtime::ast::Value;
+use meerkat_lib::runtime::{parser::parse_string, testing::TestNode, update::Transaction};
+
+#[tokio::test]
+async fn delayed_old_code_value_cannot_undo_a_code_only_update() {
+    let source = "service a { var x = 1; pub def g = x + 1; }
+                  service b { pub def f = a.g * 10; }";
+    let mut owner = TestNode::new(source).await;
+    let mut consumer = TestNode::new(source).await;
+    let [a, g] = owner.syms(["a", "g"]);
+    let old = owner.with(|m| {
+        let entry = m.services[&a].vars[&g].entry();
+        (
+            codec::encode_value(&entry.0, &m.interner).unwrap(),
+            codec::encode_clock(entry.1.as_ref().unwrap(), &m.interner),
+            codec::encode_sources(entry.2.as_ref().unwrap(), &m.interner),
+            entry.3,
+        )
+    });
+    let ast =
+        owner.with(|m| parse_string("update a { pub def g = x + 2; }", &mut m.interner).unwrap());
+    owner.poll_update(Transaction::new(ast)).await.unwrap();
+    let new = owner.with(|m| {
+        let entry = m.services[&a].vars[&g].entry();
+        (
+            codec::encode_value(&entry.0, &m.interner).unwrap(),
+            codec::encode_clock(entry.1.as_ref().unwrap(), &m.interner),
+            codec::encode_sources(entry.2.as_ref().unwrap(), &m.interner),
+            entry.3,
+        )
+    });
+    assert_eq!(
+        serde_json::to_value(&old.1).unwrap(),
+        serde_json::to_value(&new.1).unwrap()
+    );
+    let [a, b, g, f] = consumer.syms(["a", "b", "g", "f"]);
+    consumer.with(|m| {
+        m.services.remove(&a);
+        m.remote_services
+            .insert(a, Address::new("/ip4/127.0.0.1/tcp/1"));
+        for (payload, expected) in [(new, 30), (old, 30)] {
+            let clock = codec::clock_entry_to_vclock(payload.1, &mut m.interner).unwrap();
+            let sources = codec::decode_sources(payload.2, &mut m.interner).unwrap();
+            m.handle_update(
+                m.services[&b].id.clone(),
+                f,
+                (a, g),
+                payload.0,
+                clock,
+                Some(sources),
+                payload.3,
+            );
+            assert_eq!(m.services[&b].vars[&f].value, Value::Int { val: expected });
+        }
+    });
+}
+
+// Each delivery is encoded with its owner's symbols, then decoded at the
+// consumer. Direct injection controls the exact delivery order without sleeps.
+#[derive(Clone)]
+struct Delivery {
+    value: meerkat_lib::net::ast::NetValue,
+    clock: Vec<meerkat_lib::net::ClockEntry>,
+    sources: Vec<(String, String)>,
+    versions: meerkat_lib::runtime::txn::CodeVersions,
+}
+fn snapshot(node: &mut TestNode, member: &str) -> Delivery {
+    let [a, member] = node.syms(["a", member]);
+    node.with(|m| {
+        let entry = m.services[&a].vars[&member].entry();
+        Delivery {
+            value: codec::encode_value(&entry.0, &m.interner).unwrap(),
+            clock: codec::encode_clock(entry.1.as_ref().unwrap(), &m.interner),
+            sources: codec::encode_sources(entry.2.as_ref().unwrap(), &m.interner),
+            versions: entry.3,
+        }
+    })
+}
+fn deliver(node: &mut TestNode, member: &str, delivery: &Delivery, expected: i32) {
+    let [a, b, member, f] = node.syms(["a", "b", member, "f"]);
+    node.with(|m| {
+        let clock = codec::clock_entry_to_vclock(delivery.clock.clone(), &mut m.interner).unwrap();
+        let sources = codec::decode_sources(delivery.sources.clone(), &mut m.interner).unwrap();
+        // Exercise the actual JSON representation of version metadata too.
+        let versions =
+            serde_json::from_slice(&serde_json::to_vec(&delivery.versions).unwrap()).unwrap();
+        m.handle_update(
+            m.services[&b].id.clone(),
+            f,
+            (a, member),
+            delivery.value.clone(),
+            clock,
+            Some(sources),
+            versions,
+        );
+        assert_eq!(m.services[&b].vars[&f].value, Value::Int { val: expected });
+    });
+}
+async fn pair(source: &str, inputs: &[&str], initial: i32) -> (TestNode, TestNode) {
+    let mut owner = TestNode::new(source).await;
+    let mut consumer = TestNode::new(source).await;
+    let a = consumer.sym("a");
+    consumer.with(|m| {
+        m.services.remove(&a);
+        m.remote_services
+            .insert(a, Address::new("/ip4/127.0.0.1/tcp/1"));
+    });
+    for member in inputs {
+        let delivery = snapshot(&mut owner, member);
+        deliver(&mut consumer, member, &delivery, initial);
+    }
+    (owner, consumer)
+}
+async fn patch(node: &mut TestNode, code: &str) {
+    let ast = node.with(|m| parse_string(code, &mut m.interner).unwrap());
+    node.poll_update(Transaction::new(ast)).await.unwrap();
+}
+
+#[tokio::test]
+async fn retained_old_arm_waits_for_the_same_code_version_in_both_delivery_orders() {
+    for order in [["g", "h"], ["h", "g"]] {
+        let (mut owner, mut consumer) = pair(
+            "service a { var x = 1; pub def g = x + 1; pub def h = g * 2; }
+             service b { pub def f = a.g + a.h; }",
+            &["g", "h"],
+            6,
+        )
+        .await;
+        let old_g = snapshot(&mut owner, "g");
+        let old_h = snapshot(&mut owner, "h");
+        patch(&mut owner, "update a { pub def g = x + 2; }").await;
+        let first = snapshot(&mut owner, order[0]);
+        let second = snapshot(&mut owner, order[1]);
+        deliver(&mut consumer, order[0], &first, 6);
+        deliver(&mut consumer, order[1], &second, 9);
+        deliver(&mut consumer, "g", &old_g, 9);
+        deliver(&mut consumer, "h", &old_h, 9);
+    }
+}
+
+#[tokio::test]
+async fn unchanged_producer_can_combine_with_a_new_code_version() {
+    let (mut owner, mut consumer) = pair(
+        "service a { var x = 1; pub def g = x + 1; pub def h = x + 10; }
+         service b { pub def f = a.g + a.h; }",
+        &["g", "h"],
+        13,
+    )
+    .await;
+    patch(&mut owner, "update a { pub def g = x + 2; }").await;
+    let new = snapshot(&mut owner, "g");
+    deliver(&mut consumer, "g", &new, 14);
+}
+
+#[tokio::test]
+async fn a_patch_is_observed_whole_but_its_unchanged_sibling_can_survive_a_later_patch() {
+    let (mut owner, mut consumer) = pair(
+        "service a { var x = 1; pub def g = x + 1; pub def h = x + 2; }
+         service b { pub def f = a.g + a.h; }",
+        &["g", "h"],
+        5,
+    )
+    .await;
+    patch(
+        &mut owner,
+        "update a { pub def g = x + 2; pub def h = x + 3; }",
+    )
+    .await;
+    let new_g = snapshot(&mut owner, "g");
+    let new_h = snapshot(&mut owner, "h");
+    deliver(&mut consumer, "g", &new_g, 5);
+    deliver(&mut consumer, "h", &new_h, 7);
+    patch(&mut owner, "update a { pub def h = x + 4; }").await;
+    let later_h = snapshot(&mut owner, "h");
+    deliver(&mut consumer, "h", &later_h, 8);
+}
+
+#[tokio::test]
+async fn a_later_patch_retains_the_history_of_the_patch_it_replaces() {
+    let (mut owner, mut consumer) = pair(
+        "service a { var x = 1; pub def g = x + 1; pub def h = x + 2; }
+         service b { pub def f = a.g + a.h; }",
+        &["g", "h"],
+        5,
+    )
+    .await;
+    patch(
+        &mut owner,
+        "update a { pub def g = x + 2; pub def h = x + 3; }",
+    )
+    .await;
+    let new_g = snapshot(&mut owner, "g");
+    patch(&mut owner, "update a { pub def h = x + 4; }").await;
+    let newest_h = snapshot(&mut owner, "h");
+    // The first patch was never delivered. The second cannot make its g
+    // half disappear from history just because only h was redeclared again.
+    deliver(&mut consumer, "h", &newest_h, 5);
+    deliver(&mut consumer, "g", &new_g, 8);
+}
+
+#[tokio::test]
+async fn writes_keep_observed_code_history_within_and_between_client_transactions() {
+    for separate_statements in [false, true] {
+        let (mut owner, mut consumer) = pair(
+            "service a { var x = 1; var saved = 0; pub def g = x + 1; pub def h = x + 2; }
+             service b { pub def f = a.saved + a.h; }",
+            &["saved", "h"],
+            3,
+        )
+        .await;
+        patch(
+            &mut owner,
+            "update a { pub def g = x + 2; pub def h = x + 3; }",
+        )
+        .await;
+        let a = owner.sym("a");
+        let stmts = owner.with(|m| {
+            meerkat_lib::runtime::testing::parse_action(m, "a", &[], "let copy = g; saved = copy;")
+                .unwrap()
+        });
+        if separate_statements {
+            owner.execute_test_block(a, &stmts).await.unwrap();
+        } else {
+            owner.execute_action(a, &stmts).await.unwrap();
+        }
+        let saved = snapshot(&mut owner, "saved");
+        let h = snapshot(&mut owner, "h");
+        deliver(&mut consumer, "saved", &saved, 3);
+        deliver(&mut consumer, "h", &h, 7);
+    }
+}
+
+#[tokio::test]
+async fn delayed_function_and_def_to_var_deliveries_keep_the_new_declaration() {
+    for (source, replacement, initial, final_value) in [
+        (
+            "service a { pub def g = fn(x: int) => x + 1; } service b { pub def f = a.g(10); }",
+            "update a { pub def g = fn(x: int) => x + 2; }",
+            11,
+            12,
+        ),
+        (
+            "service a { pub def g = 1; } service b { pub def f = a.g * 10; }",
+            "update a { var g = 2; }",
+            10,
+            20,
+        ),
+    ] {
+        let (mut owner, mut consumer) = pair(source, &["g"], initial).await;
+        let old = snapshot(&mut owner, "g");
+        patch(&mut owner, replacement).await;
+        let new = snapshot(&mut owner, "g");
+        deliver(&mut consumer, "g", &new, final_value);
+        deliver(&mut consumer, "g", &old, final_value);
+    }
+}
+
+// Establish canonical service identities before evaluating action closures,
+// as the CLI does. TestNode::listening alone uses local-only service names.
+async fn network_node(source: &str) -> (TestNode, Address) {
+    use meerkat_lib::runtime::{Manager, Node};
+    let (net, address) = meerkat_lib::runtime::testing::listening().await;
+    let mut node = Node::new();
+    node.unified_ast = parse_string(source, &mut node.interner).unwrap();
+    node.static_checks().unwrap();
+    let ast = node.resolved_local_program();
+    let mut manager = Manager::new(node.interner);
+    manager.local = true;
+    manager.network = Some(net);
+    manager.set_local_address(address.0.clone());
+    manager.install_unified_ast(node.unified_ast);
+    let mut node = TestNode::from_manager(manager);
+    node.run(|mut handle| async move {
+        for stmt in ast {
+            handle.run_declaration(&stmt).await.unwrap();
+        }
+    })
+    .await;
+    (node, address)
+}
+
+#[tokio::test]
+async fn transaction_code_history_survives_real_lookup_action_and_commit_messages() {
+    let owner_source = "service a { var x = 1; var saved = 0; pub def g = x + 1; pub def copy = action { saved = g; }; }";
+    let (mut owner, address) = network_node(owner_source).await;
+    patch(&mut owner, "update a { pub def g = x + 2; }").await;
+    let (mut client, _) = network_node("service a { pub def g = 0; pub def copy = action {}; } service b { var saved = 0; var via_action = 0; pub def local = 5; }").await;
+    client.import("a", &address);
+    let [a, b, saved, via_action, local] = client.syms(["a", "b", "saved", "via_action", "local"]);
+    client.with(|m| {
+        m.services.remove(&a);
+    });
+    patch(&mut client, "update b { pub def local = 6; }").await;
+    let owner_g = snapshot(&mut owner, "g").versions;
+    let client_local = client.with(|m| m.services[&b].vars[&local].code_versions.clone());
+    for (code, destination) in [
+        ("saved = a.g;", saved),
+        ("do a.copy; via_action = local;", via_action),
+    ] {
+        let stmts = client
+            .with(|m| meerkat_lib::runtime::testing::parse_action(m, "b", &[], code).unwrap());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                result = client.execute_action(b, &stmts) => result.unwrap(),
+                _ = owner.serve() => unreachable!(),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {code}"));
+        client.with(|m| {
+            let receipt = &m.services[&b].vars[&destination].code_versions;
+            for (name, version) in &owner_g.reads {
+                assert_eq!(receipt.history.get(name), Some(version));
+            }
+        });
+    }
+    let owner_saved = snapshot(&mut owner, "saved");
+    assert!(matches!(
+        owner_saved.value,
+        meerkat_lib::net::ast::NetValue::Int { val: 3 }
+    ));
+    for (name, version) in client_local.reads {
+        assert_eq!(
+            owner_saved.versions.history.get(&name),
+            Some(&version),
+            "Commit must carry the caller's history back to the participant"
+        );
+    }
+}

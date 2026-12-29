@@ -400,6 +400,32 @@ pub fn decode_request_updates(
         interner.insert(listener_def),
     ))
 }
+/// Version receipts have the same dimension and counter bounds as clocks.
+/// Names are stable service/member identities and never enter the interner.
+pub(crate) fn validate_code_versions(versions: &crate::runtime::txn::CodeVersions) -> Result<()> {
+    for map in [&versions.reads, &versions.history] {
+        validate_clock_bounds(map.len(), map.values().copied())?;
+        if map
+            .keys()
+            .any(|name| name.len() > MAX_NET_REQUEST_STRING_LENGTH)
+        {
+            return Err(Error::LimitExceeded(
+                "code version identity is too long".into(),
+            ));
+        }
+    }
+    if versions
+        .reads
+        .iter()
+        .any(|(name, generation)| versions.history.get(name) != Some(generation))
+    {
+        return Err(Error::Message(
+            "code version reads must agree with their history".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The bounds shared by incoming clocks and locally computed commit stamps.
 pub(crate) fn validate_clock_bounds(
     dimensions: usize,

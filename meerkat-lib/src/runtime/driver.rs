@@ -14,7 +14,7 @@ use super::interpreter::{eval_now, EvalError, Snapshot};
 use super::limits::REPLY_TIMEOUT;
 use super::manager::{sleep_until, TimerInstant, REMOTE_WATCH_UNSUPPORTED};
 use super::parser::{parse_file, parse_repl, ReplParseResult};
-use super::txn::VClock;
+use super::txn::{CodeVersions, VClock};
 use super::update::format_expr;
 use super::{Manager, Symbol};
 use crate::net::NetworkEvent;
@@ -115,6 +115,7 @@ pub(crate) struct Boundary {
     session: u64,
     env: Vec<(Symbol, Value)>,
     clock: VClock,
+    code_history: CodeVersions,
     shown: Shown,
     ack: oneshot::Sender<()>,
 }
@@ -241,6 +242,7 @@ struct Session {
     /// The bindings and clock of the statements committed so far
     env: Vec<(Symbol, Value)>,
     clock: VClock,
+    code_history: CodeVersions,
     watches: Vec<Watch>,
     output: Option<mpsc::UnboundedSender<Output>>,
     /// Sessionful commands not yet started, in order
@@ -797,6 +799,7 @@ impl State {
                 session,
                 env: state.env.clone(),
                 clock: state.clock.clone(),
+                code_history: state.code_history.clone(),
                 events: self.events.clone(),
                 import_urls: self.import_urls.clone(),
             };
@@ -815,12 +818,14 @@ impl State {
             session,
             env,
             clock,
+            code_history,
             shown,
             ack,
         } = boundary;
         let state = self.sessions.entry(session).or_default();
         state.env = env;
         state.clock = clock;
+        state.code_history = code_history;
         match shown {
             Shown::Nothing => {}
             Shown::Output(output) => self.show(session, output),
@@ -1003,6 +1008,7 @@ struct SessionTask {
     session: u64,
     env: Vec<(Symbol, Value)>,
     clock: VClock,
+    code_history: CodeVersions,
     events: mpsc::UnboundedSender<Event>,
     import_urls: HashMap<String, String>,
 }
@@ -1023,7 +1029,13 @@ impl SessionTask {
                 let mut values = Vec::new();
                 for stmt in statements {
                     let outcome = handle
-                        .execute_statement(service, &stmt, &mut self.env, &mut self.clock)
+                        .execute_statement(
+                            service,
+                            &stmt,
+                            &mut self.env,
+                            &mut self.clock,
+                            &mut self.code_history,
+                        )
                         .await;
                     // Each statement commits separately: show each change it made
                     self.boundary(Shown::Nothing).await;
@@ -1091,6 +1103,7 @@ impl SessionTask {
             session: self.session,
             env: self.env.clone(),
             clock: self.clock.clone(),
+            code_history: self.code_history.clone(),
             shown,
             ack,
         };
@@ -1208,7 +1221,13 @@ impl SessionTask {
             }
             Stmt::ActionStmt(stmt) => {
                 let value = handle
-                    .execute_statement(Symbol::empty(), &stmt, &mut self.env, &mut self.clock)
+                    .execute_statement(
+                        Symbol::empty(),
+                        &stmt,
+                        &mut self.env,
+                        &mut self.clock,
+                        &mut self.code_history,
+                    )
                     .await
                     .map_err(|e| e.to_string())?;
                 match value {

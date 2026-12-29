@@ -20,7 +20,7 @@ impl ManagerHandle {
     ) -> Result<Value, EvalError> {
         self.lookup_with_clock(member, service, tid)
             .await
-            .map(|(value, _, _)| value)
+            .map(|(value, _, _, _)| value)
     }
 
     /// Read a member with the clock and Sources of that same snapshot. Inside
@@ -61,6 +61,9 @@ impl ManagerHandle {
                 self.with(|m| m.finish_lookup(service, member, tid, reply))?
             }
         };
+        if let Some(tid) = tid {
+            self.with(|m| m.record_code_history(tid, &entry.3));
+        }
         if let Some(frame) = frames.last_mut() {
             frame.reads.insert((service, member), entry.clone());
         }

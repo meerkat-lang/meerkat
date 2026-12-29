@@ -84,6 +84,7 @@ async fn refuse_decisions(
                 } => {
                     let value = NetValue::Int { val: 1 };
                     let msg = MeerkatMessage::LookupResponse {
+                        code_versions: Default::default(),
                         request_id,
                         value,
                         clock: Some(read_clock.to_vec()),
@@ -98,6 +99,7 @@ async fn refuse_decisions(
                     ..
                 } => {
                     let msg = MeerkatMessage::Update {
+                        code_versions: Default::default(),
                         listener_service,
                         listener_def,
                         source_service: "rc".to_string(),
@@ -115,6 +117,7 @@ async fn refuse_decisions(
                 } => {
                     // The composed actions here are empty: nothing read or written
                     let msg = MeerkatMessage::ActionResponse {
+                        code_history: Default::default(),
                         request_id,
                         success: true,
                         error: None,
@@ -297,9 +300,10 @@ async fn failed_read_only_commit_keeps_the_previous_binding_and_history() {
     let old_env = vec![(t, Value::Int { val: 5 })];
     let mut env = old_env.clone();
     let mut clock = VClock::new();
+    let mut code_history = Default::default();
     let got_commit = Cell::new(false);
     let result = tokio::select! {
-        r = m.execute_statement(mid, binding, &mut env, &mut clock) => r,
+        r = m.execute_statement(mid, binding, &mut env, &mut clock, &mut code_history) => r,
         _ = refuse_decisions(&mut rc_net, REASON, &got_commit, &read_clock) => unreachable!(),
     };
 
@@ -355,7 +359,7 @@ async fn test_participant_reports_a_failed_commit_forward_and_still_propagates()
         err.to_string().contains(REASON),
         "the reason must survive the hop, got: {err}"
     );
-    let (value, _, _) = read.expect("the freed lock must be granted to what waits for it");
+    let (value, _, _, _) = read.expect("the freed lock must be granted to what waits for it");
     assert_eq!(value, Value::Int { val: 1 });
     m.abort_participant(&older).await.unwrap();
     await_gc_update(&mut m, &mut rc_net).await;

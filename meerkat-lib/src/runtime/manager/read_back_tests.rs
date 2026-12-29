@@ -622,6 +622,7 @@ async fn delivery_during_initialization_does_not_fail_its_batch() {
         state.vector_clock = VClock::from([((r, s), 1)]);
     });
     let updates = m.inbox();
+    let listener = m.with(|manager| manager.service_net_id_for_name(mid).0);
     let script = async {
         let mut interner = Interner::new();
         loop {
@@ -635,7 +636,7 @@ async fn delivery_during_initialization_does_not_fail_its_batch() {
                     if member == "r" {
                         // Enqueued before the reply is even sent
                         updates
-                            .send(delivery(&mut interner, ("mid", "y"), 2, 2))
+                            .send(delivery(&mut interner, (&listener, "y"), 2, 2))
                             .unwrap();
                     }
                     let (val, counter) = if member == "r" { (10, 1) } else { (2, 2) };
@@ -805,6 +806,7 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
     let tid = a.with(|a| TxnId::new(a.node_id));
     let _execution = a.with(|a| a.enter_txn(&tid));
     let updates = a.inbox();
+    let listener = a.with(|manager| manager.service_net_id_for_name(q).0);
     let script = async {
         let mut interner = Interner::new();
         for member in ["s", "r", "s"] {
@@ -822,7 +824,7 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
                 // A newer `r.s` committed elsewhere reaches `b` first: enqueued
                 // before the reply is even sent
                 updates
-                    .send(delivery(&mut interner, ("q", "b"), 100, 2))
+                    .send(delivery(&mut interner, (&listener, "b"), 100, 2))
                     .unwrap();
             }
             let (value, clock) = if member == "s" {

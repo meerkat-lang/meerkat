@@ -671,6 +671,13 @@ impl Node {
         let mut manager = Manager::new(self.interner);
         manager.local = local;
         manager.network = network;
+        // Service IDs created below must carry the same dialable address the
+        // node uses for replies. The CLI records it before startup; do the
+        // same here for network-backed runtimes such as TestNode.
+        let local_address = manager.local_reply_addr();
+        if !local_address.is_empty() {
+            manager.set_local_address(local_address);
+        }
         manager.install_unified_ast(self.unified_ast);
         let mut runtime = Runtime::new(manager);
         let mut handle = runtime.fork();

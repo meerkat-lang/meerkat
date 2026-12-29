@@ -578,8 +578,9 @@ def test_mkn_second_interrupt_kills_stubborn_node():
         env["PYTHONUNBUFFERED"] = "1"
         orchestrator = subprocess.Popen(
             [sys.executable, MKN, manifest_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
             env=env,
             start_new_session=True,
         )
@@ -602,7 +603,13 @@ def test_mkn_second_interrupt_kills_stubborn_node():
                 time.sleep(0.01)
 
             os.kill(orchestrator.pid, signal.SIGINT)
-            orchestrator.wait(timeout=8.0)
+            output, _ = orchestrator.communicate(timeout=8.0)
+            if output.count("Cleanup interrupted again") != 1:
+                print(
+                    "FAIL: cleanup escalation should be logged once, not again by atexit.\n"
+                    f"orchestrator output:\n{output.strip()}"
+                )
+                return False
 
             try:
                 os.kill(child_pid, 0)
@@ -622,8 +629,11 @@ def test_mkn_second_interrupt_kills_stubborn_node():
                 os.killpg(orchestrator.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            if orchestrator.poll() is None:
-                orchestrator.wait(timeout=3.0)
+            try:
+                orchestrator.communicate(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                orchestrator.kill()
+                orchestrator.communicate()
             if child_pid is not None:
                 try:
                     os.kill(child_pid, signal.SIGKILL)

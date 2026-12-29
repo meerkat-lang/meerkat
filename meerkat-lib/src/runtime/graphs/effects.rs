@@ -222,6 +222,20 @@ impl<'a> Effects<'a> {
         Some((decl.name(), reads, complete))
     }
 
+    /// The members evaluating `expr`, code of `service`, reads: those it
+    /// names and those the functions it applies read. A def it reads counts
+    /// as one read; what the def's own code reads is not included. None if
+    /// the analysis exceeded the depth limit
+    pub(crate) fn eager_reads(
+        &mut self,
+        service: Symbol,
+        expr: &'a Expr,
+    ) -> Option<HashSet<Member>> {
+        let mut reads = Reads::default();
+        self.visit(expr, service, &[], &mut reads).ok()?;
+        Some(reads.all().collect())
+    }
+
     fn decl(&self, member: Member) -> Option<&'a Decl> {
         self.decls.get(&member).copied()
     }
@@ -746,6 +760,31 @@ pub(crate) fn reads_are_acyclic(program: &[Stmt], members: &[Member]) -> bool {
 /// direct dependency graph is acyclic, and that the analysis of each member
 /// stays within the depth limit, from one analysis of its declarations
 pub(crate) fn check(program: &[Stmt]) -> Result<(), Error> {
+    let declared = analyze(program)?;
+    if let Some(member) = forward_reference(&declared) {
+        return Err(Error::ForwardReference(member));
+    }
+    acyclic(&declared)
+}
+
+/// Check the state a code update leaves: its direct dependency graph is
+/// acyclic, and the analysis of each member stays within the depth limit.
+/// Unlike `check`, declaration order does not matter: the update's steps
+/// established when each member became available
+pub(crate) fn check_graph(program: &[Stmt]) -> Result<(), Error> {
+    acyclic(&analyze(program)?)
+}
+
+fn acyclic(declared: &[Declared]) -> Result<(), Error> {
+    match dependency_cycle(declared) {
+        Some((service, member)) => Err(Error::Cycle { service, member }),
+        None => Ok(()),
+    }
+}
+
+/// The members of `program`, in initialization order, with what each one's
+/// code reads
+fn analyze(program: &[Stmt]) -> Result<Vec<Declared>, Error> {
     let mut effects = Effects::new(program, HashMap::new());
     let mut services = Vec::new();
     for stmt in program {
@@ -780,13 +819,7 @@ pub(crate) fn check(program: &[Stmt]) -> Result<(), Error> {
             });
         }
     }
-    if let Some(member) = forward_reference(&declared) {
-        return Err(Error::ForwardReference(member));
-    }
-    match dependency_cycle(&declared) {
-        Some((service, member)) => Err(Error::Cycle { service, member }),
-        None => Ok(()),
-    }
+    Ok(declared)
 }
 
 /// The first member whose initialization reads a member not yet initialized:

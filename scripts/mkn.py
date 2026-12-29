@@ -722,6 +722,25 @@ class NetworkOrchestrator:
             None.
         """
         if self._cleaned_up:
+            # A second interrupt can arrive while the first cleanup is waiting
+            # for a SIGTERM-resistant node. Do not return and leave that node
+            # holding its port: escalate every process that is still alive.
+            _safe_print("Cleanup interrupted again; killing any remaining nodes.")
+            for node in self.nodes_by_alias.values():
+                proc = node.proc
+                if not proc or proc.poll() is not None:
+                    continue
+                try:
+                    _safe_print(f"Force-killing node '{node.alias}' (PID: {proc.pid})...")
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                except Exception as e:
+                    _safe_print(f"Error: Failed to kill node '{node.alias}' (PID: {proc.pid}): {e}", file=sys.stderr)
+                try:
+                    proc.wait()
+                except Exception as e:
+                    _safe_print(f"Error: Failed to reap node '{node.alias}' (PID: {proc.pid}): {e}", file=sys.stderr)
             return
         self._cleaned_up = True
 

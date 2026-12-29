@@ -16,6 +16,7 @@ import sys
 import os
 import signal
 import time
+import tempfile
 from argparse import ArgumentParser
 
 
@@ -534,6 +535,85 @@ def test_mkn_missing_service():
     return True
 
 
+def test_mkn_second_interrupt_kills_stubborn_node():
+    """A second SIGINT during cleanup must kill a node that ignores SIGTERM."""
+    if os.name != "posix":
+        return True
+
+    child_pid = None
+    orchestrator = None
+    with tempfile.TemporaryDirectory(prefix="mkn-second-signal-") as temp_dir:
+        pid_path = os.path.join(temp_dir, "child.pid")
+        manifest_path = os.path.join(temp_dir, "manifest.json")
+        child_code = (
+            "import os, signal, sys, time; "
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "open(sys.argv[1], 'w').write(str(os.getpid())); "
+            "time.sleep(60)"
+        )
+        manifest = {
+            "settings": {
+                "startup_timeout": 30.0,
+                "monitor_poll_interval": 0.05,
+                "terminate_timeout": 3.0,
+            },
+            "nodes": [{
+                "alias": "stubborn",
+                "type": "server",
+                "cmd": [sys.executable, "-c", child_code, pid_path],
+            }],
+        }
+        with open(manifest_path, "w", encoding="utf-8") as manifest_file:
+            json.dump(manifest, manifest_file)
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        orchestrator = subprocess.Popen(
+            [sys.executable, MKN, manifest_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not os.path.isfile(pid_path):
+                if orchestrator.poll() is not None or time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.025)
+            with open(pid_path, "r", encoding="utf-8") as pid_file:
+                child_pid = int(pid_file.read())
+
+            os.kill(orchestrator.pid, signal.SIGINT)
+            # The first signal enters cleanup and blocks in wait() because the
+            # child deliberately ignores SIGTERM. Interrupt that wait again.
+            time.sleep(0.15)
+            if orchestrator.poll() is not None:
+                return False
+            os.kill(orchestrator.pid, signal.SIGINT)
+            orchestrator.wait(timeout=8.0)
+
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                return True
+            # A zombie has exited and no longer holds the listening port.
+            stat_path = f"/proc/{child_pid}/stat"
+            if os.path.exists(stat_path):
+                with open(stat_path, "r", encoding="utf-8") as stat_file:
+                    if stat_file.read().split()[2] == "Z":
+                        return True
+            return False
+        finally:
+            if orchestrator.poll() is None:
+                orchestrator.kill()
+                orchestrator.wait(timeout=3.0)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
 def integration_tests():
     """Return the full list of integration test (name, callable) pairs.
 
@@ -547,6 +627,7 @@ def integration_tests():
         ("mkn_client_timeout_slow",   test_mkn_client_timeout_slow),
         ("mkn_client_timeout_exec",   test_mkn_client_timeout_exec),
         ("mkn_missing_service",       test_mkn_missing_service),
+        ("mkn_second_interrupt_kills_stubborn_node", test_mkn_second_interrupt_kills_stubborn_node),
         # --- import integration tests ---
         ("microservices_dag",         make_mkn_test(f"{IDIR}/imports/microservices/microservices.json")),
         ("transitive_pipeline",       make_mkn_test(f"{IDIR}/imports/pipeline/pipeline.json")),

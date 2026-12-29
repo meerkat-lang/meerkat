@@ -49,10 +49,12 @@ identify their automated coverage: register standalone fixtures in
 in `meerkat/tests/README.md`. Reviewers should flag new fixtures that lack
 either automated coverage or a documented exclusion.
 
-When writing a test that runs nodes, use the `TestNode` helpers in
-`meerkat-lib/src/runtime/testing.rs`. Wait for a condition (`wait_until`, a
-readiness signal or a barrier), not for a fixed time, and bound each wait with
-`tokio::time::timeout` so a hang fails the test instead of stalling it.
+When writing a Rust test that runs nodes in process, use the `TestNode`
+helpers in `meerkat-lib/src/runtime/testing.rs`. Wait for a condition
+(`wait_until`, a readiness signal or a barrier), not for a fixed time, and
+bound each wait with `tokio::time::timeout` so a hang fails the test instead
+of stalling it. `scripts/test_mkn.py` runs nodes as processes instead, and its
+`run_cmd` bounds each one with a subprocess timeout.
 
 ## Rust Toolchain
 

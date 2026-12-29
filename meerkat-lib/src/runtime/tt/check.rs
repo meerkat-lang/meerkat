@@ -346,6 +346,8 @@ pub enum Error {
         service: Symbol,
         name: Symbol,
     },
+    /// A brace literal mixes named (`name: value`) and positional elements
+    MixedNamedAndPositional,
 }
 
 impl std::fmt::Display for Error {
@@ -410,6 +412,9 @@ impl std::fmt::Display for Error {
                     "cannot assign to '{:?}': it is not a var of service '{:?}'.",
                     name, service
                 )
+            }
+            Error::MixedNamedAndPositional => {
+                write!(f, "a brace literal cannot mix named and positional values.")
             }
         }
     }
@@ -1033,6 +1038,16 @@ impl<'a, 'b> Context<'a, 'b> {
     ) -> Result<Type, Error> {
         self.inc_depth()?;
         let res = match (expr, expected) {
+            (Expr::Tuple { val }, Type::Tuple(_))
+                if val.iter().any(|e| matches!(e, Expr::KeyVal { .. })) =>
+            {
+                // A brace literal with named elements is a record, not a tuple
+                let found = self.infer(expr, env, 1)?;
+                Err(Error::TypeMismatch {
+                    expected: Box::new(expected.clone()),
+                    found: Box::new(found),
+                })
+            }
             (Expr::Tuple { val }, Type::Tuple(tuple_ty)) => {
                 if val.len() != tuple_ty.len() {
                     return Err(Error::InvalidTupleArity);
@@ -1220,6 +1235,8 @@ impl<'a, 'b> Context<'a, 'b> {
                     }
                     let rec = RecordType::new(fields).map_err(|_| Error::CannotInferType)?;
                     Ok(Type::Record(rec))
+                } else if val.iter().any(|e| matches!(e, Expr::KeyVal { .. })) {
+                    Err(Error::MixedNamedAndPositional)
                 } else if val.is_empty() {
                     Ok(Type::Unit)
                 } else if val.len() < 2 {

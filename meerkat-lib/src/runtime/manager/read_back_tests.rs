@@ -3242,7 +3242,7 @@ async fn service_restored_after_a_failed_replacement_is_recomputed() {
         };
         send(&mut owner, &reply_to, error).await;
         loop {
-            match receive(&mut owner).await {
+            match receive_reply(&mut owner).await {
                 MeerkatMessage::Abort {
                     request_id,
                     reply_to,

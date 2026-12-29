@@ -36,22 +36,16 @@ const POSITIVE_TEST_FIXTURES: &[(&str, &[&str])] = &[
 
 /// Fixtures without `@test` blocks that must pass static checks and instantiation.
 ///
-/// Running with `--local` covers both static checks and service instantiation
+/// Running with `--local` covers parsing, static checks, and service instantiation
 /// (`--check --local` also exits 0 for `test_typecheck_delayed_fwd.mkt`).
-const POSITIVE_STATIC_CHECK_FIXTURES: &[&str] = &["test_typecheck_delayed_fwd.mkt"];
+const POSITIVE_STATIC_CHECK_FIXTURES: &[&str] =
+    &["html_local.mkt", "test_typecheck_delayed_fwd.mkt"];
 
 /// Expected-failure static-check fixtures. Each assertion checks a specific
 /// static-check error substring so a parse regression cannot falsely pass.
 ///
-/// Intentionally excluded (see `meerkat/tests/README.md`):
-/// - `html_not_html.mkt`: exits 0 in CLI `--local` mode; rejected only by the
-///   browser renderer (`scripts/test_browser.py`).
-/// - `test_update.mkt`: currently fails static checks; tracked as planned work
-///   in `docs/plan/sequential-code-updates-plan.md`.
-/// - Legacy failing fixtures (`closure_bug.mkt`, `test0.meerkat`, `test1.meerkat`,
-///   `test_func_update.meerkat`, `test_cross_action.mkt`, `test_mutual_services.mkt`,
-///   `test_nameres_warnings.mkt`), remote-only fixtures (`dist_commit_client.mkt`,
-///   `net_orch2.mkt`, `net_orch3.mkt`), and helper files without `@test`.
+/// See `meerkat/tests/README.md` for the full list of excluded fixtures and why
+/// each is omitted here.
 const NEGATIVE_STATIC_CHECK_FIXTURES: &[(&str, &str)] = &[
     ("test_cycle.mkt", "dependency cycle detected"),
     (

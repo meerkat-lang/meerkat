@@ -163,8 +163,11 @@ Run the standalone `.mkt` and `.meerkat` fixture suite with:
   `dist_ryow_nested.mkt`, `dist_ryow_two_remotes.mkt`, `poke_s1.mkt` (also used
   by `scripts/test_browser.py`), `test_client.mkt`, `test_distrib.mkt`, and
   `test_import.mkt`.
-- **Positive static-check fixture (1)**: `test_typecheck_delayed_fwd.mkt`
-  (no `@test` block; exits `0` under `--local` and `--check --local`).
+- **Positive static-check fixtures (2)**: `html_local.mkt` (no `@test`
+  block; not exercised by `scripts/test_browser.py` or `scripts/test_mkn.py`,
+  so `--local` covers parsing, static checks, and loading) and
+  `test_typecheck_delayed_fwd.mkt` (no `@test` block; exits `0` under
+  `--local` and `--check --local`).
 - **Expected-failure static-check fixtures (3)**: `test_cycle.mkt`
   (`dependency cycle detected`), `test_nameres_lexical.mkt` (`illegal eager
   forward reference or dependency cycle on 'x'`), and
@@ -173,13 +176,12 @@ Run the standalone `.mkt` and `.meerkat` fixture suite with:
 
 The remaining top-level files are intentionally excluded from `fixtures.rs`:
 
-- **Browser / server helper fixtures without `@test` (9)**: `html_client.mkt`,
+- **Browser / server helper fixtures without `@test` (8)**: `html_client.mkt`,
   `html_local_shadows_import.mkt`, and `html_not_html.mkt` (exits `0` in CLI
   `--local` mode and is rejected only by the browser renderer) are exercised by
-  `scripts/test_browser.py`; `html_local.mkt` is not currently exercised by
-  `scripts/test_browser.py` or `scripts/test_mkn.py`; `dist_commit_server.mkt`,
-  `ryow_a.mkt`, `ryow_b.mkt`, `ryow_c.mkt`, and `ryow_mid.mkt` are peer helper
-  files imported by distributed fixtures.
+  `scripts/test_browser.py`; `dist_commit_server.mkt`, `ryow_a.mkt`,
+  `ryow_b.mkt`, `ryow_c.mkt`, and `ryow_mid.mkt` are peer helper files
+  imported by distributed fixtures.
 - **Multi-node / remote-import fixtures lacking local peer filenames (3)**:
   `dist_commit_client.mkt` (imports `na`), `net_orch2.mkt` (imports `node1_a`),
   and `net_orch3.mkt` (imports `node2`).

@@ -347,6 +347,10 @@ impl TupleType {
             Ok(Self(types))
         }
     }
+    /// The element types, in order
+    pub fn elements(&self) -> &[Type] {
+        &self.0
+    }
 }
 
 impl std::ops::Deref for TupleType {

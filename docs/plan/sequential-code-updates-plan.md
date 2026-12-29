@@ -354,13 +354,23 @@ Done (2026-12-29) in `meerkat-lib/src/runtime/update_check.rs`, which
 file, so `--check` and startup share it. The view is a program of services,
 one declaration per member, plus the type each member's step established.
 For each step it builds the view before the step, with the declarations of
-members the transaction adds later so delayed code has their types; finds
+members the transaction adds later so delayed code has their types (the
+types their own steps establish, found by walking the steps until they
+stand still); finds
 the step's reads with a fresh `Effects`, following each def it reads through
 the def's current code; rejects a read of a member the transaction declares
 at that step or later; types the step with var types seeded; then installs
 the declaration. A change of kind is reported as not yet supported. The
 final state is checked with `effects::check_graph`, which has no
-declaration-order check. Tests: the `update_check` unit tests, and the
+declaration-order check, and every def is typed against the final bindings.
+
+Until D2 gives stored code types of its own, a var whose type may hold a
+function or action has its initializer type checked against the final
+bindings, whenever the update changed some member's type. That catches a
+retained `var f = fn () => x + 1` after `x` becomes a string, and keeps a
+var holding a plain value at its step's type. It is conservative for an
+initializer that reads members it no longer could, such as one that builds
+the function from an old value. Tests: the `update_check` unit tests, and the
 `--check` examples in `meerkat/tests/updates/`, run by
 `meerkat/tests/update_check.rs`.
 

@@ -1,19 +1,27 @@
-## Agentic Workflows
+## Where things live
 
-After modifying any `.md` workflow file under `.github/workflows/`, always
-recompile and commit the generated workflow files with the source change:
+- `docs/design/`: designs, with their decisions and open questions.
+- `docs/plan/`: implementation plans, split into slices that are each a
+  reviewable PR. `docs/plan/roadmap.md` states the first paper's claims.
+- `docs/meerkat-semantics.pdf`: the draft formal semantics. It is a copy of
+  `main.pdf` from the
+  [theoretical-foundation](https://github.com/meerkat-lang/theoretical-foundation)
+  repository, which is its source; check there for a newer version.
 
-```bash
-gh aw compile
-apm compile
-```
+## Running Meerkat programs
 
-For Goal issues, keep the completion contract evidence-based. A goal is complete
-only when the issue's stated verification evidence supports it.
+`cargo run -p meerkat -- -f file.mkt` runs a program, including its `@test`
+blocks. `cargo run -p meerkat -- --check -f file.mkt` runs only the static
+checks. Pass the file with `-f`; a bare file argument is a usage error. See
+`--help` for server and REPL modes.
 
 ## Testing
 
 CI (`.github/workflows/ci.yml`) and the pre-commit hooks cover the same Rust checks: formatting, `cargo clippy` with `-D warnings`, the wasm32 `cargo check`, and `cargo test --workspace`. CI checks formatting with `cargo fmt --all -- --check`; the pre-commit hook runs `cargo fmt --all --` and may rewrite files. CI also runs a `meerkat -- --help` smoke test; see both config files for exact flags.
+
+Both also run the `typos` spell checker over every file, identifiers in code
+included. Rename a flagged word; for a genuine false positive, add it under
+`[default.extend-words]` in a `_typos.toml`.
 
 A full regression run also includes `python3 scripts/test_mkn.py`, the
 multi-node network tests. CI runs it after the smoke test; the pre-commit hooks
@@ -21,7 +29,8 @@ don't, so run it locally before pushing a change that could affect it. It takes
 about a minute. Run `cargo build -p meerkat` first: it launches nodes with
 `cargo run`, and the hooks build with `--all-features`, so after a commit the
 first node can spend its startup time compiling and fail with "Timeout waiting
-for node ... to initialize".
+for node ... to initialize". For the same reason, don't run it while another
+build or test run is loading the machine.
 
 The tests use fixed ports, so a node left running from an earlier run, or a
 server started by hand, makes a test's server fail with "cannot listen on ...:
@@ -40,6 +49,11 @@ identify their automated coverage: register standalone fixtures in
 in `meerkat/tests/README.md`. Reviewers should flag new fixtures that lack
 either automated coverage or a documented exclusion.
 
+When writing a test that runs nodes, use the `TestNode` helpers in
+`meerkat-lib/src/runtime/testing.rs`. Wait for a condition (`wait_until`, a
+readiness signal or a barrier), not for a fixed time, and bound each wait with
+`tokio::time::timeout` so a hang fails the test instead of stalling it.
+
 ## Rust Toolchain
 
 `rust-toolchain.toml` pins the Rust version for local builds, the pre-commit
@@ -52,17 +66,30 @@ than switching it to `allow`.
 
 ## Known Flaky Tests
 
-These fail intermittently for reasons unrelated to most changes. If one fails,
-check its issue before investigating. When the issue closes, remove its line
-here.
+Before investigating an intermittent failure, check
+`gh issue list --label flaky`. Open ones are listed here, and removed when
+their issue closes.
 
 (None currently.)
 
-List all known flaky tests with `gh issue list --label flaky`.
+## Design
 
-## Drafting Reviews
+For transactions, commit, replication and other distributed mechanisms, start
+from the standard design in the literature (for example two-phase commit with
+presumed abort) and name it. Depart from it only with a stated reason, and cite
+the system or paper a variant comes from.
+
+## Reviews and AI-written text
 
 When drafting a PR review for a maintainer to edit and post, end it with this
 line:
 
 Disclosure: AI helped draft this review; I checked, directed, and edited it.
+
+When an agent posts a comment, reply, issue or PR description on GitHub
+itself, end it with a line naming the tool, for example "(Comment written by
+Claude Code.)".
+
+CodeRabbit sometimes puts findings in the body of its review ("outside diff
+range" comments and nitpicks), not only in review threads. Read the body as
+well as the threads.

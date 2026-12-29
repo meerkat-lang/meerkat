@@ -3532,7 +3532,8 @@ impl Manager {
             .unwrap_or_else(|error| MeerkatMessage::LookupError { request_id, error })
     }
 
-    /// A peer's lookup: answered at once if invalid, else the work of
+    /// A peer's lookup: answered at once if invalid, or if it names a service
+    /// by identity that this node neither hosts nor imports, else the work of
     /// serving it
     fn receive_lookup(&mut self, msg: MeerkatMessage) -> Option<Work> {
         let MeerkatMessage::LookupRequest {
@@ -3555,6 +3556,15 @@ impl Manager {
         }
         let svc_sym = self.interner.insert_service(&service);
         let mem_sym = self.interner.insert(&member);
+        // A peer that needs another node's service asks that node
+        if self.is_identity(self.scope_name(svc_sym)) {
+            let response = MeerkatMessage::LookupError {
+                request_id,
+                error: format!("Service '{}' not found", service),
+            };
+            self.send_oneway(Address::new(&reply_to), response);
+            return None;
+        }
         match txn_id {
             // Transactional read: locked until the transaction ends
             Some(tid) => self.start_request(TxnRequest::Lookup {

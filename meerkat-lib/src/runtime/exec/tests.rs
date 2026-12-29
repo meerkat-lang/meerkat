@@ -632,6 +632,64 @@ async fn actions_and_peer_reads_proceed_while_an_action_waits() {
     );
 }
 
+/// A peer's lookup by identity is served for a service this node hosts or
+/// imports, also inside a transaction. For any other it is refused, and no
+/// other node is asked
+#[tokio::test]
+async fn a_lookup_by_identity_is_for_a_service_known_here() {
+    let (mut far, far_address) = listening().await;
+    let (mut peer, peer_address) = listening().await;
+    let program = "service r { var v = 0; } service s { var v = 1; }";
+    let (mut node, address) = node_with_remotes(program, &["r"], &far_address).await;
+    let result = |msg| match msg {
+        MeerkatMessage::LookupResponse { value, .. } => Some(Ok(value)),
+        MeerkatMessage::LookupError { error, .. } => Some(Err(error)),
+        _ => None,
+    };
+    // `r` at its own node, and at this one, as a page names what its server imports
+    for (txn_id, node_of_r) in [
+        (None, &far_address),
+        (None, &address),
+        (Some(TxnId::new(7)), &far_address),
+        (Some(TxnId::new(8)), &address),
+    ] {
+        let ask = |request_id, node: &Address, service| MeerkatMessage::LookupRequest {
+            request_id,
+            service: format!("{}/{service}", node.0),
+            member: "v".into(),
+            reply_to: peer_address.0.clone(),
+            txn_id: txn_id.clone(),
+        };
+        // `far` may have a `t`, but it is not imported. The peer's `s` is not this `s`
+        for (request_id, node_of, service) in [(1, &far_address, "t"), (2, &peer_address, "s")] {
+            send(&mut peer, &address, ask(request_id, node_of, service)).await;
+            let refused = serving(&mut node, received(&mut peer, result)).await;
+            assert!(refused.unwrap_err().contains("not found"));
+        }
+
+        send(&mut peer, &address, ask(3, &address, "s")).await;
+        let hosted = serving(&mut node, received(&mut peer, result)).await;
+        assert!(matches!(hosted, Ok(NetValue::Int { val: 1 })));
+
+        send(&mut peer, &address, ask(4, node_of_r, "r")).await;
+        // The first lookup `far` receives: none came for `t`
+        let (service, (request_id, reply_to)) = serving(
+            &mut node,
+            received(&mut far, |msg| match &msg {
+                MeerkatMessage::LookupRequest { service, .. } => {
+                    Some((service.clone(), lookup(msg)?))
+                }
+                _ => None,
+            }),
+        )
+        .await;
+        assert_eq!(service, format!("{}/r", far_address.0));
+        send(&mut far, &Address::new(reply_to), answer(request_id, 7)).await;
+        let imported = serving(&mut node, received(&mut peer, result)).await;
+        assert!(matches!(imported, Ok(NetValue::Int { val: 7 })));
+    }
+}
+
 /// A session's commands run in the order submitted, one at a time, while
 /// another session's proceed; a watch checked while a session's command
 /// waits uses that session's committed bindings

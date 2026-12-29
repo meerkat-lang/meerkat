@@ -1,6 +1,6 @@
 use super::exec::Work;
 use super::interpreter::evaluator::RUNNING_TRANSACTION_PREFIX;
-use crate::runtime::txn::{merge_versions, versions_reached, CodeVersions};
+use crate::runtime::txn::{merge_code_history, merge_versions, versions_reached, CodeVersions};
 
 use super::ast::{table_decl_in_service, ActionStmt, Decl, Expr, Stmt, Value};
 use super::graphs::{
@@ -414,6 +414,20 @@ fn joined_versions<'a>(receipts: impl Iterator<Item = &'a ReadEntry>) -> CodeVer
     let mut versions = CodeVersions::new();
     for entry in receipts {
         merge_versions(&mut versions, &entry.3);
+    }
+    versions
+}
+
+/// A selected batch inherits observed history from retained inputs even when
+/// it selects a pending value instead. Old reads are not new dependencies.
+fn batch_versions(chains: &[Chain], selection: &[usize], own: &CodeVersions) -> CodeVersions {
+    let mut versions = joined_versions(selected(chains, selection));
+    merge_versions(&mut versions, own);
+    for retained in chains
+        .iter()
+        .filter_map(|chain| chain.state.retained.as_ref())
+    {
+        merge_code_history(&mut versions, &retained.3);
     }
     versions
 }
@@ -1671,11 +1685,7 @@ impl Manager {
     pub(crate) fn record_code_history(&mut self, tid: &TxnId, versions: &CodeVersions) {
         // Values written by an action are snapshots, so their causal history
         // is retained without making them reactive dependencies of that code.
-        let history = CodeVersions {
-            reads: Default::default(),
-            history: versions.history.clone(),
-        };
-        merge_versions(&mut self.txn_mut(tid).code_history, &history);
+        merge_code_history(&mut self.txn_mut(tid).code_history, versions);
     }
 
     /// Column names of a table on `service_name`, in schema order.
@@ -1972,8 +1982,7 @@ impl Manager {
             let target = join_clocks(
                 selected(chains, selection).filter_map(|(_, clock, _, _)| clock.as_ref()),
             );
-            let mut versions = joined_versions(selected(chains, selection));
-            merge_versions(&mut versions, own);
+            let versions = batch_versions(chains, selection, own);
             if !versions_reached(&versions, own) {
                 return false;
             }
@@ -2034,8 +2043,13 @@ impl Manager {
                 _ => 0,
             })
             .collect();
-        let own = &self.services[&svc].code_versions[&def];
-        if !Self::close_batch(&chains, &mut selection, own) {
+        let service = &self.services[&svc];
+        let mut own = service.code_versions[&def].clone();
+        if let Some(previous) = service.vars.get(&def) {
+            // Graph changes may have removed a previously observed input.
+            merge_code_history(&mut own, &previous.code_versions);
+        }
+        if !Self::close_batch(&chains, &mut selection, &own) {
             return Ok(None);
         }
         let values = chains
@@ -2045,8 +2059,7 @@ impl Manager {
             .collect();
         let result = eval_now(expr, &[], self, svc, Snapshot::Inputs(&values));
         let (clock, sources) = join_receipts(selected(&chains, &selection));
-        let mut versions = joined_versions(selected(&chains, &selection));
-        merge_versions(&mut versions, own);
+        let versions = batch_versions(&chains, &selection, &own);
         // Release the borrowed queues before consuming the selected deliveries.
         let adopted: Vec<_> = chains
             .iter()

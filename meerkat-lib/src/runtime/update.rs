@@ -505,16 +505,20 @@ impl Transaction {
             })
             .collect();
         // A later patch includes the earlier patches whose declarations it
-        // replaces, and the code histories observed by its initializers.
+        // replaces, and the code histories observed by its initializers. Installed
+        // declarations and cached values can differ after a failed recomputation.
         for versions in declared(&self.updates)
             .flat_map(|(svc, decls)| {
-                decls.iter().filter_map(|decl| {
-                    manager
-                        .services
-                        .get(svc)?
-                        .vars
-                        .get(&decl.name())
-                        .map(|state| &state.code_versions)
+                decls.iter().flat_map(|decl| {
+                    let service = manager.services.get(svc);
+                    [
+                        service.and_then(|s| s.code_versions.get(&decl.name())),
+                        service.and_then(|s| {
+                            s.vars.get(&decl.name()).map(|state| &state.code_versions)
+                        }),
+                    ]
+                    .into_iter()
+                    .flatten()
                 })
             })
             .chain([&manager.txn(tid).code_history])

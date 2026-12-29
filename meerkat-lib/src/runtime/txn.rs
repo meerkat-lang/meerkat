@@ -283,14 +283,18 @@ impl<const N: usize> From<[(String, u64); N]> for CodeVersions {
 pub type ReadEntry = (Value, Option<VClock>, Option<Sources>, CodeVersions);
 
 pub(crate) fn merge_versions(target: &mut CodeVersions, versions: &CodeVersions) {
-    for (to, from) in [
-        (&mut target.reads, &versions.reads),
-        (&mut target.history, &versions.history),
-    ] {
-        for (name, generation) in from {
-            let known = to.entry(name.clone()).or_default();
-            *known = (*known).max(*generation);
-        }
+    for (name, generation) in &versions.reads {
+        let known = target.reads.entry(name.clone()).or_default();
+        *known = (*known).max(*generation);
+    }
+    merge_code_history(target, versions);
+}
+
+/// Remember observed patches without retaining dependencies of an older value.
+pub(crate) fn merge_code_history(target: &mut CodeVersions, versions: &CodeVersions) {
+    for (name, generation) in &versions.history {
+        let known = target.history.entry(name.clone()).or_default();
+        *known = (*known).max(*generation);
     }
 }
 

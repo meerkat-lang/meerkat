@@ -25,7 +25,9 @@ Missing `reads` entries mean no dependency, not an implicit version zero.
 
 Each successful local patch assigns a fresh increasing version to its
 redeclared members. The new patch's history includes the histories of the
-values it replaces and those its initializers read. This prevents a second
+values and installed declarations it replaces, plus those its initializers read.
+Installed declarations can be newer than cached values after evaluation fails.
+This prevents a second
 patch from forgetting the other members of the first before the first was
 delivered. The existing data clocks remain unchanged by code-only edits.
 
@@ -39,7 +41,10 @@ successfully evaluated def carries the joined receipt, so diamonds and
 longer paths retain the constraint.
 
 Once an edge incorporates a code history, a delayed receipt that goes
-backwards on one of its contributing declarations is refused. Function
+backwards on one of its contributing declarations is refused. Batch selection
+also preserves the histories of retained inputs and the previous result, so
+an old value queued before adoption cannot later undo it. Only their histories
+are retained, not dependencies that the selected code has dropped. Function
 values use the same check before replacing the code already queued on the
 edge. A changed receipt propagates even if the computed value and data clock
 did not change.
@@ -69,7 +74,9 @@ inputs in both delivery orders, unchanged producers, patches with several
 members, successive patches, and code history carried through action writes
 separate client statements, function replacement, and type-preserving def-to-var
 replacement. A two-node TCP test checks lookup replies, action replies and
-commit history using the CLI's canonical service identities. Deterministic
+commit history using the CLI's canonical service identities. Additional cases
+cover already-queued stale values, repairs after failed recomputation, and
+dropped dependencies. Deterministic
 delivery tests encode values and clocks with the
 owner's interner and decode them at the consumer, with controlled delivery
 order rather than sleeps.

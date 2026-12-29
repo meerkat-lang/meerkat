@@ -329,3 +329,72 @@ async fn transaction_code_history_survives_real_lookup_action_and_commit_message
         );
     }
 }
+
+#[tokio::test]
+async fn old_code_already_queued_cannot_regress_a_later_adopted_version() {
+    let (mut owner, mut consumer) = pair(
+        "service a { var x = 1; pub def g = x + 1; pub def h = x + 10; }
+         service b { pub def f = a.g + a.h; }",
+        &["g", "h"],
+        13,
+    )
+    .await;
+    let a = owner.sym("a");
+    let stmts =
+        owner.with(|m| meerkat_lib::runtime::testing::parse_action(m, "a", &[], "x = 2;").unwrap());
+    owner.execute_action(a, &stmts).await.unwrap();
+    let old_g = snapshot(&mut owner, "g");
+    let h = snapshot(&mut owner, "h");
+    patch(&mut owner, "update a { pub def g = x + 2; }").await;
+    let new_g = snapshot(&mut owner, "g");
+    deliver(&mut consumer, "g", &new_g, 13);
+    deliver(&mut consumer, "g", &old_g, 13);
+    // Both g versions were queued while h's retained data clock was behind.
+    deliver(&mut consumer, "h", &h, 16);
+}
+
+#[tokio::test]
+async fn repairing_a_failed_definition_retains_its_installed_patch_history() {
+    let (mut owner, mut consumer) = pair(
+        "service a { var zero = 0; pub def g = 1; pub def h = 2; }
+         service b { pub def f = a.g + a.h; }",
+        &["g", "h"],
+        3,
+    )
+    .await;
+    patch(
+        &mut owner,
+        "update a { pub def g = 10 / zero; pub def h = 3; }",
+    )
+    .await;
+    patch(&mut owner, "update a { pub def g = 10; }").await;
+    let g = snapshot(&mut owner, "g");
+    let h = snapshot(&mut owner, "h");
+    deliver(&mut consumer, "g", &g, 3);
+    deliver(&mut consumer, "h", &h, 13);
+}
+
+#[tokio::test]
+async fn retained_history_does_not_preserve_dependencies_the_new_code_dropped() {
+    let (mut owner, mut consumer) = pair(
+        "service a { var x = 1; pub def g = x + 1; } service b { pub def f = a.g * 10; }",
+        &["g"],
+        20,
+    )
+    .await;
+    patch(&mut owner, "update a { var x = 2; pub def g = 7; }").await;
+    let g = snapshot(&mut owner, "g");
+    deliver(&mut consumer, "g", &g, 70);
+    let [b, f] = consumer.syms(["b", "f"]);
+    consumer.with(|m| {
+        let receipt = &m.services[&b].vars[&f].code_versions;
+        assert_eq!(receipt.history.get("a/x"), Some(&1));
+        assert!(
+            !receipt.reads.contains_key("a/x"),
+            "retained history must not resurrect a discarded dependency"
+        );
+        for (name, version) in &receipt.reads {
+            assert_eq!(receipt.history.get(name), Some(version));
+        }
+    });
+}

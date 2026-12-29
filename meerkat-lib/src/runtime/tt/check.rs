@@ -335,6 +335,10 @@ pub enum Error {
         service: Symbol,
         member: Symbol,
     },
+    RecursiveMemberNeedsAnnotation {
+        service: Symbol,
+        member: Symbol,
+    },
     /// An action assigns to a def, whose value only its expression may set (#293)
     AssignToDef {
         service: Symbol,
@@ -395,6 +399,13 @@ impl std::fmt::Display for Error {
                     f,
                     "dependency cycle detected at service '{:?}', member '{:?}'.",
                     service, member
+                )
+            }
+            Error::RecursiveMemberNeedsAnnotation { service, member } => {
+                write!(
+                    f,
+                    "cannot infer the type of recursive member '{:?}' in service '{:?}'. Please add a type annotation.",
+                    member, service
                 )
             }
             Error::AssignToDef { service, member } => {
@@ -612,6 +623,20 @@ impl<'a, 'b> Context<'a, 'b> {
         self.checking_stack.pop();
 
         res
+    }
+
+    /// A cycle crosses this lambda only if its repeated member is still
+    /// on the stack as we leave the body. An eager cycle reached from the
+    /// body (e.g. `fn () => a` where `a = b` and `b = a`) has already unwound.
+    fn lambda_body_error(&self, error: Error) -> Error {
+        match error {
+            Error::RecursiveTypeInference { service, member }
+                if self.checking_stack.contains(&(service, member)) =>
+            {
+                Error::RecursiveMemberNeedsAnnotation { service, member }
+            }
+            other => other,
+        }
     }
 
     fn type_of_member_inner(
@@ -1119,7 +1144,9 @@ impl<'a, 'b> Context<'a, 'b> {
                         found: Box::new(Type::Tuple(tuple_ty)),
                     });
                 }
-                let actual_ret = self.check_expr(body, expected_ret, &mut local_env)?;
+                let actual_ret = self
+                    .check_expr(body, expected_ret, &mut local_env)
+                    .map_err(|e| self.lambda_body_error(e))?;
                 Ok(Type::Func(expected_param.clone(), Box::new(actual_ret)))
             }
             (Expr::Action(stmts), Type::Unit) => {
@@ -1456,10 +1483,11 @@ impl<'a, 'b> Context<'a, 'b> {
         check_type(&p_ty, type_depth + 1)?;
         let r_ty = if let Some(annotated_ret) = return_ty {
             check_type(annotated_ret, type_depth + 1)?;
-            self.check_expr(body, annotated_ret, &mut local_env)?
+            self.check_expr(body, annotated_ret, &mut local_env)
         } else {
-            self.infer(body, &mut local_env, type_depth + 1)?
-        };
+            self.infer(body, &mut local_env, type_depth + 1)
+        }
+        .map_err(|e| self.lambda_body_error(e))?;
         Ok(Type::Func(Box::new(p_ty), Box::new(r_ty)))
     }
 

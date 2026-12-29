@@ -45,6 +45,7 @@
 //! - Type structure depth limit: Enforces `limits::MAX_TYPE_DEPTH`
 
 use crate::runtime::ast::{ActionStmt, BinOp, Decl, Expr, Field, Stmt, TableType, UnOp, Value};
+use crate::runtime::graphs::effects;
 use crate::runtime::interner::Symbol;
 use crate::runtime::tt::types::{Param, RecordType, ServiceType, TupleType, Type};
 use crate::runtime::Env;
@@ -460,6 +461,8 @@ pub struct Context<'a, 'b> {
     /// Type environments for services that are declared locally in this program
     local_services: &'b mut Env<'static, ServiceType>,
     checking_stack: Vec<(Symbol, Symbol)>,
+    /// Stack length when entering the innermost lambda body.
+    lambda_boundary: usize,
     current_service: Option<Symbol>,
 }
 
@@ -480,6 +483,7 @@ impl<'a, 'b> Context<'a, 'b> {
             program,
             local_services,
             checking_stack: Vec::new(),
+            lambda_boundary: 0,
             current_service: None,
         }
     }
@@ -606,7 +610,17 @@ impl<'a, 'b> Context<'a, 'b> {
         // in a separate compiler pass. This check strictly exists to
         // ensure type inference terminates and avoids stack overflows.
         let key = (service_name, member_name);
-        if self.checking_stack.contains(&key) {
+        if let Some(start) = self.checking_stack.iter().position(|&member| member == key) {
+            // Crossing a lambda is only a hint. A call during initialization
+            // can force the body immediately, even through another member.
+            if start < self.lambda_boundary
+                && effects::reads_are_acyclic(self.program, &self.checking_stack[start..])
+            {
+                return Err(Error::RecursiveMemberNeedsAnnotation {
+                    service: service_name,
+                    member: member_name,
+                });
+            }
             return Err(Error::RecursiveTypeInference {
                 service: service_name,
                 member: member_name,
@@ -625,18 +639,15 @@ impl<'a, 'b> Context<'a, 'b> {
         res
     }
 
-    /// A cycle crosses this lambda only if its repeated member is still
-    /// on the stack as we leave the body. An eager cycle reached from the
-    /// body (e.g. `fn () => a` where `a = b` and `b = a`) has already unwound.
-    fn lambda_body_error(&self, error: Error) -> Error {
-        match error {
-            Error::RecursiveTypeInference { service, member }
-                if self.checking_stack.contains(&(service, member)) =>
-            {
-                Error::RecursiveMemberNeedsAnnotation { service, member }
-            }
-            other => other,
-        }
+    fn in_lambda_body(
+        &mut self,
+        check: impl FnOnce(&mut Self) -> Result<Type, Error>,
+    ) -> Result<Type, Error> {
+        let outer = self.lambda_boundary;
+        self.lambda_boundary = self.checking_stack.len();
+        let result = check(self);
+        self.lambda_boundary = outer;
+        result
     }
 
     fn type_of_member_inner(
@@ -1144,9 +1155,8 @@ impl<'a, 'b> Context<'a, 'b> {
                         found: Box::new(Type::Tuple(tuple_ty)),
                     });
                 }
-                let actual_ret = self
-                    .check_expr(body, expected_ret, &mut local_env)
-                    .map_err(|e| self.lambda_body_error(e))?;
+                let actual_ret =
+                    self.in_lambda_body(|ctx| ctx.check_expr(body, expected_ret, &mut local_env))?;
                 Ok(Type::Func(expected_param.clone(), Box::new(actual_ret)))
             }
             (Expr::Action(stmts), Type::Unit) => {
@@ -1481,13 +1491,14 @@ impl<'a, 'b> Context<'a, 'b> {
             Type::Tuple(tuple_ty)
         };
         check_type(&p_ty, type_depth + 1)?;
-        let r_ty = if let Some(annotated_ret) = return_ty {
-            check_type(annotated_ret, type_depth + 1)?;
-            self.check_expr(body, annotated_ret, &mut local_env)
-        } else {
-            self.infer(body, &mut local_env, type_depth + 1)
-        }
-        .map_err(|e| self.lambda_body_error(e))?;
+        let r_ty = self.in_lambda_body(|ctx| {
+            if let Some(annotated_ret) = return_ty {
+                check_type(annotated_ret, type_depth + 1)?;
+                ctx.check_expr(body, annotated_ret, &mut local_env)
+            } else {
+                ctx.infer(body, &mut local_env, type_depth + 1)
+            }
+        })?;
         Ok(Type::Func(Box::new(p_ty), Box::new(r_ty)))
     }
 

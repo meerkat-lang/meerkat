@@ -398,6 +398,31 @@ fn recursive_reference_in_a_checked_lambda_suggests_an_annotation() {
 }
 
 #[test]
+fn applying_a_lambda_eagerly_keeps_the_cycle_diagnostic() {
+    for input in [
+        "service s { def a = (fn () => a + 1)(); }",
+        "service s { def f = fn () => a + 1; def a = f(); }",
+        "service s { def a = f(); def f = fn () => a + 1; }",
+    ] {
+        let err = check_program(input).unwrap_err();
+        assert!(err.contains("dependency cycle detected"), "{input}: {err}");
+    }
+}
+
+#[test]
+fn another_cycle_does_not_hide_a_recursive_functions_missing_type() {
+    let input = "
+        service s {
+            def g = fn (n: int) => if n == 0 then 0 else g(n - 1);
+            def a = b;
+            def b = a;
+        }
+    ";
+    let err = check_program(input).unwrap_err();
+    assert!(err.contains("add a type annotation"), "{err}");
+}
+
+#[test]
 fn eager_cycle_reached_from_a_lambda_is_still_a_cycle() {
     let input = "
         service s {

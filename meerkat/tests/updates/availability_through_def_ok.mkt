@@ -1,0 +1,10 @@
+// check: ok
+service s {
+    var f = fn () => 1;
+    def d = f();
+}
+update s {
+    var f = fn () => later;
+    var later = 2;
+    var result = d;
+}

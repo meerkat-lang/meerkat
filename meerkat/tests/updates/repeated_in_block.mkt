@@ -1,0 +1,6 @@
+// check: error: duplicate member 'y' in service 's'
+service s { var x = 1; }
+update s {
+    var y = 1;
+    var y = 2;
+}

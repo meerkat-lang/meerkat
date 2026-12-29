@@ -1,0 +1,7 @@
+// check: ok
+// Separate updates of one atomic block may declare a member again.
+service s { var x = 1; }
+atomic {
+    update s { var x = x + 1; }
+    update s { var x = x * 2; }
+}

@@ -1,0 +1,12 @@
+// check: error: step 'result': reads 'later' through def 'd' before the step that declares it
+// d is unchanged, but reading it calls the new f, which reads later before
+// its step (the design's f, d, later example).
+service s {
+    var f = fn () => 1;
+    def d = f();
+}
+update s {
+    var f = fn () => later;
+    var result = d;
+    var later = 2;
+}

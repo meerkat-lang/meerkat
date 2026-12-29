@@ -1,0 +1,8 @@
+// check: error: update reads 't.z' before the step that declares it
+// Steps run in source order across the updates of an atomic block.
+service s { var x = 1; }
+service t { var y = 1; }
+atomic {
+    update s { var a = t.z; }
+    update t { var z = 2; }
+}

@@ -1,0 +1,13 @@
+// check: error: step 'r': reads 'later' through def 'd' before the step that declares it
+// Both branches count: the checker doesn't run the condition.
+service s {
+    var c = true;
+    var a = 1;
+    var f = fn () => a;
+    def d = f();
+}
+update s {
+    var f = if c then (fn () => a) else (fn () => later);
+    var r = d;
+    var later = 2;
+}

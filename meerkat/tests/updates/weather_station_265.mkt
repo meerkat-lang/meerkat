@@ -1,0 +1,11 @@
+// check: ok
+// #265: the stored is_warm precedes the appended is_celsius.
+service weather_station {
+    var temperature = 72;
+    pub def is_warm = temperature > 65;
+}
+update weather_station {
+    var temperature = 22;
+    var is_celsius = true;
+    pub def is_warm = if is_celsius then temperature > 18 else temperature > 65;
+}

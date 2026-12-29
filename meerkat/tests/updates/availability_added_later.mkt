@@ -1,0 +1,7 @@
+// check: error: update reads 's.added' before the step that declares it
+// A new member is available only after its own step.
+service s { var x = 1; }
+update s {
+    var result = added;
+    var added = 2;
+}

@@ -123,7 +123,7 @@ VARIABLES
     \* --- Participant per-transaction state ---
     pState,             \* pState[n][t] \in {"Unknown", "ActiveExec", "ActiveIdle",
                         \*   "Prepared", "Committing", "Committed", "Aborting", "Aborted"}
-    pActiveStep,        \* pActiveStep[n][t] \in 0..Len(Steps[t]): step executing if ActiveExec
+    pActiveSteps,       \* pActiveSteps[n][t] \subseteq 1..Len(Steps[t]): executing/suspended steps
     pWrites,            \* pWrites[n][t] \subseteq Vars: vars buffered for write at n
     pLockedVars,        \* pLockedVars[n][t] \subseteq Vars: vars locked (read or write) at n
     pReplies,           \* pReplies[n][t]: map step |-> recorded WorkReply while txn is live
@@ -158,7 +158,7 @@ VARIABLES
     orphanResolved      \* witness flag: unreported ActiveIdle participant cleaned up via StatusQuery
 
 vars == <<nodeStore, nodeClock, rLocks, wLock, inc,
-          pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+          pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
           cState, cNextStep, cWaitingStep, cSentTo, cParticipants, cPartInc,
           cVotedYes, cVbase, cVnew, cReadSnap, cAbortTargets, cAcked, cFaulted,
           msgs, restartCount, hasVotedYes, appliedCommit, lostPostVote,
@@ -220,7 +220,7 @@ InitState ==
     /\ wLock = [u \in Vars |-> NONE]
     /\ inc = [n \in Nodes |-> 1]
     /\ pState = [n \in Nodes |-> [t \in Txns |-> "Unknown"]]
-    /\ pActiveStep = [n \in Nodes |-> [t \in Txns |-> 0]]
+    /\ pActiveSteps = [n \in Nodes |-> [t \in Txns |-> {}]]
     /\ pWrites = [n \in Nodes |-> [t \in Txns |-> {}]]
     /\ pLockedVars = [n \in Nodes |-> [t \in Txns |-> {}]]
     /\ pReplies = [n \in Nodes |-> [t \in Txns |-> EmptyMap]]
@@ -262,7 +262,7 @@ CoordStartTxn(t) ==
            /\ cSentTo' = [cSentTo EXCEPT ![t] = cSentTo[t] \cup {dst}]
            /\ msgs' = msgs \cup {req}
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cNextStep, cParticipants, cPartInc, cVotedYes, cVbase, cVnew,
                    cReadSnap, cAbortTargets, cAcked, cFaulted, restartCount,
                    hasVotedYes, appliedCommit, lostPostVote, lostUnackedOutcome,
@@ -281,7 +281,7 @@ CoordSendNextStep(t) ==
            /\ cSentTo' = [cSentTo EXCEPT ![t] = cSentTo[t] \cup {dst}]
            /\ msgs' = msgs \cup {req}
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cState, cNextStep, cParticipants, cPartInc, cVotedYes, cVbase,
                    cVnew, cReadSnap, cAbortTargets, cAcked, cFaulted, restartCount,
                    hasVotedYes, appliedCommit, lostPostVote, lostUnackedOutcome,
@@ -314,7 +314,7 @@ CoordHandleWorkReply(t, m) ==
                 /\ msgs' = msgs \cup aborts
                 /\ UNCHANGED <<cParticipants, cPartInc, cReadSnap, cNextStep>>
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cSentTo, cVotedYes, cVbase, cVnew, cAcked, cFaulted, restartCount,
                    hasVotedYes, appliedCommit, lostPostVote, lostUnackedOutcome,
                    lateRefusedAfterOut, orphanResolved>>
@@ -333,7 +333,7 @@ CoordAbortRunning(t) ==
            /\ cAbortTargets' = [cAbortTargets EXCEPT ![t] = targets]
            /\ msgs' = msgs \cup aborts
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cNextStep, cSentTo, cParticipants, cPartInc, cVotedYes, cVbase,
                    cVnew, cReadSnap, cAcked, cFaulted, restartCount,
                    hasVotedYes, appliedCommit, lostPostVote, lostUnackedOutcome,
@@ -351,7 +351,7 @@ CoordFreezeAndPrepare(t) ==
        IN  /\ cState' = [cState EXCEPT ![t] = "Preparing"]
            /\ msgs' = msgs \cup preps
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cNextStep, cWaitingStep, cSentTo, cParticipants, cPartInc,
                    cVotedYes, cVbase, cVnew, cReadSnap, cAbortTargets, cAcked,
                    cFaulted, restartCount, hasVotedYes, appliedCommit,
@@ -379,7 +379,7 @@ CoordHandlePrepareReply(t, m) ==
                 /\ msgs' = msgs \cup aborts
                 /\ UNCHANGED <<cVotedYes, cVbase>>
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cNextStep, cWaitingStep, cSentTo, cParticipants, cPartInc,
                    cVnew, cReadSnap, cAcked, cFaulted, restartCount,
                    hasVotedYes, appliedCommit, lostPostVote, lostUnackedOutcome,
@@ -401,7 +401,7 @@ CoordDecideCommit(t) ==
            /\ cVnew' = [cVnew EXCEPT ![t] = vnew]
            /\ msgs' = msgs \cup commits
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cNextStep, cWaitingStep, cSentTo, cParticipants, cPartInc,
                    cVotedYes, cVbase, cReadSnap, cAbortTargets, cAcked, cFaulted,
                    restartCount, hasVotedYes, appliedCommit, lostPostVote,
@@ -437,7 +437,7 @@ CoordHandleDecisionReply(t, m) ==
              ELSE /\ cFaulted' = [cFaulted EXCEPT ![t] = cFaulted[t] \cup {m.from}]
                   /\ UNCHANGED cAcked
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cState, cNextStep, cWaitingStep, cSentTo, cParticipants, cPartInc,
                    cVotedYes, cVbase, cVnew, cReadSnap, cAbortTargets, msgs,
                    restartCount, hasVotedYes, appliedCommit, lostPostVote,
@@ -450,7 +450,7 @@ CoordForgetAbort(t) ==
     /\ cAbortTargets[t] \subseteq cAcked[t]
     /\ cState' = [cState EXCEPT ![t] = "ForgottenAbort"]
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cNextStep, cWaitingStep, cSentTo, cParticipants, cPartInc,
                    cVotedYes, cVbase, cVnew, cReadSnap, cAbortTargets, cAcked,
                    cFaulted, msgs, restartCount, hasVotedYes, appliedCommit,
@@ -495,7 +495,7 @@ CoordHandleStatusQuery(t, m) ==
                           THEN [cFaulted EXCEPT ![t] = cFaulted[t] \cup {m.from}]
                           ELSE cFaulted
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
-                   pState, pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pState, pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cState, cNextStep, cWaitingStep, cSentTo, cParticipants, cPartInc,
                    cVotedYes, cVbase, cVnew, cReadSnap, cAbortTargets, cAcked,
                    restartCount, hasVotedYes, appliedCommit, lostPostVote,
@@ -524,7 +524,7 @@ ParticipantReceiveWork(n, m) ==
               /\ LET rec == pReplies[n][t][i]
                  IN  /\ rec \notin msgs
                      /\ msgs' = msgs \cup {rec}
-              /\ UNCHANGED <<rLocks, wLock, pState, pActiveStep, lateRefusedAfterOut>>
+              /\ UNCHANGED <<rLocks, wLock, pState, pActiveSteps, lateRefusedAfterOut>>
 
            \/ \* Case 2: frozen or outcome record -> refuse without mutating state
               /\ i \notin DOMAIN pReplies[n][t]
@@ -541,18 +541,19 @@ ParticipantReceiveWork(n, m) ==
                         \/ (isOut /\ ~lateRefusedAfterOut)
                      /\ msgs' = IF callerWaiting THEN msgs \cup {refusal} ELSE msgs
                      /\ lateRefusedAfterOut' = (lateRefusedAfterOut \/ isOut)
-              /\ UNCHANGED <<rLocks, wLock, pState, pActiveStep>>
+              /\ UNCHANGED <<rLocks, wLock, pState, pActiveSteps>>
 
-           \/ \* Case 3a: Unknown or ActiveIdle, locks available -> acquire & enter ActiveExec
+           \/ \* Case 3a: Unknown, ActiveIdle, or ActiveExec (nested callback), locks available
               /\ i \notin DOMAIN pReplies[n][t]
-              /\ st \in {"Unknown", "ActiveIdle"}
+              /\ i \notin pActiveSteps[n][t]
+              /\ st \in {"Unknown", "ActiveIdle", "ActiveExec"}
               /\ CanAcquireStepLocks(t, s.reads, s.writes)
               /\ rLocks' = [u \in Vars |->
                               IF u \in s.reads THEN rLocks[u] \cup {t} ELSE rLocks[u]]
               /\ wLock' = [u \in Vars |->
                              IF u \in s.writes THEN t ELSE wLock[u]]
               /\ pState' = [pState EXCEPT ![n][t] = "ActiveExec"]
-              /\ pActiveStep' = [pActiveStep EXCEPT ![n][t] = i]
+              /\ pActiveSteps' = [pActiveSteps EXCEPT ![n][t] = pActiveSteps[n][t] \cup {i}]
               /\ IF HasChild(t, i)
                  THEN LET ci == ChildOf(t, i)
                           creq == [type |-> "WorkReq", txn |-> t, step |-> ci,
@@ -561,9 +562,10 @@ ParticipantReceiveWork(n, m) ==
                  ELSE UNCHANGED msgs
               /\ UNCHANGED lateRefusedAfterOut
 
-           \/ \* Case 3b: Unknown or ActiveIdle, wait-die conflict with older txn -> die
+           \/ \* Case 3b: Unknown, ActiveIdle, or ActiveExec, wait-die conflict with older txn -> die
               /\ i \notin DOMAIN pReplies[n][t]
-              /\ st \in {"Unknown", "ActiveIdle"}
+              /\ i \notin pActiveSteps[n][t]
+              /\ st \in {"Unknown", "ActiveIdle", "ActiveExec"}
               /\ ~CanAcquireStepLocks(t, s.reads, s.writes)
               /\ MustDieOnConflict(t, s.reads, s.writes)
               /\ LET refusal == [type |-> "WorkReply", txn |-> t, step |-> i,
@@ -572,26 +574,27 @@ ParticipantReceiveWork(n, m) ==
                                  reads |-> EmptyMap]
                  IN  /\ refusal \notin msgs
                      /\ msgs' = msgs \cup {refusal}
-              /\ UNCHANGED <<rLocks, wLock, pState, pActiveStep, lateRefusedAfterOut>>
+              /\ UNCHANGED <<rLocks, wLock, pState, pActiveSteps, lateRefusedAfterOut>>
     /\ UNCHANGED <<nodeStore, nodeClock, inc, pWrites, pLockedVars, pReplies,
                    pCommitClock, cState, cNextStep, cWaitingStep, cSentTo,
                    cParticipants, cPartInc, cVotedYes, cVbase, cVnew, cReadSnap,
                    cAbortTargets, cAcked, cFaulted, restartCount, hasVotedYes,
                    appliedCommit, lostPostVote, lostUnackedOutcome, orphanResolved>>
 
-\* Complete an ActiveExec step (with no child step) at participant n.
-ParticipantFinishLeafWork(n, t) ==
+\* Complete an ActiveExec leaf step i (with no child step) at participant n.
+ParticipantFinishLeafWork(n, t, i) ==
     /\ pState[n][t] = "ActiveExec"
-    /\ LET i == pActiveStep[n][t]
-           s == Steps[t][i]
+    /\ i \in pActiveSteps[n][t]
+    /\ LET s == Steps[t][i]
            caller == IF s.parent = 0 THEN Coord[t] ELSE Steps[t][s.parent].node
            rvals == [u \in s.reads |-> nodeStore[u]]
            reply == [type |-> "WorkReply", txn |-> t, step |-> i,
                      from |-> n, to |-> caller, inc |-> inc[n],
                      ok |-> TRUE, parts |-> {<<n, inc[n]>>}, reads |-> rvals]
+           rem == pActiveSteps[n][t] \ {i}
        IN  /\ ~HasChild(t, i)
-           /\ pState' = [pState EXCEPT ![n][t] = "ActiveIdle"]
-           /\ pActiveStep' = [pActiveStep EXCEPT ![n][t] = 0]
+           /\ pState' = [pState EXCEPT ![n][t] = IF rem = {} THEN "ActiveIdle" ELSE "ActiveExec"]
+           /\ pActiveSteps' = [pActiveSteps EXCEPT ![n][t] = rem]
            /\ pWrites' = [pWrites EXCEPT ![n][t] = pWrites[n][t] \cup s.writes]
            /\ pLockedVars' = [pLockedVars EXCEPT ![n][t] =
                                 pLockedVars[n][t] \cup s.reads \cup s.writes]
@@ -604,16 +607,16 @@ ParticipantFinishLeafWork(n, t) ==
                    lostPostVote, lostUnackedOutcome, lateRefusedAfterOut,
                    orphanResolved>>
 
-\* Complete an ActiveExec step that delegated to a nested child step, upon
-\* receiving the child's WorkReply. Reports both self and child's participants.
-ParticipantFinishParentWork(n, t, cm) ==
+\* Complete an ActiveExec parent step i that delegated to a nested child step,
+\* upon receiving the child's WorkReply. Reports both self and child's participants.
+ParticipantFinishParentWork(n, t, i, cm) ==
     /\ pState[n][t] = "ActiveExec"
+    /\ i \in pActiveSteps[n][t]
     /\ cm \in msgs
     /\ cm.type = "WorkReply"
     /\ cm.txn = t
     /\ cm.to = n
-    /\ LET i == pActiveStep[n][t]
-           s == Steps[t][i]
+    /\ LET s == Steps[t][i]
            caller == IF s.parent = 0 THEN Coord[t] ELSE Steps[t][s.parent].node
            allParts == cm.parts \cup {<<n, inc[n]>>}
            okChild == cm.ok /\ IncConsistent([x \in Nodes |-> 0], allParts)
@@ -623,10 +626,11 @@ ParticipantFinishParentWork(n, t, cm) ==
            reply == [type |-> "WorkReply", txn |-> t, step |-> i,
                      from |-> n, to |-> caller, inc |-> inc[n],
                      ok |-> okChild, parts |-> allParts, reads |-> rvals]
+           rem == pActiveSteps[n][t] \ {i}
        IN  /\ HasChild(t, i)
            /\ cm.step = ChildOf(t, i)
-           /\ pState' = [pState EXCEPT ![n][t] = "ActiveIdle"]
-           /\ pActiveStep' = [pActiveStep EXCEPT ![n][t] = 0]
+           /\ pState' = [pState EXCEPT ![n][t] = IF rem = {} THEN "ActiveIdle" ELSE "ActiveExec"]
+           /\ pActiveSteps' = [pActiveSteps EXCEPT ![n][t] = rem]
            /\ pWrites' = [pWrites EXCEPT ![n][t] =
                             IF okChild THEN pWrites[n][t] \cup s.writes
                             ELSE pWrites[n][t]]
@@ -661,18 +665,18 @@ ParticipantHandlePrepare(n, m) ==
                                inc |-> inc[n], vote |-> "no", hist |-> Zero]
                  IN  \/ /\ st \in {"ActiveIdle", "ActiveExec"}
                         /\ pState' = [pState EXCEPT ![n][t] = "Aborting"]
-                        /\ pActiveStep' = [pActiveStep EXCEPT ![n][t] = 0]
+                        /\ pActiveSteps' = [pActiveSteps EXCEPT ![n][t] = {}]
                         /\ msgs' = msgs \cup {reply}
                         /\ UNCHANGED <<pReplies, hasVotedYes>>
                      \/ /\ st = "Unknown"
                         /\ pState' = [pState EXCEPT ![n][t] = "Aborted"]
                         /\ pReplies' = [pReplies EXCEPT ![n][t] = EmptyMap]
                         /\ msgs' = msgs \cup {reply}
-                        /\ UNCHANGED <<pActiveStep, hasVotedYes>>
+                        /\ UNCHANGED <<pActiveSteps, hasVotedYes>>
                      \/ /\ st \in {"Aborting", "Aborted"}
                         /\ reply \notin msgs
                         /\ msgs' = msgs \cup {reply}
-                        /\ UNCHANGED <<pState, pActiveStep, pReplies, hasVotedYes>>
+                        /\ UNCHANGED <<pState, pActiveSteps, pReplies, hasVotedYes>>
 
            \/ /\ inc[n] = m.expectedInc
               /\ st = "ActiveIdle"
@@ -682,7 +686,7 @@ ParticipantHandlePrepare(n, m) ==
                  IN  /\ pState' = [pState EXCEPT ![n][t] = "Prepared"]
                      /\ hasVotedYes' = [hasVotedYes EXCEPT ![n][t] = TRUE]
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pActiveStep, pReplies>>
+                     /\ UNCHANGED <<pActiveSteps, pReplies>>
 
            \/ /\ inc[n] = m.expectedInc
               /\ st \in {"Prepared", "Committing", "Committed"}
@@ -695,7 +699,7 @@ ParticipantHandlePrepare(n, m) ==
                                         THEN ParticipantHistory(n, t)
                                         ELSE Zero]
                  IN  /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pState, pActiveStep, pReplies, hasVotedYes>>
+                     /\ UNCHANGED <<pState, pActiveSteps, pReplies, hasVotedYes>>
 
            \/ /\ inc[n] = m.expectedInc
               /\ st \in {"ActiveExec", "Aborting", "Aborted"}
@@ -703,7 +707,7 @@ ParticipantHandlePrepare(n, m) ==
                                inc |-> inc[n], vote |-> "no", hist |-> Zero]
                  IN  /\ reply \notin msgs
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pState, pActiveStep, pReplies, hasVotedYes>>
+                     /\ UNCHANGED <<pState, pActiveSteps, pReplies, hasVotedYes>>
 
            \/ /\ inc[n] = m.expectedInc
               /\ st = "Unknown"
@@ -712,7 +716,7 @@ ParticipantHandlePrepare(n, m) ==
                  IN  /\ pState' = [pState EXCEPT ![n][t] = "Aborted"]
                      /\ pReplies' = [pReplies EXCEPT ![n][t] = EmptyMap]
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pActiveStep, hasVotedYes>>
+                     /\ UNCHANGED <<pActiveSteps, hasVotedYes>>
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
                    pWrites, pLockedVars, pCommitClock, cState, cNextStep,
                    cWaitingStep, cSentTo, cParticipants, cPartInc, cVotedYes,
@@ -746,12 +750,12 @@ ParticipantHandleCommit(n, m) ==
                                      inc |-> inc[n], for |-> "commit", kind |-> "unknown"]
                        IN  /\ reply \notin msgs
                            /\ msgs' = msgs \cup {reply}
-                           /\ UNCHANGED <<pState, pActiveStep, pCommitClock>>
+                           /\ UNCHANGED <<pState, pActiveSteps, pCommitClock>>
                  \/ /\ st \in {"ActiveIdle", "ActiveExec", "Prepared"}
                     /\ LET reply == [type |-> "DecisionReply", txn |-> t, from |-> n,
                                      inc |-> inc[n], for |-> "commit", kind |-> "refused"]
                        IN  /\ pState' = [pState EXCEPT ![n][t] = "Aborting"]
-                           /\ pActiveStep' = [pActiveStep EXCEPT ![n][t] = 0]
+                           /\ pActiveSteps' = [pActiveSteps EXCEPT ![n][t] = {}]
                            /\ msgs' = msgs \cup {reply}
                            /\ UNCHANGED pCommitClock
                  \/ /\ st \in {"Aborting", "Aborted"}
@@ -759,13 +763,13 @@ ParticipantHandleCommit(n, m) ==
                                      inc |-> inc[n], for |-> "commit", kind |-> "refused"]
                        IN  /\ reply \notin msgs
                            /\ msgs' = msgs \cup {reply}
-                           /\ UNCHANGED <<pState, pActiveStep, pCommitClock>>
+                           /\ UNCHANGED <<pState, pActiveSteps, pCommitClock>>
 
            \/ /\ inc[n] = m.expectedInc
               /\ st = "Prepared"
               /\ pState' = [pState EXCEPT ![n][t] = "Committing"]
               /\ pCommitClock' = [pCommitClock EXCEPT ![n][t] = m.vnew]
-              /\ UNCHANGED <<pActiveStep, msgs>>
+              /\ UNCHANGED <<pActiveSteps, msgs>>
 
            \/ /\ inc[n] = m.expectedInc
               /\ st = "Committed"
@@ -773,7 +777,7 @@ ParticipantHandleCommit(n, m) ==
                                inc |-> inc[n], for |-> "commit", kind |-> "done"]
                  IN  /\ reply \notin msgs
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pState, pActiveStep, pCommitClock>>
+                     /\ UNCHANGED <<pState, pActiveSteps, pCommitClock>>
 
            \/ /\ inc[n] = m.expectedInc
               /\ st \in {"ActiveIdle", "ActiveExec", "Aborting", "Aborted"}
@@ -781,7 +785,7 @@ ParticipantHandleCommit(n, m) ==
                                inc |-> inc[n], for |-> "commit", kind |-> "refused"]
                  IN  /\ reply \notin msgs
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pState, pActiveStep, pCommitClock>>
+                     /\ UNCHANGED <<pState, pActiveSteps, pCommitClock>>
 
            \/ /\ inc[n] = m.expectedInc
               /\ st = "Unknown"
@@ -789,7 +793,7 @@ ParticipantHandleCommit(n, m) ==
                                inc |-> inc[n], for |-> "commit", kind |-> "unknown"]
                  IN  /\ reply \notin msgs
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pState, pActiveStep, pCommitClock>>
+                     /\ UNCHANGED <<pState, pActiveSteps, pCommitClock>>
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc,
                    pWrites, pLockedVars, pReplies, cState, cNextStep,
                    cWaitingStep, cSentTo, cParticipants, cPartInc, cVotedYes,
@@ -817,7 +821,7 @@ ParticipantFinishCommit(n, t) ==
            /\ pCommitClock' = [pCommitClock EXCEPT ![n][t] = Zero]
            /\ appliedCommit' = [appliedCommit EXCEPT ![n][t] = TRUE]
            /\ msgs' = msgs \cup {reply}
-    /\ UNCHANGED <<inc, pActiveStep, cState, cNextStep, cWaitingStep, cSentTo,
+    /\ UNCHANGED <<inc, pActiveSteps, cState, cNextStep, cWaitingStep, cSentTo,
                    cParticipants, cPartInc, cVotedYes, cVbase, cVnew, cReadSnap,
                    cAbortTargets, cAcked, cFaulted, restartCount, hasVotedYes,
                    lostPostVote, lostUnackedOutcome, lateRefusedAfterOut,
@@ -837,7 +841,7 @@ ParticipantHandleAbort(n, m) ==
            st == pState[n][t]
        IN  \/ /\ st \in {"ActiveIdle", "ActiveExec", "Prepared"}
               /\ pState' = [pState EXCEPT ![n][t] = "Aborting"]
-              /\ pActiveStep' = [pActiveStep EXCEPT ![n][t] = 0]
+              /\ pActiveSteps' = [pActiveSteps EXCEPT ![n][t] = {}]
               /\ UNCHANGED <<pReplies, msgs>>
 
            \/ /\ st = "Aborted"
@@ -845,7 +849,7 @@ ParticipantHandleAbort(n, m) ==
                                inc |-> inc[n], for |-> "abort", kind |-> "done"]
                  IN  /\ reply \notin msgs
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pState, pActiveStep, pReplies>>
+                     /\ UNCHANGED <<pState, pActiveSteps, pReplies>>
 
            \/ /\ st = "Unknown"
               /\ LET reply == [type |-> "DecisionReply", txn |-> t, from |-> n,
@@ -853,14 +857,14 @@ ParticipantHandleAbort(n, m) ==
                  IN  /\ pState' = [pState EXCEPT ![n][t] = "Aborted"]
                      /\ pReplies' = [pReplies EXCEPT ![n][t] = EmptyMap]
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED pActiveStep
+                     /\ UNCHANGED pActiveSteps
 
            \/ /\ st \in {"Committing", "Committed"}
               /\ LET reply == [type |-> "DecisionReply", txn |-> t, from |-> n,
                                inc |-> inc[n], for |-> "abort", kind |-> "refused"]
                  IN  /\ reply \notin msgs
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pState, pActiveStep, pReplies>>
+                     /\ UNCHANGED <<pState, pActiveSteps, pReplies>>
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc, pWrites,
                    pLockedVars, pCommitClock, cState, cNextStep, cWaitingStep,
                    cSentTo, cParticipants, cPartInc, cVotedYes, cVbase, cVnew,
@@ -876,16 +880,19 @@ ParticipantFinishAbort(n, t) ==
                      inc |-> inc[n], for |-> "abort", kind |-> "done"]
        IN  /\ ReleaseNodeLocks(n, t)
            /\ pState' = [pState EXCEPT ![n][t] = "Aborted"]
-           /\ pActiveStep' = [pActiveStep EXCEPT ![n][t] = 0]
+           /\ pActiveSteps' = [pActiveSteps EXCEPT ![n][t] = {}]
            /\ pWrites' = [pWrites EXCEPT ![n][t] = {}]
            /\ pLockedVars' = [pLockedVars EXCEPT ![n][t] = {}]
            /\ pReplies' = [pReplies EXCEPT ![n][t] = EmptyMap]
            /\ msgs' = msgs \cup {reply}
+           /\ orphanResolved' =
+                (orphanResolved \/
+                 (cState[t] \in {"DecidedAbort", "ForgottenAbort"} /\ n \notin cAbortTargets[t]))
     /\ UNCHANGED <<nodeStore, nodeClock, inc, pCommitClock, cState, cNextStep,
                    cWaitingStep, cSentTo, cParticipants, cPartInc, cVotedYes,
                    cVbase, cVnew, cReadSnap, cAbortTargets, cAcked, cFaulted,
                    restartCount, hasVotedYes, appliedCommit, lostPostVote,
-                   lostUnackedOutcome, lateRefusedAfterOut, orphanResolved>>
+                   lostUnackedOutcome, lateRefusedAfterOut>>
 
 \* Participant holding a Prepared or idle Active transaction sends a StatusQuery
 \* to the coordinator (same coordinator incarnation in M1). Queries sent before
@@ -900,7 +907,7 @@ ParticipantSendStatusQuery(n, t) ==
        IN  /\ q \notin msgs
            /\ msgs' = msgs \cup {q}
     /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc, pState,
-                   pActiveStep, pWrites, pLockedVars, pReplies, pCommitClock,
+                   pActiveSteps, pWrites, pLockedVars, pReplies, pCommitClock,
                    cState, cNextStep, cWaitingStep, cSentTo, cParticipants,
                    cPartInc, cVotedYes, cVbase, cVnew, cReadSnap, cAbortTargets,
                    cAcked, cFaulted, restartCount, hasVotedYes, appliedCommit,
@@ -925,7 +932,7 @@ ParticipantHandleStatusReply(n, m) ==
               /\ m.status = "committed"
               /\ pState' = [pState EXCEPT ![n][t] = "Committing"]
               /\ pCommitClock' = [pCommitClock EXCEPT ![n][t] = m.vnew]
-              /\ UNCHANGED <<msgs, orphanResolved>>
+              /\ UNCHANGED msgs
 
            \/ /\ st = "ActiveIdle"
               /\ m.status = "committed"
@@ -933,19 +940,18 @@ ParticipantHandleStatusReply(n, m) ==
                                inc |-> inc[n], for |-> "commit", kind |-> "refused"]
                  IN  /\ pState' = [pState EXCEPT ![n][t] = "Aborting"]
                      /\ msgs' = msgs \cup {reply}
-                     /\ UNCHANGED <<pCommitClock, orphanResolved>>
+                     /\ UNCHANGED pCommitClock
 
            \/ /\ st \in {"Prepared", "ActiveIdle"}
               /\ m.status \in {"aborted", "unknown"}
               /\ pState' = [pState EXCEPT ![n][t] = "Aborting"]
-              /\ orphanResolved' = (orphanResolved \/ (st = "ActiveIdle" /\ n \notin cAbortTargets[t]))
               /\ UNCHANGED <<pCommitClock, msgs>>
-    /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc, pActiveStep,
+    /\ UNCHANGED <<nodeStore, nodeClock, rLocks, wLock, inc, pActiveSteps,
                    pWrites, pLockedVars, pReplies, cState, cNextStep,
                    cWaitingStep, cSentTo, cParticipants, cPartInc, cVotedYes,
                    cVbase, cVnew, cReadSnap, cAbortTargets, cAcked, cFaulted,
                    restartCount, hasVotedYes, appliedCommit, lostPostVote,
-                   lostUnackedOutcome, lateRefusedAfterOut>>
+                   lostUnackedOutcome, lateRefusedAfterOut, orphanResolved>>
 
 -----------------------------------------------------------------------------
 (* Node restart (no durability): wipes in-flight transaction state, locks, *)
@@ -970,7 +976,7 @@ Restart(n) ==
     /\ rLocks' = [u \in Vars |-> IF Owner[u] = n THEN {} ELSE rLocks[u]]
     /\ wLock' = [u \in Vars |-> IF Owner[u] = n THEN NONE ELSE wLock[u]]
     /\ pState' = [pState EXCEPT ![n] = [t \in Txns |-> "Unknown"]]
-    /\ pActiveStep' = [pActiveStep EXCEPT ![n] = [t \in Txns |-> 0]]
+    /\ pActiveSteps' = [pActiveSteps EXCEPT ![n] = [t \in Txns |-> {}]]
     /\ pWrites' = [pWrites EXCEPT ![n] = [t \in Txns |-> {}]]
     /\ pLockedVars' = [pLockedVars EXCEPT ![n] = [t \in Txns |-> {}]]
     /\ pReplies' = [pReplies EXCEPT ![n] = [t \in Txns |-> EmptyMap]]
@@ -1005,11 +1011,12 @@ Next ==
     \/ \E n \in Nodes :
          \/ Restart(n)
          \/ \E t \in Txns :
-              \/ ParticipantFinishLeafWork(n, t)
+              \/ \E i \in 1..Len(Steps[t]) : ParticipantFinishLeafWork(n, t, i)
               \/ ParticipantFinishCommit(n, t)
               \/ ParticipantFinishAbort(n, t)
               \/ ParticipantSendStatusQuery(n, t)
-              \/ \E cm \in msgs : ParticipantFinishParentWork(n, t, cm)
+              \/ \E i \in 1..Len(Steps[t]) : \E cm \in msgs :
+                   ParticipantFinishParentWork(n, t, i, cm)
          \/ \E m \in msgs :
               \/ ParticipantReceiveWork(n, m)
               \/ ParticipantHandlePrepare(n, m)
@@ -1020,15 +1027,19 @@ Next ==
 SafetySpec == InitState /\ [][Next]_vars
 
 \* Conditional progress fairness: once restarts cease (bounded by MaxRestarts),
-\* message handlers, local commit/abort completion, decision retries/replies,
-\* and status queries eventually run.
+\* message handlers (including nested work delivery and parent completion so
+\* multi-hop unreported chains reach ActiveIdle), local commit/abort completion,
+\* decision retries/replies, and status queries eventually run.
 DecisionFairness ==
     /\ \A n \in Nodes : \A t \in Txns :
-         /\ WF_vars(ParticipantFinishLeafWork(n, t))
+         /\ WF_vars(\E i \in 1..Len(Steps[t]) : ParticipantFinishLeafWork(n, t, i))
+         /\ WF_vars(\E i \in 1..Len(Steps[t]) : \E cm \in msgs :
+                      ParticipantFinishParentWork(n, t, i, cm))
          /\ WF_vars(ParticipantFinishCommit(n, t))
          /\ WF_vars(ParticipantFinishAbort(n, t))
          /\ WF_vars(ParticipantSendStatusQuery(n, t))
     /\ \A n \in Nodes :
+         /\ WF_vars(\E m \in msgs : ParticipantReceiveWork(n, m))
          /\ WF_vars(\E m \in msgs : ParticipantHandleCommit(n, m))
          /\ WF_vars(\E m \in msgs : ParticipantHandleAbort(n, m))
          /\ WF_vars(\E m \in msgs : ParticipantHandleStatusReply(n, m))
@@ -1044,11 +1055,7 @@ ExecFairness ==
          /\ WF_vars(CoordDecideCommit(t))
          /\ WF_vars(\E m \in msgs : CoordHandleWorkReply(t, m))
          /\ WF_vars(\E m \in msgs : CoordHandlePrepareReply(t, m))
-    /\ \A n \in Nodes : \A t \in Txns :
-         /\ WF_vars(ParticipantFinishLeafWork(n, t))
-         /\ WF_vars(\E cm \in msgs : ParticipantFinishParentWork(n, t, cm))
     /\ \A n \in Nodes :
-         /\ WF_vars(\E m \in msgs : ParticipantReceiveWork(n, m))
          /\ WF_vars(\E m \in msgs : ParticipantHandlePrepare(n, m))
 
 ProgressSpec == SafetySpec /\ DecisionFairness
@@ -1131,7 +1138,8 @@ TypeOK ==
     /\ \A n \in Nodes : inc[n] \in Nat /\ inc[n] >= 1
     /\ \A n \in Nodes : \A t \in Txns :
          /\ pState[n][t] \in PStates
-         /\ pActiveStep[n][t] \in 0..Len(Steps[t])
+         /\ pActiveSteps[n][t] \subseteq 1..Len(Steps[t])
+         /\ (pState[n][t] = "ActiveExec") <=> (pActiveSteps[n][t] # {})
          /\ pWrites[n][t] \subseteq Vars
          /\ pLockedVars[n][t] \subseteq Vars
          /\ pCommitClock[n][t] \in Clock

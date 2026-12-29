@@ -15,16 +15,19 @@
 (*   3. Callback restart (scenario 3, A -> B -> restart A -> A): 1 txn     *)
 (*      visiting n1 twice around n2, writing x1 on visit 1 and x2 on       *)
 (*      visit 3, with pre-vote restarts (MCProtocolCallback.cfg).          *)
-(*   4. Unreported orphan (scenario 4): nested sub-call B -> C where B's   *)
-(*      reply can be lost before coordinator aborts, leaving C ActiveIdle  *)
-(*      to clean up via StatusQuery (MCProtocolOrphan.cfg).                *)
+(*   4. Unreported orphans (scenario 4): nested sub-call B -> C            *)
+(*      (MCProtocolOrphan.cfg) and depth-2 chain n1 -> n2 -> n3            *)
+(*      (MCProtocolOrphanChain.cfg) where unreported participants clean up *)
+(*      via StatusQuery.                                                   *)
 (*   5. Isolation cycle (3 txns, 3 vars, 3 participant nodes): ta, tb, tc  *)
 (*      forming a potential 3-transaction conflict cycle                   *)
 (*      (MCProtocolCycle.cfg).                                             *)
 (*   6. Conditional progress: post-vote decision resolution and lock       *)
 (*      release (MCProtocolProgress.cfg), status-query-only commit         *)
-(*      recovery (scenario 5, MCProtocolStatusCommit.cfg), and wait-die    *)
-(*      execution progress (MCProtocolWaitDie.cfg).                        *)
+(*      recovery (scenario 5, MCProtocolStatusCommit.cfg), opposite-order  *)
+(*      wait-die deadlock prevention (MCProtocolWaitDie.cfg), and          *)
+(*      re-entrant nested callback n1 -> n2 -> n1                          *)
+(*      (MCProtocolNestedCallback.cfg).                                    *)
 (***************************************************************************)
 EXTENDS Protocol
 
@@ -53,6 +56,19 @@ Steps2 ==
               << [node |-> "n1", reads |-> {"x"}, writes |-> {},    parent |-> 0],
                  [node |-> "n2", reads |-> {},    writes |-> {"y"}, parent |-> 0] >>]
 
+\* Two transactions in opposite lock-acquisition order (can form a 2-lock cycle):
+\*   t1 (older): writes x on n1, then writes y on n2.
+\*   t2 (younger): writes y on n2, then reads x on n1.
+\* Without wait-die, t1 holding x and t2 holding y would deadlock.
+StepsWaitDie ==
+    [t \in Txns2 |->
+       CASE t = "t1" ->
+              << [node |-> "n1", reads |-> {},    writes |-> {"x"}, parent |-> 0],
+                 [node |-> "n2", reads |-> {},    writes |-> {"y"}, parent |-> 0] >>
+         [] t = "t2" ->
+              << [node |-> "n2", reads |-> {},    writes |-> {"y"}, parent |-> 0],
+                 [node |-> "n1", reads |-> {"x"}, writes |-> {},    parent |-> 0] >>]
+
 \* Single multi-node transaction (fast instance for post-vote fault & progress checks):
 \*   t1: reads nothing, writes x on n1 and y on n2.
 Txns1 == {"t1"}
@@ -76,6 +92,13 @@ StepsCB ==
           [node |-> "n2", reads |-> {}, writes |-> {"y"},  parent |-> 0],
           [node |-> "n1", reads |-> {}, writes |-> {"x2"}, parent |-> 0] >>]
 
+\* Re-entrant nested callback A -> B -> A (n1 -> n2 -> n1 while n1 is ActiveExec):
+StepsNestedCB ==
+    [t \in Txns1 |->
+       << [node |-> "n1", reads |-> {}, writes |-> {"x1"}, parent |-> 0],
+          [node |-> "n2", reads |-> {}, writes |-> {"y"},  parent |-> 1],
+          [node |-> "n1", reads |-> {}, writes |-> {"x2"}, parent |-> 2] >>]
+
 \* --- Topology 3: Nested call B -> C (Scenario 4: unreported Active orphan) ---
 \* t1 calls n1 (step 1, writes x), which delegates nested step 2 to n2 (writes y).
 \* If Coord aborts t1 before n1's reply arrives, n2 is never in cAbortTargets[t1]
@@ -84,6 +107,15 @@ StepsOrphan1 ==
     [t \in Txns1 |->
        << [node |-> "n1", reads |-> {}, writes |-> {"x"}, parent |-> 0],
           [node |-> "n2", reads |-> {}, writes |-> {"y"}, parent |-> 1] >>]
+
+\* Depth-2 nested chain n1 -> n2 -> n3: if coordinator aborts before n1 replies,
+\* both n2 (initially ActiveExec waiting on n3) and n3 are unreported and must
+\* complete their nested call and clean up via StatusQuery under ProgressSpec.
+StepsOrphanChain ==
+    [t \in Txns1 |->
+       << [node |-> "n1", reads |-> {}, writes |-> {"x"}, parent |-> 0],
+          [node |-> "n2", reads |-> {}, writes |-> {"y"}, parent |-> 1],
+          [node |-> "n3", reads |-> {}, writes |-> {"z"}, parent |-> 2] >>]
 
 \* --- Topology 4: 3-transaction isolation cycle (matches A0's MCCycle) ---
 \* 4 nodes: n0 coordinator; n1 owns x, n2 owns y, n3 owns z.

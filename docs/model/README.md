@@ -7,7 +7,7 @@ The models planned in the
 | Model | Files | Status |
 |---|---|---|
 | A0, the abstract spec | `Semantics.tla`, `MCSemantics.tla`, `MCSemantics.cfg`, `MCSkew.cfg`, `MCCycle.cfg`, `MCSparse.cfg`, `MCOpposite.cfg`, `MCAntiDep.cfg` | Fixed programs. The code patch event waits for task SC |
-| M1, the decision-protocol model | `Protocol.tla`, `MCProtocol.tla`, `MCProtocolRefine.cfg`, `MCProtocolFaults.cfg`, `MCProtocolCallback.cfg`, `MCProtocolOrphan.cfg`, `MCProtocolCycle.cfg`, `MCProtocolProgress.cfg`, `MCProtocolStatusCommit.cfg`, `MCProtocolWaitDie.cfg`, `MCProtocolWitnessFault.cfg`, `MCProtocolWitnessLateWork.cfg`, `MCProtocolWitnessOrphan.cfg` | Fixed scalar programs (`Defs = {}`). M1b (propagation), M1c (vanishing browser originator), and M2 (code updates) stay separate |
+| M1, the decision-protocol model | `Protocol.tla`, `MCProtocol.tla`, `MCProtocolRefine.cfg`, `MCProtocolFaults.cfg`, `MCProtocolCallback.cfg`, `MCProtocolOrphan.cfg`, `MCProtocolCycle.cfg`, `MCProtocolProgress.cfg`, `MCProtocolStatusCommit.cfg`, `MCProtocolWaitDie.cfg`, `MCProtocolNestedCallback.cfg`, `MCProtocolOrphanChain.cfg`, `MCProtocolWitnessFault.cfg`, `MCProtocolWitnessLateWork.cfg`, `MCProtocolWitnessOrphan.cfg` | Fixed scalar programs (`Defs = {}`). M1b (propagation), M1c (vanishing browser originator), and M2 (code updates) stay separate |
 
 ## Running TLC
 
@@ -206,6 +206,10 @@ java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpec
 java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
     -config MCProtocolWaitDie.cfg MCProtocol.tla
 java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
+    -config MCProtocolNestedCallback.cfg MCProtocol.tla
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
+    -config MCProtocolOrphanChain.cfg MCProtocol.tla
+java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
     -config MCProtocolWitnessFault.cfg MCProtocol.tla
 java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE \
     -config MCProtocolWitnessLateWork.cfg MCProtocol.tla
@@ -219,22 +223,24 @@ Pass `-metadir <dir>` to keep TLC's `states/` directory out of `docs/model/`.
 
 | Configuration | Topology & assumptions | Properties checked | Result | States (distinct / generated) | Time (14 threads) |
 |---|---|---|---|---|---|
-| `MCProtocolRefine.cfg` | 3 nodes (`n0` coord, `n1`/`n2` vars `x`/`y`), 2 conflicting txns (`t1` writes `x,y`; `t2` reads `x` read-only + writes `y`), `MaxRestarts=1`, `AllowPostVoteRestart=FALSE`, `AllowSpontaneousAbort=FALSE`, `AllowStatusQuery=FALSE` | `RefinesA0`, all A0 invariants, all M1 safety invariants | No error | 751,963 / 3,475,705 | 3m 51s |
-| `MCProtocolFaults.cfg` | 3 nodes, callback txn (`A -> B -> A` writing `x1`, `y`, `x2`), `MaxRestarts=1`, `AllowPostVoteRestart=TRUE`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE` | All-behaviors decision safety & fault detection (`NoLostCommitAcked`, `AckImpliesApplied`, `NoFalseFault`, `NoPartialWritesPrepared`, `NoSplitOutcomeWithoutLoss`, outcome stickiness) | No error | 126,125 / 524,847 | 23s |
-| `MCProtocolCallback.cfg` | Same `A -> B -> A` callback topology, `MaxRestarts=1`, `AllowPostVoteRestart=FALSE`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE` | `RefinesA0`, all A0 + M1 invariants (Scenario 3 pre-vote restart) | No error | 36,062 / 118,984 | 11s |
-| `MCProtocolOrphan.cfg` | 3 nodes, nested call `n1 -> n2` (Scenario 4), `MaxRestarts=1`, `AllowPostVoteRestart=FALSE`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE`, `ProgressSpec` | `RefinesA0`, all A0 + M1 invariants, `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased` | No error | 13,691 / 37,242 | 15s |
-| `MCProtocolCycle.cfg` | 4 nodes (`n0` coord, `n1`/`n2`/`n3` vars `x`/`y`/`z`), 3 txns (`ta,tb,tc`) forming a potential 3-txn conflict cycle, `MaxRestarts=0`, `AllowSpontaneousAbort=FALSE`, `AllowStatusQuery=FALSE` | `RefinesA0`, `A0Isolation`, all A0 + M1 invariants | No error | 143,144 / 770,509 | 1m 53s |
-| `MCProtocolProgress.cfg` | 3 nodes, 1 multi-node txn, `MaxRestarts=1`, `AllowPostVoteRestart=TRUE`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE`, `ProgressSpec` | All-behaviors safety + fault detection, `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased` | No error | 57,033 / 220,307 | 53s |
+| `MCProtocolRefine.cfg` | 3 nodes (`n0` coord, `n1`/`n2` vars `x`/`y`), 2 conflicting txns (`t1` writes `x,y`; `t2` reads `x` read-only + writes `y`), `MaxRestarts=1`, `AllowPostVoteRestart=FALSE`, `AllowSpontaneousAbort=FALSE`, `AllowStatusQuery=FALSE` | `RefinesA0`, all A0 invariants, all M1 safety invariants | No error | 751,963 / 3,475,705 | 2m 37s |
+| `MCProtocolFaults.cfg` | 3 nodes, callback txn (`A -> B -> A` writing `x1`, `y`, `x2`), `MaxRestarts=1`, `AllowPostVoteRestart=TRUE`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE` | All-behaviors decision safety & fault detection (`NoLostCommitAcked`, `AckImpliesApplied`, `NoFalseFault`, `NoPartialWritesPrepared`, `NoSplitOutcomeWithoutLoss`, outcome stickiness) | No error | 119,072 / 504,310 | 17s |
+| `MCProtocolCallback.cfg` | Same `A -> B -> A` callback topology, `MaxRestarts=1`, `AllowPostVoteRestart=FALSE`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE` | `RefinesA0`, all A0 + M1 invariants (Scenario 3 pre-vote restart) | No error | 36,494 / 120,859 | 12s |
+| `MCProtocolOrphan.cfg` | 3 nodes, nested call `n1 -> n2` (Scenario 4), `MaxRestarts=1`, `AllowPostVoteRestart=FALSE`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE`, `ProgressSpec` | `RefinesA0`, all A0 + M1 invariants, `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased` | No error | 13,189 / 35,934 | 11s |
+| `MCProtocolCycle.cfg` | 4 nodes (`n0` coord, `n1`/`n2`/`n3` vars `x`/`y`/`z`), 3 txns (`ta,tb,tc`) forming a potential 3-txn conflict cycle, `MaxRestarts=0`, `AllowSpontaneousAbort=FALSE`, `AllowStatusQuery=FALSE` | `RefinesA0`, `A0Isolation`, all A0 + M1 invariants | No error | 143,144 / 770,509 | 1m 09s |
+| `MCProtocolProgress.cfg` | 3 nodes, 1 multi-node txn, `MaxRestarts=1`, `AllowPostVoteRestart=TRUE`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE`, `ProgressSpec` | All-behaviors safety + fault detection, `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased` | No error | 52,065 / 204,251 | 48s |
 | `MCProtocolStatusCommit.cfg` | 3 nodes, 1 multi-node txn, `DropCommitTo={"n2"}` (Scenario 5), `MaxRestarts=0`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE`, `ProgressSpec` | `RefinesA0`, all A0 + M1 invariants, `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased`, `StatusQueryCommitsDropped` | No error | 919 / 2,433 | 8s |
-| `MCProtocolWaitDie.cfg` | 3 nodes, 2 conflicting txns (`t1` older, `t2` younger), `MaxRestarts=0`, `AllowSpontaneousAbort=FALSE`, `AllowStatusQuery=FALSE`, `FullProgressSpec` | `RefinesA0`, all A0 + M1 invariants, `StartedTxnsEventuallyDecide`, `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased` | No error | 2,732 / 9,925 | 22s |
-| `MCProtocolWitnessFault.cfg` | 3 nodes, 1 txn, `MaxRestarts=1`, `AllowPostVoteRestart=TRUE` | `NoFaultEverReached` (reachability witness) | **Violated** (expected) | 2,305 / 5,501 | 2s |
-| `MCProtocolWitnessLateWork.cfg` | 3 nodes, 1 txn, `MaxRestarts=0`, `AllowSpontaneousAbort=TRUE` | `NoLateWorkRefusedAfterOutcome` (reachability witness) | **Violated** (expected) | 76 / 96 | 4s |
-| `MCProtocolWitnessOrphan.cfg` | 3 nodes, nested `n1 -> n2`, `MaxRestarts=0`, `AllowSpontaneousAbort=TRUE` | `NoOrphanResolvedByStatus` (reachability witness) | **Violated** (expected) | 148 / 232 | 1s |
+| `MCProtocolWaitDie.cfg` | 3 nodes, 2 conflicting txns in opposite lock order (`t1` older: `x -> y`; `t2` younger: `y -> x`), `MaxRestarts=0`, `AllowSpontaneousAbort=FALSE`, `AllowStatusQuery=FALSE`, `FullProgressSpec` | `RefinesA0`, all A0 + M1 invariants, `StartedTxnsEventuallyDecide`, `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased` | No error | 3,200 / 11,630 | 16s |
+| `MCProtocolNestedCallback.cfg` | 3 nodes, re-entrant nested callback `n1 -> n2 -> n1` (while `n1` is `ActiveExec`), `MaxRestarts=0`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE`, `FullProgressSpec` | `RefinesA0`, all A0 + M1 invariants, `StartedTxnsEventuallyDecide`, `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased` | No error | 1,021 / 2,857 | 4s |
+| `MCProtocolOrphanChain.cfg` | 4 nodes, depth-2 nested chain `n1 -> n2 -> n3` (unreported `n2` in `ActiveExec` waiting on `n3`), `MaxRestarts=0`, `AllowSpontaneousAbort=TRUE`, `AllowStatusQuery=TRUE`, `ProgressSpec` | `RefinesA0`, all A0 + M1 invariants, `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased` | No error | 9,936 / 38,964 | 19s |
+| `MCProtocolWitnessFault.cfg` | 3 nodes, 1 txn, `MaxRestarts=1`, `AllowPostVoteRestart=TRUE` | `NoFaultEverReached` (reachability witness) | **Violated** (expected) | 1,777 / 3,958 | 2s |
+| `MCProtocolWitnessLateWork.cfg` | 3 nodes, 1 txn, `MaxRestarts=0`, `AllowSpontaneousAbort=TRUE` | `NoLateWorkRefusedAfterOutcome` (reachability witness) | **Violated** (expected) | 78 / 96 | 1s |
+| `MCProtocolWitnessOrphan.cfg` | 3 nodes, nested `n1 -> n2`, `MaxRestarts=0`, `AllowSpontaneousAbort=TRUE` | `NoOrphanResolvedByStatus` (reachability witness) | **Violated** (expected) | 289 / 559 | 1s |
 
 The three witness runs must fail:
 - `MCProtocolWitnessFault.cfg` confirms that a post-vote restart actually reaches an observable `cFaulted` record on `Commit`.
 - `MCProtocolWitnessLateWork.cfg` confirms that a delayed or duplicate `WorkReq` arriving after a `Committed` or `Aborted` outcome record is written (after recorded work replies are dropped) is refused by the outcome record.
-- `MCProtocolWitnessOrphan.cfg` confirms that an unreported `ActiveIdle` nested participant (not in `cAbortTargets`) is reachable and cleans up via `StatusQuery`.
+- `MCProtocolWitnessOrphan.cfg` confirms that an unreported `ActiveIdle` nested participant (not in `cAbortTargets`) completes cleanup via `StatusQuery` (`orphanResolved` is set in `ParticipantFinishAbort` only when locks are released and `Aborted` is recorded).
 
 ### Participant state table (contract for D2)
 
@@ -247,7 +253,7 @@ for future DVM-boundary interposition and does not arise under flat delivery.)
 | State at participant `n` | `WorkReq` (new vs. repeat) | `Prepare` (`expectedInc` matches) | `Commit` (`expectedInc` matches) | `Abort` |
 |---|---|---|---|---|
 | `Unknown` | Acquire locks (or die on wait-die), enter `ActiveExec` | Record `Aborted`, vote **no** | Reply **unknown** (fault; no outcome written) | Record `Aborted`, reply **done** (presumed abort) |
-| `ActiveExec` | Repeat step id -> recorded reply; new -> blocked/refused | Vote **no** | Reply **refused** (fault) | Stop execution, enter `Aborting` -> `Aborted`, reply **done** |
+| `ActiveExec` | Repeat step id -> recorded reply; new nested callback step -> acquire locks (or die on wait-die), track in `pActiveSteps` | Vote **no** | Reply **refused** (fault) | Stop execution, enter `Aborting` -> `Aborted`, reply **done** |
 | `ActiveIdle` | Repeat step id -> recorded reply; new -> acquire locks, enter `ActiveExec` | Become `Prepared`, vote **yes** (with history) | Reply **refused** (fault) | Enter `Aborting` -> `Aborted`, reply **done** |
 | `Prepared` | Repeat step id -> recorded reply; new -> refused | Vote **yes** again | Enter `Committing` -> apply at `V_new`, release locks, drop `pReplies`, record `Committed`, reply **done** | Enter `Aborting` -> discard, release locks, drop `pReplies`, record `Aborted`, reply **done** |
 | `Committing` | Repeat step id -> recorded reply; new -> refused | Vote **yes** (late repeat) | Wait until `ParticipantFinishCommit` writes `Committed`, then reply **done** | Reply **refused** (committed) |
@@ -365,6 +371,7 @@ Each mutation was applied to a copy of `Protocol.tla` and checked with TLC:
 | Retain `pReplies` after writing `Committed` outcome record (open question 3) | `MCProtocolStatusCommit.cfg` | `OutcomeDropsReplyCache` |
 | Drop weak fairness on `ParticipantSendStatusQuery` (Scenario 4) | `MCProtocolOrphan.cfg` | `DecidedLocksEventuallyReleased` |
 | Drop weak fairness on `ParticipantSendStatusQuery` (Scenario 5) | `MCProtocolStatusCommit.cfg` | `DecisionEventuallyResolves`, `DecidedLocksEventuallyReleased`, `StatusQueryCommitsDropped` |
+| Disable wait-die conflict death (`MustDieOnConflict == FALSE`) | `MCProtocolWaitDie.cfg` | `StartedTxnsEventuallyDecide` |
 
 ### Progress checks: verified vs. remaining
 
@@ -372,16 +379,20 @@ Each mutation was applied to a copy of `Protocol.tla` and checked with TLC:
 - `DecisionEventuallyResolves`: once `Coord` decides `Commit` or `Abort`, every
   known participant eventually reaches `cAcked` or (on `Commit` after post-vote
   restart) `cFaulted` (`MCProtocolProgress.cfg`, `MCProtocolOrphan.cfg`,
-  `MCProtocolStatusCommit.cfg`, `MCProtocolWaitDie.cfg`).
+  `MCProtocolOrphanChain.cfg`, `MCProtocolStatusCommit.cfg`,
+  `MCProtocolWaitDie.cfg`, `MCProtocolNestedCallback.cfg`).
 - `DecidedLocksEventuallyReleased`: once decided, every node—including
-  unreported `ActiveIdle` nested participants via `StatusQuery`—eventually
-  releases all locks for the transaction (same four configs).
+  unreported `ActiveIdle` and multi-hop `ActiveExec` nested participants
+  (`n1 -> n2 -> n3`) via `StatusQuery`—eventually releases all locks for the
+  transaction (same six configs).
 - `StatusQueryCommitsDropped` (Scenario 5): with direct `Commit` delivery to
   `n2` suppressed (`DropCommitTo = {"n2"}`), `n2` still learns `V_new` and
   commits via `StatusQuery` (`MCProtocolStatusCommit.cfg`).
 - `StartedTxnsEventuallyDecide`: under `FullProgressSpec` without restarts,
-  two conflicting transactions resolved by wait-die never deadlock and every
-  started transaction reaches a decision (`MCProtocolWaitDie.cfg`).
+  two conflicting transactions in opposite lock order (`x -> y` vs. `y -> x`)
+  never deadlock under wait-die (`MCProtocolWaitDie.cfg`), and a re-entrant
+  nested callback (`n1 -> n2 -> n1` while `n1` is `ActiveExec`) completes and
+  decides (`MCProtocolNestedCallback.cfg`).
 
 **Remaining progress checks (not covered by M1):**
 1. **Multi-transaction execution progress with restarts and spontaneous aborts:**

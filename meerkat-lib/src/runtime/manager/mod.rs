@@ -3546,7 +3546,7 @@ impl Manager {
         else {
             unreachable!("an action request");
         };
-        if let Err(e) = codec::validate_action_request(&service) {
+        if let Err(e) = codec::validate_action_request(&service, &action_env) {
             let response = action_response(request_id, Err(e.to_string()));
             self.send_oneway(Address::new(&reply_to), response);
             return None;

@@ -9,6 +9,7 @@ use crate::net::{
 use crate::runtime::ast::{ActionStmt, BinOp, Expr, Stmt, Value};
 use crate::runtime::driver::{Command, CommandReply, Output, Runtime};
 use crate::runtime::exec::ManagerHandle;
+use crate::runtime::limits::MAX_IDENTIFIER_LENGTH;
 use crate::runtime::parser::parse_string;
 use crate::runtime::testing::{listening, TestNode};
 use crate::runtime::txn::{Transaction, TxnEntry, TxnId, TxnState, VarLock};
@@ -950,6 +951,41 @@ async fn update_under_a_committing_transaction_is_refused() {
         assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 0 });
         assert!(m.admitted_updates.is_empty() && m.txns.is_empty());
     });
+}
+
+/// A peer's action with a variable name longer than any program can have is
+/// refused, and the node goes on serving
+#[tokio::test]
+async fn action_with_an_overlong_variable_name_is_refused() {
+    let (mut peer, peer_address) = listening().await;
+    let (mut node, address) = TestNode::listening("service s { var v = 1; }").await;
+    for (id, length, accepted) in [
+        (1, MAX_IDENTIFIER_LENGTH + 1, false),
+        (2, MAX_IDENTIFIER_LENGTH, true),
+    ] {
+        let request = MeerkatMessage::ActionRequest {
+            request_id: id,
+            service: "s".into(),
+            stmts: Vec::new(),
+            env: vec![("a".repeat(length), NetValue::Int { val: 1 })],
+            reply_to: peer_address.0.clone(),
+            txn_id: None,
+        };
+        send(&mut peer, &address, request).await;
+        let success = serving(
+            &mut node,
+            received(&mut peer, |msg| match msg {
+                MeerkatMessage::ActionResponse {
+                    request_id,
+                    success,
+                    ..
+                } if request_id == id => Some(success),
+                _ => None,
+            }),
+        )
+        .await;
+        assert_eq!(success, accepted, "{length} characters");
+    }
 }
 
 /// A peer's request under a transaction, entered when dispatched and

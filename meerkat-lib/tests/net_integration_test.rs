@@ -971,7 +971,7 @@ fn test_codec_request_validation() {
 
     assert!(codec::validate_lock_request(&invalid_svc_map).is_err());
     assert!(codec::validate_lookup_request("invalid-service!", "member").is_err());
-    assert!(codec::validate_action_request("invalid-service!").is_err());
+    assert!(codec::validate_action_request("invalid-service!", &[]).is_err());
 }
 
 /// Verify that the network actor preserves the remote peer ID string on incoming MessageReceived events

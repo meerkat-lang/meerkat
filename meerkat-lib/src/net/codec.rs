@@ -154,14 +154,20 @@ pub fn validate_lookup_request(service: &str, member: &str) -> Result<()> {
 ///
 /// Args:
 ///     service (&str): Service identifier
+///     env (&[(String, NetValue)]): The action's variables. Only their names
+///         are checked here, `decode_value` checks the values
 ///
 /// Returns:
 ///     Result<()>: Ok if valid, or an error if invalid
 ///
 /// Raises:
-///     Error::LimitExceeded: If identifier is invalid or exceeds max length
-pub fn validate_action_request(service: &str) -> Result<()> {
-    validate_identifier(service)
+///     Error::LimitExceeded: If any identifier is invalid or exceeds max length
+pub fn validate_action_request(service: &str, env: &[(String, NetValue)]) -> Result<()> {
+    validate_identifier(service)?;
+    for (name, _) in env {
+        validate_identifier(name)?;
+    }
+    Ok(())
 }
 
 /// Validate identifier fields of a `LockRequest` message arriving over
@@ -2735,11 +2741,16 @@ mod service_code_tests {
     /// Verify that validate_action_request accepts valid identifiers and rejects invalid ones
     #[test]
     fn test_validate_action_request() {
-        assert!(validate_action_request("valid_service").is_ok());
-        assert!(validate_action_request("invalid service").is_err());
+        assert!(validate_action_request("valid_service", &[]).is_ok());
+        assert!(validate_action_request("invalid service", &[]).is_err());
 
         let overlong_str = "a".repeat(MAX_IDENTIFIER_LENGTH + 1);
-        assert!(validate_action_request(&overlong_str).is_err());
+        assert!(validate_action_request(&overlong_str, &[]).is_err());
+
+        let env = |name: &str| [(name.to_string(), NetValue::Int { val: 1 })];
+        assert!(validate_action_request("valid_service", &env("valid_name")).is_ok());
+        assert!(validate_action_request("valid_service", &env("invalid name")).is_err());
+        assert!(validate_action_request("valid_service", &env(&overlong_str)).is_err());
     }
 
     /// Verify that validate_lock_request accepts valid lock groups and rejects invalid service or member identifiers

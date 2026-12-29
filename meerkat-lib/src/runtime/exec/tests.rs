@@ -1167,12 +1167,14 @@ async fn create_service_refuses_unresolved_closure_literal() {
 async fn create_service_refuses_unresolved_html_handler() {
     create_unresolved(|m| {
         let mut template = crate::runtime::html::HtmlTemplateBuilder::new();
+        template.push_text("<button ");
         template.push_handler(
-            "click".into(),
+            "onclick".into(),
             Expr::Variable {
                 name: Symbol::empty(),
             },
         );
+        template.push_text(">go</button>");
         let action = Value::ActionClosure {
             stmts: vec![ActionStmt::Do(*unresolved(m))],
             env: Vec::new(),

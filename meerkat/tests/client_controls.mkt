@@ -1,0 +1,10 @@
+// #271: independent handlers, value-carrying events and reactive rebinding.
+import s1
+service controls {
+    var count = 0;
+    var text = "";
+    var second = "";
+    var large = false;
+    pub def add = if large then action { count = count + 10; } else action { count = count + 1; };
+    pub def html = (<div><p id="count">{count}</p><p id="server">{s1.x}</p><button id="add" onclick={add}>Add</button><button id="remote" onclick={s1.inc_x}>Remote</button><input id="large" type="checkbox" checked={large} onchange={fn(value: bool) => action { large = value; }}/><input id="text" value={text} oninput={fn(value: string) => action { text = value; }}/><input id="second" value={second} onchange={fn(value: string) => action { second = value; }}/><p id="echo" title={text}>{text}</p><p id="second-echo">{second}</p></div>);
+}

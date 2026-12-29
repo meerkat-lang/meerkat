@@ -1,14 +1,39 @@
-//! HTML values as an abstract data type
-//!
-//! Outside this module, no code knows how an HTML value is represented.
-//! Today it is backed by a single rendered string, but that is private:
-//! callers construct an `Html` through [`Html::from_rendered`] and read it
-//! back through [`Html::as_str`] or `Display`. This boundary lets the
-//! representation change later (for example, a structured tree that can be
-//! validated to catch errors earlier and mitigate injection) without
-//! affecting any code outside this module.
+//! Structured HTML templates and values. Literal markup determines the tree;
+//! interpolated strings remain text or attribute data, and handlers belong to
+//! the element that declares them. Text formatting never includes handlers.
 
 use std::fmt;
+mod tree;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EventPayload {
+    None,
+    String,
+    Bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HtmlAttribute {
+    Text {
+        name: String,
+        value: String,
+    },
+    Handler {
+        event: String,
+        payload: EventPayload,
+        value: Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HtmlNode {
+    Text(String),
+    Element {
+        tag: String,
+        attributes: Vec<HtmlAttribute>,
+        children: Vec<HtmlNode>,
+    },
+}
 
 use crate::runtime::ast::{Expr, Value};
 use crate::runtime::interner::Interner;
@@ -25,6 +50,7 @@ pub struct Html {
     /// Private on purpose: no code outside this module may depend on HTML
     /// being represented as a string.
     rendered: String,
+    nodes: Vec<HtmlNode>,
     /// #153: event handlers bound to elements, as (event name, action value)
     /// pairs. These are not part of the rendered string; the client attaches
     /// them as real listeners. Empty for HTML with no handlers.
@@ -40,14 +66,32 @@ impl Html {
     /// Returns:
     ///     `Html`: The constructed HTML value
     pub fn from_rendered(rendered: String) -> Self {
-        Html {
+        let parts = vec![HtmlPart::Text(rendered.clone())];
+        let nodes = tree::parse(&parts)
+            .ok()
+            .and_then(|nodes| tree::render(&nodes, &[], &Interner::new()))
+            .unwrap_or_else(|| vec![HtmlNode::Text(rendered.clone())]);
+        Self::from_nodes(nodes)
+    }
+
+    pub fn nodes(&self) -> &[HtmlNode] {
+        &self.nodes
+    }
+
+    fn from_nodes(nodes: Vec<HtmlNode>) -> Self {
+        let nodes = normalize(nodes);
+        let mut rendered = String::new();
+        let mut handlers = Vec::new();
+        format_nodes(&nodes, &mut rendered, &mut handlers);
+        Self {
             rendered,
-            handlers: Vec::new(),
+            nodes,
+            handlers,
         }
     }
 
-    /// #153: the event handlers bound in this HTML value, as (event, action)
-    /// pairs. The client reads these to attach real event listeners.
+    /// Flattened handler values for name-resolution validation. Rendering uses
+    /// `nodes()` so each handler stays attached to its declaring element.
     pub fn handlers(&self) -> &[(String, Value)] {
         &self.handlers
     }
@@ -80,8 +124,8 @@ impl fmt::Display for Html {
 /// This type is internal to the html module. Outside code never sees that an
 /// HTML template is a sequence of text and expressions; it works through
 /// [`HtmlTemplate`]'s interface. Keeping this private is what allows a future
-/// structured, validatable representation to replace it (validation applies to
-/// HTML expressions, not values) without affecting other code.
+/// structured representation to remain private while validation applies to
+/// templates and rendering uses the evaluated tree.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum HtmlPart {
     Text(String),
@@ -104,14 +148,32 @@ pub(crate) enum HtmlPart {
 /// expressions through [`HtmlTemplate::embedded_exprs`] /
 /// [`HtmlTemplate::embedded_exprs_mut`] (for dependency analysis and alpha
 /// renaming), and render it through [`HtmlTemplate::render`]. This mirrors the
-/// [`Html`] value ADT and is the boundary at which HTML validation will later
-/// be added.
+/// [`Html`] value ADT. The parser validates the literal tree before accepting
+/// a template.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HtmlTemplate {
     parts: Vec<HtmlPart>,
+    nodes: Result<Vec<tree::TemplateNode>, String>,
 }
 
 impl HtmlTemplate {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        self.nodes.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
+    /// Event payload contracts, paired with the original handler expressions.
+    pub(crate) fn handler_exprs(&self) -> Vec<(&Expr, EventPayload)> {
+        let mut handlers = Vec::new();
+        if let Ok(nodes) = &self.nodes {
+            tree::handlers(nodes, &mut handlers);
+        }
+        let expressions: Vec<_> = self.embedded_exprs().collect();
+        handlers
+            .into_iter()
+            .map(|(index, payload)| (expressions[index], payload))
+            .collect()
+    }
+
     /// Iterate the embedded expressions of this template, in order.
     ///
     /// Used by dependency analysis and alpha renaming so those passes can
@@ -195,40 +257,16 @@ impl HtmlTemplate {
     /// The caller supplies the already-evaluated value for each embedded
     /// expression, in the same order as [`HtmlTemplate::embedded_exprs`]. The
     /// evaluator owns evaluation (it has the async context); this method owns
-    /// assembling the final markup, so the string representation stays inside
-    /// this module. Literal text is copied verbatim; each embedded value is
-    /// formatted via its interner-aware display adapter. This preserves the
-    /// existing formatting for strings and HTML while resolving record fields.
+    /// building the evaluated tree. Strings become text or attribute data;
+    /// nested HTML values contribute their existing nodes. Other values use
+    /// their interner-aware display. The text serializer escapes values and
+    /// omits event handlers.
     ///
     /// Returns `None` if `values` has fewer entries than there are embedded
     /// expressions (a caller bug).
     pub fn render(&self, values: &[Value], interner: &Interner) -> Option<Html> {
-        let mut rendered = String::new();
-        let mut handlers = Vec::new();
-        let mut next = 0usize;
-        for part in &self.parts {
-            match part {
-                HtmlPart::Text(t) => rendered.push_str(t),
-                HtmlPart::Expr(_) => {
-                    let v = values.get(next)?;
-                    // #39: keep the existing display behavior (including
-                    // surrounding quotes for strings) while resolving record
-                    // field names through the interner.
-                    use std::fmt::Write as _;
-                    let _ = write!(rendered, "{}", v.display(interner));
-                    next += 1;
-                }
-                HtmlPart::Handler { event, .. } => {
-                    // #153: a handler's value is the action to run on the
-                    // event; it is captured as a handler rather than rendered
-                    // into the markup.
-                    let v = values.get(next)?;
-                    handlers.push((event.clone(), v.clone()));
-                    next += 1;
-                }
-            }
-        }
-        Some(Html { rendered, handlers })
+        let nodes = tree::render(self.nodes.as_ref().ok()?, values, interner)?;
+        Some(Html::from_nodes(nodes))
     }
 }
 
@@ -283,7 +321,83 @@ impl HtmlTemplateBuilder {
 
     /// Finish building the template.
     pub fn build(self) -> HtmlTemplate {
-        HtmlTemplate { parts: self.parts }
+        HtmlTemplate {
+            nodes: tree::parse(&self.parts),
+            parts: self.parts,
+        }
+    }
+}
+
+fn normalize(nodes: Vec<HtmlNode>) -> Vec<HtmlNode> {
+    let mut out = Vec::new();
+    for node in nodes {
+        match node {
+            HtmlNode::Text(text) => {
+                if let Some(HtmlNode::Text(previous)) = out.last_mut() {
+                    previous.push_str(&text);
+                } else if !text.is_empty() {
+                    out.push(HtmlNode::Text(text));
+                }
+            }
+            HtmlNode::Element {
+                tag,
+                attributes,
+                children,
+            } => out.push(HtmlNode::Element {
+                tag,
+                attributes,
+                children: normalize(children),
+            }),
+        }
+    }
+    out
+}
+
+fn escape(text: &str, out: &mut String, attribute: bool) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if attribute => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+}
+fn format_nodes(nodes: &[HtmlNode], out: &mut String, handlers: &mut Vec<(String, Value)>) {
+    for node in nodes {
+        match node {
+            HtmlNode::Text(text) => escape(text, out, false),
+            HtmlNode::Element {
+                tag,
+                attributes,
+                children,
+            } => {
+                out.push('<');
+                out.push_str(tag);
+                for attr in attributes {
+                    match attr {
+                        HtmlAttribute::Text { name, value } => {
+                            out.push(' ');
+                            out.push_str(name);
+                            out.push_str("=\"");
+                            escape(value, out, true);
+                            out.push('"');
+                        }
+                        HtmlAttribute::Handler { event, value, .. } => {
+                            handlers.push((event.clone(), value.clone()))
+                        }
+                    }
+                }
+                out.push('>');
+                format_nodes(children, out, handlers);
+                if !tree::is_void(tag) {
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+            }
+        }
     }
 }
 
@@ -344,14 +458,14 @@ mod tests {
         builder.push_expr(Expr::Literal {
             val: embedded_html.clone(),
         });
-        builder.push_text("</p><button>");
+        builder.push_text("</p><button ");
         builder.push_handler(
             "onclick".to_string(),
             Expr::Literal {
                 val: handler.clone(),
             },
         );
-        builder.push_text("go</button>");
+        builder.push_text(">go</button>");
 
         let template = builder.build();
         let rendered = template
@@ -360,7 +474,7 @@ mod tests {
 
         assert_eq!(
             rendered.as_str(),
-            "<p>{entries: [{id: 1}]} / \"hello\" / <strong>ok</strong></p><button>go</button>"
+            "<p>{entries: [{id: 1}]} / hello / <strong>ok</strong></p><button>go</button>"
         );
         assert_eq!(rendered.handlers(), &[("onclick".to_string(), handler)]);
     }

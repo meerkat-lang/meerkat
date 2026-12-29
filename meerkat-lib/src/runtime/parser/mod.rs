@@ -206,7 +206,17 @@ pub fn parse_template(
             let mut depth: usize = 1;
             let mut frag = String::new();
             let mut closed = false;
+            let mut in_string = false;
             for (_, ic) in chars.by_ref() {
+                if ic == '"' {
+                    in_string = !in_string;
+                    frag.push(ic);
+                    continue;
+                }
+                if in_string {
+                    frag.push(ic);
+                    continue;
+                }
                 match ic {
                     '{' => {
                         depth += 1;
@@ -249,7 +259,9 @@ pub fn parse_template(
         }
     }
     builder.push_text(text.as_str());
-    Ok(builder.build())
+    let template = builder.build();
+    template.validate()?;
+    Ok(template)
 }
 
 /// #39: Parse a single interpolation fragment into an `Expr` using the public
@@ -524,11 +536,11 @@ mod tests {
         for (source, markup) in [
             (
                 "<button onclick=\"{bump}\">go</button>",
-                "<button >go</button>",
+                "<button>go</button>",
             ),
             (
                 "<button onclick='{bump}' class=\"wide\">go</button>",
-                "<button  class=\"wide\">go</button>",
+                "<button class=\"wide\">go</button>",
             ),
         ] {
             let mut interner = Interner::new();

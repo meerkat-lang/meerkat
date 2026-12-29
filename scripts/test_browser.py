@@ -501,6 +501,48 @@ def run_browser_test(
                         button_out = button_page.locator("#out").text_content()
                         raise AssertionError(f"{failed} click(s) failed after reload: {button_out}")
 
+                    # #271: separate controls retain their own handlers. A
+                    # changed handler, even with identical markup, is rebound.
+                    controls = browser.new_page()
+                    observe(controls)
+                    controls.goto(build_client_url(httpd.base_url, server.ws_addr, "client_controls.mkt"))
+                    expect(controls.locator("#count")).to_have_text("0", timeout=timeout_ms)
+                    controls.locator("#add").click()
+                    expect(controls.locator("#count")).to_have_text("1", timeout=timeout_ms)
+                    controls.locator("#large").check()
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-finished", "2", timeout=timeout_ms)
+                    expect(controls.locator("#large")).to_be_checked(timeout=timeout_ms)
+                    controls.locator("#add").click()
+                    expect(controls.locator("#count")).to_have_text("11", timeout=timeout_ms)
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-finished", "3", timeout=timeout_ms)
+                    old_remote = int(controls.locator("#server").text_content())
+                    controls.locator("#remote").click()
+                    expect(controls.locator("#server")).to_have_text(str(old_remote + 1), timeout=timeout_ms)
+                    expect(controls.locator("#count")).to_have_text("11")
+
+                    # A text input survives its own reactive replacement,
+                    # including focus, and interpolation cannot create markup.
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-finished", "4", timeout=timeout_ms)
+                    field = controls.locator("#text")
+                    field.focus()
+                    for letter, expected in [("a", "a"), ("b", "ab"), ("c", "abc")]:
+                        controls.keyboard.type(letter)
+                        expect(controls.locator("#echo")).to_have_text(expected, timeout=timeout_ms)
+                        expect(field).to_be_focused()
+                    injected = '<button id="injected">not markup</button>&'
+                    field.fill(injected)
+                    expect(controls.locator("#echo")).to_have_text(injected, timeout=timeout_ms)
+                    expect(controls.locator("#echo")).to_have_attribute("title", injected)
+                    expect(controls.locator("#injected")).to_have_count(0)
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-finished", "8", timeout=timeout_ms)
+                    controls.locator("#second").fill("second input")
+                    controls.locator("#second").dispatch_event("change")
+                    expect(controls.locator("#second-echo")).to_have_text("second input", timeout=timeout_ms)
+                    expect(controls.locator("#echo")).to_have_text(injected)
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-finished", "9", timeout=timeout_ms)
+                    expect(controls.locator("body")).to_have_attribute("data-clicks-failed", "0")
+                    controls.close()
+
                     # 7. Loading a file whose html is not HTML into the same
                     #    page: the earlier view and its controls go, and the
                     #    status screen says why nothing renders

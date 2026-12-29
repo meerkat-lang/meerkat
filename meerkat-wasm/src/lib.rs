@@ -22,6 +22,7 @@ use wasm_bindgen::prelude::*;
 
 /// The session clicks submit their actions on
 const CLICKS: u64 = 0;
+type EventClosure = Closure<dyn FnMut(web_sys::Event)>;
 
 fn js_err<E: std::fmt::Display>(e: E) -> JsValue {
     JsValue::from_str(&e.to_string())
@@ -43,9 +44,9 @@ struct PageState {
     /// the body's `data-clicks-*` attributes
     clicks: [u32; 3],
     /// #153: the current render's event closures, kept alive until the next
-    /// render or load replaces them (`set_inner_html` has discarded the DOM
-    /// nodes they were on by then), so re-renders do not leak closures
-    handlers: Vec<Closure<dyn FnMut()>>,
+    /// render or load replaces their DOM nodes, so rerenders do not leak closures
+    handlers: Vec<EventClosure>,
+    rendering: bool,
 }
 
 thread_local! {
@@ -159,13 +160,13 @@ async fn render(mut html: Observations, actions: RuntimeHandle, load: u64) {
             return;
         }
         match observed {
-            Ok(Value::Html(h)) => {
-                render_to_dom(h.as_str());
-                // #153: set_inner_html replaced the DOM nodes, so the
-                // previous render's listeners went with them
-                attach_handlers(&actions, h.handlers().to_vec(), load);
-                recovered();
-            }
+            Ok(Value::Html(h)) => match render_html(&actions, &h, load) {
+                Ok(()) => recovered(),
+                Err(e) => report(&format!(
+                    "cannot render html: {}",
+                    e.as_string().unwrap_or_else(|| format!("{e:?}"))
+                )),
+            },
             Ok(other) => report(&format!("html is not HTML: {:?}", other)),
             Err(e) => report(&format!("html has no value: {}", e)),
         }
@@ -177,51 +178,212 @@ fn drop_handlers() {
     drop(page(|p| std::mem::take(&mut p.handlers)));
 }
 
-// #153: attach DOM click listeners for the current html value's handlers.
-//
-// For now this special-cases the single-button counter demo: each `onclick`
-// handler is bound to the first `<button>` in the render target. General
-// element-to-handler binding needs a full tree render on the wasm side and is
-// tracked as a follow-up (#271). On click, the handler's action value (an
-// `ActionClosure`) is submitted to the runtime as an action of its own; a DOM
-// listener is synchronous, so a task of its own awaits the outcome. A click
-// still running when a later load takes over is counted when it finishes,
-// and its failure goes to the console rather than over the new load's `out`.
-fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>, load: u64) {
-    use wasm_bindgen::JsCast;
-    let Some(root) = document().and_then(|d| d.get_element_by_id("render")) else {
+/// Build a new tree off the page. Only a successful render replaces the old
+/// nodes and listeners; interpolated values never pass through an HTML parser.
+fn render_html(
+    actions: &RuntimeHandle,
+    html: &meerkat_lib::runtime::html::Html,
+    load: u64,
+) -> Result<(), JsValue> {
+    let doc = document().ok_or_else(|| js_err("no document"))?;
+    let root = doc
+        .get_element_by_id("render")
+        .ok_or_else(|| js_err("no render root"))?;
+    let fragment = doc.create_document_fragment();
+    let mut handlers = Vec::new();
+    append_nodes(
+        &doc,
+        fragment.as_ref(),
+        html.nodes(),
+        actions,
+        load,
+        &mut handlers,
+    )?;
+    let focus = focused_control(&doc, &root);
+    // Removing a focused dirty input can synchronously fire change/blur.
+    // Those events belong to the renderer, not another user action.
+    page(|p| p.rendering = true);
+    root.set_text_content(None);
+    let appended = root.append_child(&fragment);
+    if appended.is_ok() {
+        restore_focus(&root, focus);
+    }
+    page(|p| p.rendering = false);
+    appended?;
+    drop_handlers();
+    page(|p| p.handlers = handlers);
+    Ok(())
+}
+struct FocusedControl {
+    path: Vec<u32>,
+    tag: String,
+    selection: Option<(u32, u32)>,
+}
+fn focused_control(doc: &web_sys::Document, root: &web_sys::Element) -> Option<FocusedControl> {
+    let focused = doc.active_element()?;
+    let mut node: web_sys::Node = focused.clone().into();
+    let mut path = Vec::new();
+    while !node.is_same_node(Some(root.as_ref())) {
+        let parent = node.parent_node()?;
+        let children = parent.child_nodes();
+        path.push((0..children.length()).find(|&i| {
+            children
+                .item(i)
+                .is_some_and(|child| child.is_same_node(Some(&node)))
+        })?);
+        node = parent;
+    }
+    let selection = focused
+        .dyn_ref::<web_sys::HtmlInputElement>()
+        .and_then(|input| Some((input.selection_start().ok()??, input.selection_end().ok()??)));
+    Some(FocusedControl {
+        path,
+        tag: focused.tag_name(),
+        selection,
+    })
+}
+fn restore_focus(root: &web_sys::Element, focus: Option<FocusedControl>) {
+    let Some(focus) = focus else { return };
+    let mut node: web_sys::Node = root.clone().into();
+    for i in focus.path.into_iter().rev() {
+        let Some(child) = node.child_nodes().item(i) else {
+            return;
+        };
+        node = child;
+    }
+    let Some(element) = node.dyn_ref::<web_sys::HtmlElement>() else {
         return;
     };
-    drop_handlers();
-    for (event, action) in handlers {
-        // #153: map an on* attribute to a DOM event name by dropping "on"
-        // (onclick -> click, oninput -> input). Bind onclick to a button and
-        // other events to an input, if present under the render root.
-        let Some(dom_event) = event.strip_prefix("on") else {
-            continue;
+    if element.tag_name() != focus.tag {
+        return;
+    }
+    let _ = element.focus();
+    if let (Some(input), Some((start, end))) =
+        (node.dyn_ref::<web_sys::HtmlInputElement>(), focus.selection)
+    {
+        let _ = input.set_selection_range(start, end);
+    }
+}
+
+fn append_nodes(
+    doc: &web_sys::Document,
+    parent: &web_sys::Node,
+    nodes: &[meerkat_lib::runtime::html::HtmlNode],
+    actions: &RuntimeHandle,
+    load: u64,
+    handlers: &mut Vec<EventClosure>,
+) -> Result<(), JsValue> {
+    use meerkat_lib::runtime::html::{HtmlAttribute, HtmlNode};
+    for node in nodes {
+        let child: web_sys::Node = match node {
+            HtmlNode::Text(text) => doc.create_text_node(text).into(),
+            HtmlNode::Element {
+                tag,
+                attributes,
+                children,
+            } => {
+                let element = doc.create_element(tag)?;
+                for attr in attributes {
+                    match attr {
+                        HtmlAttribute::Text { name, value } => {
+                            element.set_attribute(name, value)?
+                        }
+                        HtmlAttribute::Handler {
+                            event,
+                            payload,
+                            value,
+                        } => {
+                            let closure =
+                                event_handler(actions.clone(), value.clone(), *payload, load)?;
+                            let event = event
+                                .strip_prefix("on")
+                                .ok_or_else(|| js_err("invalid event name"))?;
+                            element.add_event_listener_with_callback(
+                                event,
+                                closure.as_ref().unchecked_ref(),
+                            )?;
+                            handlers.push(closure);
+                        }
+                    }
+                }
+                append_nodes(doc, element.as_ref(), children, actions, load, handlers)?;
+                element.into()
+            }
         };
-        let dom_event = dom_event.to_string();
-        let selector = if dom_event == "click" {
-            "button"
-        } else {
-            "input"
-        };
-        let Ok(Some(target)) = root.query_selector(selector) else {
-            continue;
-        };
-        let actions = actions.clone();
-        let closure = Closure::<dyn FnMut()>::new(move || {
-            // Only ActionClosure is runnable in this slice (no-argument
-            // actions). Lambda-valued handlers for value-carrying events are a
-            // planned follow-up.
-            if !matches!(action, Value::ActionClosure { .. }) {
+        parent.append_child(&child)?;
+    }
+    Ok(())
+}
+fn event_value(
+    event: &web_sys::Event,
+    payload: meerkat_lib::runtime::html::EventPayload,
+) -> Result<Option<Value>, String> {
+    use meerkat_lib::runtime::html::EventPayload;
+    if payload == EventPayload::None {
+        return Ok(None);
+    }
+    let target = event
+        .current_target()
+        .ok_or("event has no current target")?;
+    if let Some(input) = target.dyn_ref::<web_sys::HtmlInputElement>() {
+        return Ok(Some(match payload {
+            EventPayload::Bool => Value::Bool {
+                val: input.checked(),
+            },
+            _ => Value::String { val: input.value() },
+        }));
+    }
+    if payload == EventPayload::String {
+        if let Some(input) = target.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+            return Ok(Some(Value::String { val: input.value() }));
+        }
+        if let Some(input) = target.dyn_ref::<web_sys::HtmlSelectElement>() {
+            return Ok(Some(Value::String { val: input.value() }));
+        }
+    }
+    Err("value-carrying event requires an input, textarea or select element".into())
+}
+fn event_handler(
+    actions: RuntimeHandle,
+    action: Value,
+    payload: meerkat_lib::runtime::html::EventPayload,
+    load: u64,
+) -> Result<EventClosure, JsValue> {
+    use meerkat_lib::runtime::html::EventPayload;
+    match (&action, payload) {
+        (Value::ActionClosure { .. }, EventPayload::None) => {}
+        (Value::Closure { params, .. }, EventPayload::String | EventPayload::Bool)
+            if params.len() == 1 && params[0].ty.as_ref().is_none_or(|ty| match payload {
+                EventPayload::String => *ty == meerkat_lib::runtime::tt::Type::String,
+                EventPayload::Bool => *ty == meerkat_lib::runtime::tt::Type::Bool,
+                EventPayload::None => false,
+            }) => {}
+        _ => return Err(js_err("HTML handler must be an action, or a one-argument function returning an action for a value-carrying event")),
+    }
+    Ok(Closure::<dyn FnMut(web_sys::Event)>::new(
+        move |event: web_sys::Event| {
+            if !current(load) || page(|p| p.rendering) {
                 return;
+            }
+            let payload = match event_value(&event, payload) {
+                Ok(value) => value,
+                Err(error) => {
+                    report(&error);
+                    return;
+                }
+            };
+            let mut expr = Expr::Literal {
+                val: action.clone(),
+            };
+            if let Some(value) = payload {
+                expr = Expr::Call {
+                    func: Box::new(expr),
+                    args: vec![Expr::Literal { val: value }],
+                };
             }
             let run = Command::Action {
                 service: Symbol::empty(),
-                statements: vec![ActionStmt::Do(Expr::Literal {
-                    val: action.clone(),
-                })],
+                statements: vec![ActionStmt::Do(expr)],
                 env: Vec::new(),
             };
             count_click(0);
@@ -230,8 +392,6 @@ fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>, load
                 if current(load) {
                     status(&msg);
                 } else {
-                    // Its load has been replaced: say so where it does not
-                    // overwrite the new load's status
                     web_sys::console::warn_1(&format!("earlier load's {}", msg).into());
                 }
                 count_click(2);
@@ -250,13 +410,8 @@ fn attach_handlers(actions: &RuntimeHandle, handlers: Vec<(String, Value)>, load
                     count_click(1);
                 }
             }
-        });
-        let _ = target
-            .dyn_ref::<web_sys::EventTarget>()
-            .unwrap()
-            .add_event_listener_with_callback(&dom_event, closure.as_ref().unchecked_ref());
-        page(|p| p.handlers.push(closure));
-    }
+        },
+    ))
 }
 
 /// Connect to `server_ws_addr`, fetch and instantiate the `.mkt` at `path`,

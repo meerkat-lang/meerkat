@@ -11,5 +11,5 @@ meerkat-lib = { path = "../meerkat-lib" }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 console_error_panic_hook = "0.1"
-web-sys = { version = "0.3", features = ["console", "Document", "Window", "Element", "HtmlElement"] }
+web-sys = { version = "0.3", features = ["console", "Document", "Window", "Element", "HtmlElement", "Node", "Text", "DocumentFragment", "NodeList", "Event", "EventTarget", "HtmlInputElement", "HtmlTextAreaElement", "HtmlSelectElement"] }
 petgraph = "0.8.3"

@@ -71,9 +71,8 @@ fn skip_multi_line_comments<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Skip {
 // paren depth 1 (for that `(`), scan forward until the matching `)` brings the
 // depth back to 0, then return the inner slice (between the outer parens).
 // Balanced parens inside the literal (e.g. in a `{ f(x) }` interpolation) do
-// not terminate it; only the final unbalanced `)` does. Known limitation: a
-// literal `)` inside a string inside an interpolation is not accounted for and
-// would terminate the literal early; the current examples do not hit this.
+// not terminate it; quoted attribute values and expression strings are skipped.
+// Unbalanced parentheses in ordinary markup text remain unsupported (#400).
 fn lex_html_literal<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Option<&'b str> {
     // On entry the current token is `(` + optional whitespace + `<`, so paren
     // depth is 1 for that opening `(`. `remainder()` is the source after the
@@ -81,8 +80,25 @@ fn lex_html_literal<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Option<&'b str> {
     // inside a `{ f(x) }` interpolation do not terminate the literal).
     let rem = lex.remainder();
     let mut depth: isize = 1;
+    let mut braces = 0usize;
+    let mut in_tag = true;
+    let mut quote = None;
     for (consumed, &byte) in rem.as_bytes().iter().enumerate() {
+        if let Some(q) = quote {
+            if byte == q {
+                quote = None;
+            }
+            continue;
+        }
+        if (braces > 0 && byte == b'"') || (braces == 0 && in_tag && matches!(byte, b'"' | b'\'')) {
+            quote = Some(byte);
+            continue;
+        }
         match byte {
+            b'{' => braces += 1,
+            b'}' => braces = braces.saturating_sub(1),
+            b'<' if braces == 0 => in_tag = true,
+            b'>' if braces == 0 => in_tag = false,
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;

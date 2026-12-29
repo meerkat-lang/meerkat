@@ -4,7 +4,7 @@
 // Clicking the button runs s1.inc_x on the server, which increments x,
 // recomputes s1.y, and pushes an update back so that z re-renders.
 // `scripts/test_browser.py` does this in headless Chromium. Binding handlers
-// to particular elements on a page with several is #271. `double` reads a
+// on multiple controls is exercised by client_controls.mkt (#271). `double` reads a
 // record field inside a function, which runs only if the browser resolves
 // names in the file it loads (#280). The browser runs no tests, so the test of
 // the imported `s1`, which it cannot resolve, must not stop the page loading.

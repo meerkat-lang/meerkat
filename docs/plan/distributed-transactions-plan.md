@@ -305,9 +305,10 @@ Each gates the slices named:
 
 - **A0 and M1** (milestone 1). Start now. M1 must pass before D2 merges, and
   its state table is the one D2 implements. Both live in `docs/model/`. They
-  are not in CI at first. A0's fixed-program part is there, with its
-  transcription notes in [the README](../model/README.md). Its patch event
-  waits for task SC.
+  are not in CI at first. A0's fixed-program part and M1's decision-protocol
+  model (`Protocol.tla`) are there, with transcription notes, refinement/fault
+  boundaries, mutation evidence, and remaining progress checks in
+  [the README](../model/README.md). A0's patch event waits for task SC.
 - **M1b, propagation and per-node commit** (milestone 1). Before D3. Adds
   def delivery with vector clocks and the §7.3 check, checks glitch freedom
   in its cut form when each node releases its locks at its own commit, and

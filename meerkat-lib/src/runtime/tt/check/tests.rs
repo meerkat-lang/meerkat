@@ -1488,6 +1488,33 @@ fn test_insert_accepts_and_rejects_list_rows() {
     }
 }
 
+/// A brace literal with named elements is a record: it cannot mix with
+/// positional elements, and it cannot be checked against a tuple type.
+#[test]
+fn test_brace_literal_records_are_not_tuples() {
+    const MIXED: &str = "a brace literal cannot mix named and positional values.";
+    let cases = [
+        ("service s { pub def mixed = {f: 1, 2}; }", MIXED),
+        (
+            "service s { pub def mixed: (int, int) = {f: 1, 2}; }",
+            MIXED,
+        ),
+        (
+            "service s { pub def rec_as_tup: (int, int) = {a: 1, b: 2}; }",
+            "type mismatch: expected (int, int), found",
+        ),
+    ];
+    for (src, expected) in cases {
+        match check_source(src) {
+            Ok(()) => panic!("accepted by type checking: {src}"),
+            Err(msg) => assert!(
+                msg.contains(expected),
+                "wrong error for {src}: expected `{expected}`, got `{msg}`"
+            ),
+        }
+    }
+}
+
 /// Type-check a whole program from source, as the node does, and return the
 /// user-visible error text.
 fn check_source(src: &str) -> Result<(), String> {

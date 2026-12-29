@@ -111,6 +111,10 @@ impl StaticError {
                 interner.get(*name),
                 interner.get(*service)
             ),
+            StaticError::Types(tt::check::Error::MixedNamedAndPositional) => {
+                "type check error: a brace literal cannot mix named and positional values."
+                    .to_string()
+            }
             // Ends a sentence, as the type checker's cycle text does
             StaticError::Effects(e @ effects::Error::Cycle { .. }) => {
                 format!("type check error: {}.", e.message(interner))

@@ -335,6 +335,14 @@ pub enum Error {
         service: Symbol,
         member: Symbol,
     },
+    /// A member refers to itself (directly or through another member) from
+    /// inside a lambda body, so it is recursion rather than an eager cycle:
+    /// inferring its type would need its type, and an annotation is the fix
+    /// (#418)
+    RecursiveMemberNeedsAnnotation {
+        service: Symbol,
+        member: Symbol,
+    },
     /// An action assigns to a def, whose value only its expression may set (#293)
     AssignToDef {
         service: Symbol,
@@ -399,6 +407,13 @@ impl std::fmt::Display for Error {
                     service, member
                 )
             }
+            Error::RecursiveMemberNeedsAnnotation { service, member } => {
+                write!(
+                    f,
+                    "cannot infer the type of recursive member '{:?}' in service '{:?}'; add a type annotation, e.g. def {:?}: (int) -> int = ...",
+                    member, service, member
+                )
+            }
             Error::AssignToDef { service, member } => {
                 write!(
                     f,
@@ -455,6 +470,10 @@ pub struct Context<'a, 'b> {
     local_services: &'b mut Env<'static, ServiceType>,
     checking_stack: Vec<(Symbol, Symbol)>,
     current_service: Option<Symbol>,
+    /// How many lambda bodies the current expression is inside. A repeated
+    /// member reference at depth > 0 is read only when the function is
+    /// called, so it is recursion, not an eager dependency cycle (#418).
+    lambda_depth: usize,
 }
 
 impl<'a, 'b> Context<'a, 'b> {
@@ -475,6 +494,7 @@ impl<'a, 'b> Context<'a, 'b> {
             local_services,
             checking_stack: Vec::new(),
             current_service: None,
+            lambda_depth: 0,
         }
     }
 
@@ -601,9 +621,16 @@ impl<'a, 'b> Context<'a, 'b> {
         // ensure type inference terminates and avoids stack overflows.
         let key = (service_name, member_name);
         if self.checking_stack.contains(&key) {
-            return Err(Error::RecursiveTypeInference {
-                service: service_name,
-                member: member_name,
+            return Err(if self.lambda_depth > 0 {
+                Error::RecursiveMemberNeedsAnnotation {
+                    service: service_name,
+                    member: member_name,
+                }
+            } else {
+                Error::RecursiveTypeInference {
+                    service: service_name,
+                    member: member_name,
+                }
             });
         }
 
@@ -1134,7 +1161,10 @@ impl<'a, 'b> Context<'a, 'b> {
                         found: Box::new(Type::Tuple(tuple_ty)),
                     });
                 }
-                let actual_ret = self.check_expr(body, expected_ret, &mut local_env)?;
+                self.lambda_depth += 1;
+                let checked = self.check_expr(body, expected_ret, &mut local_env);
+                self.lambda_depth -= 1;
+                let actual_ret = checked?;
                 Ok(Type::Func(expected_param.clone(), Box::new(actual_ret)))
             }
             (Expr::Action(stmts), Type::Unit) => {
@@ -1471,12 +1501,15 @@ impl<'a, 'b> Context<'a, 'b> {
             Type::Tuple(tuple_ty)
         };
         check_type(&p_ty, type_depth + 1)?;
-        let r_ty = if let Some(annotated_ret) = return_ty {
-            check_type(annotated_ret, type_depth + 1)?;
-            self.check_expr(body, annotated_ret, &mut local_env)?
+        self.lambda_depth += 1;
+        let checked = if let Some(annotated_ret) = return_ty {
+            check_type(annotated_ret, type_depth + 1)
+                .and_then(|()| self.check_expr(body, annotated_ret, &mut local_env))
         } else {
-            self.infer(body, &mut local_env, type_depth + 1)?
+            self.infer(body, &mut local_env, type_depth + 1)
         };
+        self.lambda_depth -= 1;
+        let r_ty = checked?;
         Ok(Type::Func(Box::new(p_ty), Box::new(r_ty)))
     }
 

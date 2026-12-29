@@ -60,6 +60,17 @@ impl StaticError {
                     interner.get(*member)
                 )
             }
+            StaticError::Types(tt::check::Error::RecursiveMemberNeedsAnnotation {
+                service,
+                member,
+            }) => {
+                format!(
+                    "type check error: cannot infer the type of recursive member '{}' in service '{}'; add a type annotation, e.g. def {}: (int) -> int = ...",
+                    interner.get(*member),
+                    interner.get(*service),
+                    interner.get(*member)
+                )
+            }
             StaticError::Types(tt::check::Error::UnboundVariable(s)) => {
                 format!(
                     "type check error: unbound variable: '{}'.",

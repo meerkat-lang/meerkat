@@ -507,6 +507,93 @@ fn test_circular_dependency() {
     )
 }
 
+/// A recursive member without an annotation is rejected with a hint to add
+/// one, not as a dependency cycle: the repeated reference is inside a lambda
+/// body, so it is read only when the function is called (#418). Annotating
+/// the member (either one, for mutual recursion) makes it check.
+#[test]
+fn test_recursive_member_suggests_annotation() {
+    let mut interner = Interner::new();
+    let name_s = interner.insert("s");
+    let name_g = interner.insert("g");
+    let name_even = interner.insert("even");
+    let name_odd = interner.insert("odd");
+    let name_n = interner.insert("n");
+    let int_to_int = || Type::Func(Box::new(Type::Int), Box::new(Type::Int));
+    // fn (n: int) => callee(n)
+    let calls = |callee: Symbol| Expr::Func {
+        params: vec![Param {
+            name: name_n,
+            ty: Some(Type::Int),
+        }],
+        body: Box::new(Expr::Call {
+            func: Box::new(Expr::Variable { name: callee }),
+            args: vec![Expr::Variable { name: name_n }],
+        }),
+        return_ty: None,
+    };
+    let def = |name: Symbol, ty: Option<Type>, val: Expr| Decl::DefDecl {
+        name,
+        ty,
+        val,
+        is_pub: false,
+    };
+    let program = |decls: Vec<Decl>| {
+        vec![Stmt::Service {
+            name: name_s,
+            decls,
+        }]
+    };
+
+    // Self-recursion, unannotated: the annotation hint, naming g.
+    let mut classes = Env::new(None);
+    assert_eq!(
+        check(
+            &program(vec![def(name_g, None, calls(name_g))]),
+            &mut classes
+        ),
+        Err(Error::RecursiveMemberNeedsAnnotation {
+            service: name_s,
+            member: name_g
+        })
+    );
+
+    // Self-recursion, annotated: checks.
+    let mut classes = Env::new(None);
+    assert!(check(
+        &program(vec![def(name_g, Some(int_to_int()), calls(name_g))]),
+        &mut classes
+    )
+    .is_ok());
+
+    // Mutual recursion, neither annotated: the hint, naming the first member.
+    let mut classes = Env::new(None);
+    assert_eq!(
+        check(
+            &program(vec![
+                def(name_even, None, calls(name_odd)),
+                def(name_odd, None, calls(name_even)),
+            ]),
+            &mut classes
+        ),
+        Err(Error::RecursiveMemberNeedsAnnotation {
+            service: name_s,
+            member: name_even
+        })
+    );
+
+    // Mutual recursion, one annotated: checks.
+    let mut classes = Env::new(None);
+    assert!(check(
+        &program(vec![
+            def(name_even, Some(int_to_int()), calls(name_odd)),
+            def(name_odd, None, calls(name_even)),
+        ]),
+        &mut classes
+    )
+    .is_ok());
+}
+
 /// Verify member access across different services
 #[test]
 fn test_cross_service_member_access() {

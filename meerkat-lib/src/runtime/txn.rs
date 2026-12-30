@@ -262,10 +262,6 @@ impl CodeVersions {
             history,
         }
     }
-
-    pub(crate) fn latest(&self) -> u64 {
-        self.history.values().copied().max().unwrap_or(0)
-    }
 }
 
 impl<const N: usize> From<[(String, u64); N]> for CodeVersions {

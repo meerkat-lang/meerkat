@@ -398,3 +398,46 @@ async fn retained_history_does_not_preserve_dependencies_the_new_code_dropped() 
         }
     });
 }
+
+#[tokio::test]
+async fn remote_history_at_counter_limit_does_not_exhaust_local_patch_versions() {
+    use meerkat_lib::runtime::limits::MAX_NET_CLOCK_COUNTER;
+
+    let source = "service a { pub def g = 1; }
+                  service b { pub def f = a.g * 10; }
+                  service c { pub def z = 0; }";
+    let mut owner = TestNode::new(source).await;
+    let mut consumer = TestNode::new(source).await;
+    let mut remote = snapshot(&mut owner, "g");
+    remote
+        .versions
+        .history
+        .insert("a/other".into(), MAX_NET_CLOCK_COUNTER);
+    // handle_update performs the same receipt validation as a network Update.
+    deliver(&mut consumer, "g", &remote, 10);
+    let [b, f, c, z] = consumer.syms(["b", "f", "c", "z"]);
+    consumer.with(|m| {
+        assert_eq!(
+            m.services[&b].vars[&f].code_versions.history.get("a/other"),
+            Some(&MAX_NET_CLOCK_COUNTER),
+            "the boundary must accept and retain this in-bounds remote history"
+        );
+    });
+
+    // Replacing f carries the received history into its installed declaration.
+    patch(&mut consumer, "update b { pub def f = 11; }").await;
+    // This used to fail with 'clock counter exceeds', even in another service.
+    patch(&mut consumer, "update c { pub def z = 1; }").await;
+    patch(&mut consumer, "update b { pub def f = 12; }").await;
+    consumer.with(|m| {
+        let f_versions = &m.services[&b].code_versions[&f];
+        assert_eq!(f_versions.reads.get("b/f"), Some(&3));
+        assert_eq!(
+            f_versions.history.get("a/other"),
+            Some(&MAX_NET_CLOCK_COUNTER)
+        );
+        assert_eq!(m.services[&c].code_versions[&z].reads.get("c/z"), Some(&2));
+        assert_eq!(m.services[&b].vars[&f].value, Value::Int { val: 12 });
+        assert_eq!(m.services[&c].vars[&z].value, Value::Int { val: 1 });
+    });
+}

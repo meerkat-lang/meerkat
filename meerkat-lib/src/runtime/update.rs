@@ -484,11 +484,23 @@ impl Transaction {
         // Every declaration installed by this local commit belongs to the
         // same patch. Its values carry the patch's complete version selection,
         // so downstream joins cannot observe only half of a multi-member edit.
+        // Only locally installed declarations allocate generations. Histories
+        // also contain peer counters, which must not advance this node's clock:
+        // an accepted remote counter at the wire limit would exhaust all later
+        // local patches if it participated in this maximum.
         let generation = manager
             .services
             .values()
-            .flat_map(|service| service.code_versions.values())
-            .map(crate::runtime::txn::CodeVersions::latest)
+            .filter_map(|service| {
+                service
+                    .code_versions
+                    .iter()
+                    .filter_map(|(member, versions)| {
+                        let name = format!("{}/{}", service.id.0, manager.interner.get(*member));
+                        versions.reads.get(&name).copied()
+                    })
+                    .max()
+            })
             .max()
             .unwrap_or(0)
             .checked_add(1)

@@ -24,7 +24,10 @@ patch's `h` as a lower bound, without claiming that `g`'s code depends on `h`.
 Missing `reads` entries mean no dependency, not an implicit version zero.
 
 Each successful local patch assigns a fresh increasing version to its
-redeclared members. The new patch's history includes the histories of the
+redeclared members: one plus the maximum of locally installed declarations'
+own `reads` generations. Received histories do not allocate local generations;
+a remote counter at the accepted wire limit cannot exhaust local patches.
+The new patch's history includes the histories of the
 values and installed declarations it replaces, plus those its initializers read.
 Installed declarations can be newer than cached values after evaluation fails.
 This prevents a second
@@ -76,7 +79,8 @@ separate client statements, function replacement, and type-preserving def-to-var
 replacement. A two-node TCP test checks lookup replies, action replies and
 commit history using the CLI's canonical service identities. Additional cases
 cover already-queued stale values, repairs after failed recomputation, and
-dropped dependencies. Deterministic
+dropped dependencies, and local patches after receiving a remote history at
+the counter limit. Deterministic
 delivery tests encode values and clocks with the
 owner's interner and decode them at the consumer, with controlled delivery
 order rather than sleeps.

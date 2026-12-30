@@ -3,6 +3,8 @@
 - `docs/design/`: designs, with their decisions and open questions.
 - `docs/plan/`: implementation plans, split into slices that are each a
   reviewable PR. `docs/plan/roadmap.md` states the first paper's claims.
+  Mark a slice done only after its Verification steps have run, and note any
+  that didn't.
 - `docs/internals/`: how the implementation works, such as the static checks
   (`statics.md`) and live updates.
 - `docs/meerkat-semantics.pdf`: the draft formal semantics. It is a copy of
@@ -21,8 +23,8 @@ checks. Pass the file with `-f`; a bare file argument is a usage error. See
 
 CI (`.github/workflows/ci.yml`) and the pre-commit hooks cover the same Rust checks: formatting, `cargo clippy` and the wasm32 `cargo check` with `-D warnings`, and `cargo test --workspace`. CI checks formatting with `cargo fmt --all -- --check`; the pre-commit hook runs `cargo fmt --all --` and may rewrite files. CI also runs a `meerkat -- --help` smoke test; see both config files for exact flags.
 
-Both also run the `typos` spell checker over every file, identifiers in code
-included. Rename a flagged word; for a genuine false positive, add it under
+CI runs the `typos` spell checker over every file, and the hook over every
+staged file, identifiers in code included. Rename a flagged word; for a genuine false positive, add it under
 `[default.extend-words]` in a `_typos.toml`.
 
 A full regression run also includes `python3 scripts/test_mkn.py`, the
@@ -80,12 +82,18 @@ their issue closes.
 
 ## Design
 
+Before changing semantics or a distributed protocol, read its design and plan;
+they describe intended behavior, which the code may not implement yet.
+
 For transactions, commit, replication and other distributed mechanisms, start
 from the standard design in the literature (for example two-phase commit with
 presumed abort) and name it. Depart from it only with a stated reason, and cite
 the system or paper a variant comes from.
 
-## Reviews and AI-written text
+## Issues, reviews and AI-written text
+
+Before filing an issue, search open PRs as well as issues. When a PR fixes part
+of an umbrella issue, name the item it resolves.
 
 When drafting a PR review for a maintainer to edit and post, end it with this
 line:

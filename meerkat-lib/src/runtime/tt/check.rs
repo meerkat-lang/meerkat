@@ -906,14 +906,10 @@ impl<'a, 'b> Context<'a, 'b> {
     /// Returns:
     ///     Result<(), Error>: Ok on success
     fn check_test(&mut self, service_name: Symbol, stmts: &[ActionStmt]) -> Result<(), Error> {
+        // Members are not bound here: `current_service` finds them. In the
+        // operand of `@service do` no service is current, so a bare name there
+        // must be a local
         let mut test_env = Env::new(None);
-        if let Some(st) = self.local_services.find(service_name) {
-            for name in st.field_order() {
-                if let Some(ty) = st.fields().find(*name) {
-                    test_env.bind(*name, ty.clone());
-                }
-            }
-        }
 
         let prev_service = self.current_service;
         self.current_service = Some(service_name);
@@ -954,6 +950,14 @@ impl<'a, 'b> Context<'a, 'b> {
                 self.infer(expr, env, 1)?;
                 Ok(())
             }
+            ActionStmt::DoAt { expr, .. } => {
+                // Inside the operand a bare name is a local. A member of a
+                // service is written with its service, `a.x`
+                let service = self.current_service.take();
+                let ty = self.infer(expr, env, 1);
+                self.current_service = service;
+                ty.map(|_| ())
+            }
             ActionStmt::Do(expr) => {
                 self.infer(expr, env, 1)?;
                 Ok(())
@@ -964,10 +968,10 @@ impl<'a, 'b> Context<'a, 'b> {
             }
             ActionStmt::Assign { name, expr } => {
                 // An assignment always writes the service's member, even one
-                // a local shadows (a test block binds members as locals), so
-                // it is checked against the member, not against locals. A
-                // def's value comes from its expression (#293), and a local,
-                // such as one bound by `let`, can't be assigned at all
+                // a local shadows, so it is checked against the member, not
+                // against locals. A def's value comes from its expression
+                // (#293), and a local, such as one bound by `let`, can't be
+                // assigned at all
                 let Some(svc) = self.current_service else {
                     return Err(Error::UnboundVariable(*name));
                 };

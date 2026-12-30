@@ -48,6 +48,10 @@ pub enum NetActionStmt {
     },
     Expr(NetExpr),
     Do(NetExpr),
+    DoAt {
+        service: String,
+        expr: NetExpr,
+    },
     /// An `assert` statement to check invariants
     ///
     /// The `String` parameter captures the exact raw source

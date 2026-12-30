@@ -48,6 +48,7 @@ impl ManagerHandle {
         tid: Option<&TxnId>,
         frames: &mut Vec<Computing>,
     ) -> Result<ReadEntry, EvalError> {
+        let service = self.with(|m| m.read_target(service, !frames.is_empty()))?;
         let entry = match self.locking(|m| m.begin_read(member, service, tid)).await? {
             Read::Done(entry) => entry,
             Read::Compute(code) => {

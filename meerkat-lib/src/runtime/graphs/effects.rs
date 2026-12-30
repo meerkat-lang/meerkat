@@ -37,8 +37,10 @@ use super::free_var::free_var;
 use super::{cyclic_members, ServiceGraphs};
 use crate::ast::{Decl, Expr, Stmt, Value};
 use crate::runtime::interner::{Interner, Symbol};
+use crate::runtime::interpreter::evaluator::capture_env;
 use crate::runtime::limits::{MAX_ANALYSIS_DEPTH, MAX_ANALYSIS_ROUNDS};
 use crate::runtime::tt::Param;
+use crate::runtime::Manager;
 use petgraph::graphmap::DiGraphMap;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -122,6 +124,9 @@ pub(crate) struct Effects<'a> {
     /// version they hold), the values local members hold, and the functions
     /// a write would store
     published: HashMap<Member, Vec<&'a Value>>,
+    /// The node whose functions `published` are, for the names of the services
+    /// they name by identity
+    pub(crate) node: Option<&'a Manager>,
     /// Each lambda met, at the index that is its `Function`. Lambdas are the
     /// same function when they are the same code with the same captured locals
     lambdas: Vec<Lambda<'a>>,
@@ -357,12 +362,7 @@ impl<'a> Effects<'a> {
                 // As in `eval`, a closure captures the locals free in its
                 // body, even one named like a member (#86)
                 let bound = params.iter().map(|param| param.name).collect();
-                let free = free_var(body, &bound);
-                let env = locals
-                    .iter()
-                    .filter(|(local, _)| free.contains(local))
-                    .cloned()
-                    .collect();
+                let env = capture_env(locals, &free_var(body, &bound));
                 BTreeSet::from([self.function(Lambda {
                     service,
                     params,
@@ -396,6 +396,11 @@ impl<'a> Effects<'a> {
         })
     }
 
+    /// The name here of a service that code names by identity
+    fn scope_name(&self, service: Symbol) -> Symbol {
+        self.node.map_or(service, |node| node.scope_name(service))
+    }
+
     fn literal(&mut self, val: &'a Value) -> Result<Functions, DepthLimit> {
         match val {
             Value::Closure {
@@ -405,6 +410,7 @@ impl<'a> Effects<'a> {
                 service_name,
                 ..
             } => {
+                let service = self.scope_name(*service_name);
                 self.descend()?;
                 let result = env
                     .iter()
@@ -412,7 +418,7 @@ impl<'a> Effects<'a> {
                     .collect::<Result<_, _>>()
                     .map(|env| {
                         BTreeSet::from([self.function(Lambda {
-                            service: *service_name,
+                            service,
                             params,
                             body,
                             env,
@@ -524,6 +530,7 @@ impl<'a> Effects<'a> {
 
     /// Record a read of `member`, and return the functions it may hold
     fn read(&mut self, member: Member, reads: &mut Reads) -> Result<Functions, DepthLimit> {
+        let member = (self.scope_name(member.0), member.1);
         reads.direct.insert(member);
         let decl = self.decl(member);
         if let Some(functions) = self.values.get(&member) {
@@ -838,5 +845,29 @@ mod tests {
         let [m, f, r] = ["m", "f", "r"].map(|n| interner.insert(n));
         assert!(graphs.reactive_graph.contains_edge(f, r));
         assert!(!graphs.reactive_graph.contains_edge(m, r));
+    }
+
+    /// A parameter that a later one of its name hides is not captured, as in
+    /// `eval`, so a function wrapped twice still shows what it reads
+    #[test]
+    fn a_hidden_parameter_hides_no_read() {
+        let mut interner = Interner::new();
+        let mut program = parse_string(
+            "service s {
+                var y = 1;
+                def base = fn (n: int) => n + y;
+                def wrap = fn (h: int, h: int -> int) => fn (n: int) => h(n);
+                pub def r = wrap(1, wrap(1, base))(0);
+            }",
+            &mut interner,
+        )
+        .unwrap();
+        resolve(&mut program).unwrap();
+        let Stmt::Service { name, decls } = &program[0] else {
+            panic!("service");
+        };
+        let graphs = Effects::new(&program, HashMap::new()).graphs(*name, decls);
+        let [y, r] = ["y", "r"].map(|n| interner.insert(n));
+        assert!(graphs.reactive_graph.contains_edge(y, r));
     }
 }

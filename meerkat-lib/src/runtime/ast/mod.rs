@@ -37,6 +37,11 @@ pub enum ActionStmt {
     },
     Expr(Expr),
     Do(Expr),
+    /// `@service do expr`: `do expr` runs as an action whose home is `service`
+    DoAt {
+        service: Symbol,
+        expr: Expr,
+    },
     /// An `assert` statement to check invariants
     ///
     /// The `String` parameter captures the exact raw source
@@ -160,6 +165,24 @@ impl Value {
             Value::Html(html) => html.handlers().iter().all(|(_, v)| v.is_resolved()),
             Value::Int { .. } | Value::Bool { .. } | Value::String { .. } | Value::Range { .. } => {
                 true
+            }
+        }
+    }
+
+    /// Whether the code the value holds, in closures it is or contains, assigns
+    /// or inserts (`Expr::contains_write`)
+    pub fn contains_write(&self) -> bool {
+        let captured = |env: &[(Symbol, Value)]| env.iter().any(|(_, v)| v.contains_write());
+        match self {
+            Value::Closure { body, env, .. } => body.contains_write() || captured(env),
+            Value::ActionClosure { stmts, env, .. } => {
+                stmts.iter().any(ActionStmt::contains_write) || captured(env)
+            }
+            Value::List { vals } => vals.iter().any(Value::contains_write),
+            Value::Record { fields } => captured(fields),
+            Value::Html(html) => html.handlers().iter().any(|(_, v)| v.contains_write()),
+            Value::Int { .. } | Value::Bool { .. } | Value::String { .. } | Value::Range { .. } => {
+                false
             }
         }
     }
@@ -300,6 +323,21 @@ impl Expr {
         }
     }
 
+    /// The error for a write inside the operand of `@service do`
+    pub const LOCATED_WRITE_ERROR: &'static str =
+        "an assignment or insert cannot appear inside the operand of `@service do`";
+
+    /// Whether the expression contains an assignment or an `insert`, at any
+    /// depth: in an action literal, a function body, a loop body or the
+    /// closures of its literals
+    pub fn contains_write(&self) -> bool {
+        match self {
+            Expr::Literal { val } => val.contains_write(),
+            Expr::Action(stmts) => stmts.iter().any(ActionStmt::contains_write),
+            _ => self.children().into_iter().any(Expr::contains_write),
+        }
+    }
+
     /// Whether name resolution has rewritten every `x.f` in it, including in
     /// the closures of its literals: no `MemberAccess` is left
     pub fn is_resolved(&self) -> bool {
@@ -319,12 +357,29 @@ impl ActionStmt {
             ActionStmt::Let { expr, .. }
             | ActionStmt::Expr(expr)
             | ActionStmt::Do(expr)
+            | ActionStmt::DoAt { expr, .. }
             | ActionStmt::Assert(expr, _)
             | ActionStmt::Assign { expr, .. }
             | ActionStmt::Insert { row: expr, .. } => vec![expr],
             ActionStmt::For { iterable, body, .. } => std::iter::once(iterable)
                 .chain(body.iter().flat_map(ActionStmt::exprs))
                 .collect(),
+        }
+    }
+
+    /// Whether the statement is an assignment or an `insert`, or contains one
+    /// (`Expr::contains_write`)
+    pub fn contains_write(&self) -> bool {
+        match self {
+            ActionStmt::Assign { .. } | ActionStmt::Insert { .. } => true,
+            ActionStmt::Let { expr, .. }
+            | ActionStmt::Expr(expr)
+            | ActionStmt::Do(expr)
+            | ActionStmt::DoAt { expr, .. }
+            | ActionStmt::Assert(expr, _) => expr.contains_write(),
+            ActionStmt::For { iterable, body, .. } => {
+                iterable.contains_write() || body.iter().any(ActionStmt::contains_write)
+            }
         }
     }
 }
@@ -722,6 +777,7 @@ impl Display for ActionStmt {
             }
             ActionStmt::Expr(expr) => write!(f, "{}", expr),
             ActionStmt::Do(expr) => write!(f, "do {}", expr),
+            ActionStmt::DoAt { service, expr } => write!(f, "@{:?} do {}", service, expr),
             ActionStmt::Assert(expr, _) => write!(f, "assert {}", expr),
             ActionStmt::Assign { name, expr } => write!(f, "{:?} = {}", name, expr),
             ActionStmt::Insert { row, table_name } => {

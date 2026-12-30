@@ -472,7 +472,7 @@ fn annotated_member_with_mismatched_body_is_rejected_in_mutual_recursion() {
     let input = "
         service s {
             def even = fn (n: int) => if n == 0 then true else odd(n - 1);
-            def odd: (int) -> int = fn (n: int) => if n == 0 then false else even(n - 1);
+            def odd: (int) -> bool = fn (n: int) => if n == 0 then 0 else even(n - 1);
         }
     ";
     assert!(check_program(input).is_err());

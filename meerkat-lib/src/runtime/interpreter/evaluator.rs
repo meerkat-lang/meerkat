@@ -117,20 +117,24 @@ impl EvalState<'_> {
 
     async fn lookup(&mut self, input: (Symbol, Symbol)) -> Result<Value, EvalError> {
         match &mut self.source {
+            // A def's inputs go by the names their services have here
             EvalSource::Snapshot {
                 manager,
                 policy: Snapshot::Inputs(inputs),
-            } => inputs.get(&input).cloned().ok_or_else(|| {
-                EvalError::InputNotReady(format!(
-                    "{}.{}",
-                    manager.interner.get(input.0),
-                    manager.interner.get(input.1)
-                ))
-            }),
+            } => {
+                let input = (manager.scope_name(input.0), input.1);
+                inputs.get(&input).cloned().ok_or_else(|| {
+                    EvalError::InputNotReady(format!(
+                        "{}.{}",
+                        manager.interner.get(input.0),
+                        manager.interner.get(input.1)
+                    ))
+                })
+            }
             EvalSource::Snapshot {
                 manager,
                 policy: Snapshot::Local,
-            } => manager.lookup_stored(input.0, input.1),
+            } => manager.lookup_stored(manager.scope_name(input.0), input.1),
             EvalSource::Txn {
                 handle,
                 tid,
@@ -204,12 +208,21 @@ pub(crate) fn eval_now(
 
 /// The bindings of `env` a closure over `free_vars` captures: every local it
 /// names, lexically, including one named like a member of its service (#86).
+/// Only the latest binding of a name is visible: a value it hides stays here.
 /// A free name with no local binding is a member, read when the closure runs
-fn capture_env(env: &[(Symbol, Value)], free_vars: &HashSet<Symbol>) -> Vec<(Symbol, Value)> {
-    env.iter()
-        .filter(|(name, _)| free_vars.contains(name))
+pub(crate) fn capture_env<T: Clone>(
+    env: &[(Symbol, T)],
+    free_vars: &HashSet<Symbol>,
+) -> Vec<(Symbol, T)> {
+    let mut retained = HashSet::new();
+    let mut captured: Vec<_> = env
+        .iter()
+        .rev()
+        .filter(|(name, _)| free_vars.contains(name) && retained.insert(*name))
         .cloned()
-        .collect()
+        .collect();
+    captured.reverse();
+    captured
 }
 
 // async_recursion adds a bare #[must_use] to a fn that returns a boxed Future.
@@ -405,13 +418,28 @@ async fn eval_inner(
             let action_expr = Expr::Action(stmts.clone());
             let free_vars = free_var(&action_expr, &HashSet::new());
             let service = state.service_name;
+            let mut captured = capture_env(env, &free_vars);
+            // Code that names its service by identity may run on another node
+            // than the action's home, so the functions the action captured here
+            // are named before it leaves. A def recomputed outside a
+            // transaction names none (#376)
+            if let EvalSource::Txn { handle, .. } = &mut state.source {
+                handle.with(|manager| {
+                    if manager.is_identity(service) {
+                        for (_, value) in &mut captured {
+                            manager.name_services_in_value(value, service)?;
+                        }
+                    }
+                    Ok::<_, EvalError>(())
+                })?;
+            }
             // Stamp the action with its owning service's identity (which
             // embeds this node's address), so it stays executable wherever
             // the `closure` travels
             let service_net_id = state.inspect(|manager| manager.service_net_id_for_name(service));
             Ok(Value::ActionClosure {
                 stmts: stmts.clone(),
-                env: capture_env(env, &free_vars),
+                env: captured,
                 service_net_id,
             })
         }
@@ -1496,5 +1524,14 @@ mod tests {
                 "Map body reading missing member",
             );
         });
+    }
+
+    #[test]
+    fn a_closure_captures_the_visible_bindings_in_order() {
+        let mut interner = Interner::new();
+        let [a, b, c] = ["a", "b", "c"].map(|name| interner.insert(name));
+        let env = [(b, 1), (a, 2), (c, 3), (b, 4), (c, 5)];
+        let captured = capture_env(&env, &HashSet::from([a, b]));
+        assert_eq!(captured, [(a, 2), (b, 4)]);
     }
 }

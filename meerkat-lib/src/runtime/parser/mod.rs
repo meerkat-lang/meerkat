@@ -39,7 +39,9 @@ fn build_validated_lex_stream(src: &str) -> Result<Vec<(usize, lex::Token<'_>, u
     let mut lex_stream = Vec::new();
     for (t, span) in lex::Token::lexer(src).spanned() {
         match t {
-            lex::Token::Ident(name) if name.len() > MAX_IDENTIFIER_LENGTH => {
+            lex::Token::Ident(name) | lex::Token::AtIdent(name)
+                if name.len() > MAX_IDENTIFIER_LENGTH =>
+            {
                 return Err(format!(
                     "Parse error: identifier exceeds maximum length of {} characters",
                     MAX_IDENTIFIER_LENGTH
@@ -101,7 +103,9 @@ pub fn parse_repl(input: &str, interner: &mut Interner) -> ReplParseResult {
     let mut lex_stream = Vec::new();
     for (t, span) in lex::Token::lexer(input).spanned() {
         match t {
-            lex::Token::Ident(name) if name.len() > MAX_IDENTIFIER_LENGTH => {
+            lex::Token::Ident(name) | lex::Token::AtIdent(name)
+                if name.len() > MAX_IDENTIFIER_LENGTH =>
+            {
                 return ReplParseResult::Error(format!(
                     "Parse error: identifier exceeds maximum length of {} characters",
                     MAX_IDENTIFIER_LENGTH
@@ -307,12 +311,17 @@ mod tests {
     fn test_parse_oversized_identifier() {
         let mut interner = Interner::new();
         let long_ident = "a".repeat(MAX_IDENTIFIER_LENGTH + 1);
-        let input = format!("let {} = 42;", long_ident);
-        let res = parse_string(&input, &mut interner);
-        assert!(res.is_err());
-        assert!(res
-            .unwrap_err()
-            .contains("identifier exceeds maximum length"));
+        for input in [
+            format!("let {} = 42;", long_ident),
+            format!("@{} do act;", long_ident),
+        ] {
+            let error = parse_string(&input, &mut interner).unwrap_err();
+            assert!(error.contains("identifier exceeds maximum length"));
+            let ReplParseResult::Error(error) = parse_repl(&input, &mut interner) else {
+                panic!("the REPL accepts {input}");
+            };
+            assert!(error.contains("identifier exceeds maximum length"));
+        }
     }
 
     /// Verify that parsing a string literal exceeding the limit

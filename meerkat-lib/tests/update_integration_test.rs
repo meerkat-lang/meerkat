@@ -116,6 +116,30 @@ async fn serialized_record_and_call_updates_preserve_their_results() {
     }
 }
 
+/// A function or action body reads a field of a member declared after it, in
+/// a service and in an update
+#[tokio::test]
+async fn deferred_bodies_read_fields_of_later_members() {
+    let members = "pub def f = fn () => r.a; pub def go = action { x = r.a; }; var r = {a: 1};";
+    let mut declared = TestNode::new(&format!("service s {{ var x = 0; {members} }}")).await;
+    let mut updated = TestNode::new("service s { var x = 0; }").await;
+    update_service_code(&mut updated, &format!("update s {{ {members} }}"))
+        .await
+        .unwrap();
+
+    for node in [&mut declared, &mut updated] {
+        update_service_code(node, "update s { var result = f(); }")
+            .await
+            .unwrap();
+        let [s, x, result, go] = node.syms(["s", "x", "result", "go"]);
+        assert_eq!(node.stored_value(s, result), Value::Int { val: 1 });
+
+        let run = ActionStmt::Do(Expr::Variable { name: go });
+        node.execute_action(s, &[run]).await.unwrap();
+        assert_eq!(node.stored_value(s, x), Value::Int { val: 1 });
+    }
+}
+
 /// Verify Step 1: Malformed update syntax is rejected during parsing
 ///
 /// Ensures syntax validation fails early before `Transaction` creation

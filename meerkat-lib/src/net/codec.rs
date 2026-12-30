@@ -19,6 +19,7 @@ use crate::runtime::limits::{
 };
 use crate::runtime::tt::{Param, ServiceType, TupleType, Type};
 use crate::runtime::txn::{Sources, VClock};
+use libp2p::Multiaddr;
 use std::collections::HashMap;
 use std::io::Read;
 
@@ -47,6 +48,21 @@ fn validate_identifier(s: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A service is named by an identifier or, in code that has left its node,
+/// by its full identity: a network address that ends in the service's name
+fn validate_service_ref(s: &str) -> Result<()> {
+    let is_address = |address: &str| {
+        s.len() <= MAX_NET_REQUEST_STRING_LENGTH
+            && address
+                .parse::<Multiaddr>()
+                .is_ok_and(|address| !address.is_empty())
+    };
+    match s.rsplit_once('/') {
+        Some((address, name)) if is_address(address) => validate_identifier(name),
+        _ => validate_identifier(s),
+    }
 }
 
 fn validate_string_literal(s: &str) -> Result<()> {
@@ -144,7 +160,7 @@ pub fn decode_update_service_request(
 /// Raises:
 ///     Error::LimitExceeded: If any identifier is invalid or exceeds max length
 pub fn validate_lookup_request(service: &str, member: &str) -> Result<()> {
-    validate_identifier(service)?;
+    validate_service_ref(service)?;
     validate_identifier(member)?;
     Ok(())
 }
@@ -154,14 +170,20 @@ pub fn validate_lookup_request(service: &str, member: &str) -> Result<()> {
 ///
 /// Args:
 ///     service (&str): Service identifier
+///     env (&[(String, NetValue)]): The action's variables. Only their names
+///         are checked here, `decode_value` checks the values
 ///
 /// Returns:
 ///     Result<()>: Ok if valid, or an error if invalid
 ///
 /// Raises:
-///     Error::LimitExceeded: If identifier is invalid or exceeds max length
-pub fn validate_action_request(service: &str) -> Result<()> {
-    validate_identifier(service)
+///     Error::LimitExceeded: If any identifier is invalid or exceeds max length
+pub fn validate_action_request(service: &str, env: &[(String, NetValue)]) -> Result<()> {
+    validate_identifier(service)?;
+    for (name, _) in env {
+        validate_identifier(name)?;
+    }
+    Ok(())
 }
 
 /// Validate identifier fields of a `LockRequest` message arriving over
@@ -787,7 +809,7 @@ pub fn encode_value(val: &Value, interner: &Interner) -> Result<NetValue> {
                 encoded_env.push((k_str.to_string(), encode_value(v, interner)?));
             }
             let service_str = interner.get(*service_name);
-            validate_identifier(service_str)?;
+            validate_service_ref(service_str)?;
             let encoded_return_ty = return_ty.as_ref().map(encode_type).transpose()?;
             Ok(NetValue::Closure {
                 params: encoded_params,
@@ -908,8 +930,8 @@ pub fn decode_value(val: NetValue, interner: &mut Interner) -> Result<Value> {
                 validate_identifier(&k)?;
                 decoded_env.push((interner.insert(&k), decode_value(v, interner)?));
             }
-            validate_identifier(&service_name)?;
-            let decoded_service = interner.insert(&service_name);
+            validate_service_ref(&service_name)?;
+            let decoded_service = interner.insert_service(&service_name);
             let decoded_return_ty = return_ty.map(decode_type).transpose()?;
             Ok(Value::Closure {
                 params: decoded_params,
@@ -1071,7 +1093,7 @@ pub fn encode_expr(expr: &Expr, interner: &Interner) -> Result<NetExpr> {
         Expr::ServiceAccess { service, member } => {
             let service_str = interner.get(*service);
             let member_str = interner.get(*member);
-            validate_identifier(service_str)?;
+            validate_service_ref(service_str)?;
             validate_identifier(member_str)?;
             Ok(NetExpr::ServiceAccess {
                 service: service_str.to_string(),
@@ -1296,10 +1318,10 @@ pub fn decode_expr(expr: NetExpr, interner: &mut Interner) -> Result<Expr> {
             })
         }
         NetExpr::ServiceAccess { service, member } => {
-            validate_identifier(&service)?;
+            validate_service_ref(&service)?;
             validate_identifier(&member)?;
             Ok(Expr::ServiceAccess {
-                service: interner.insert(&service),
+                service: interner.insert_service(&service),
                 member: interner.insert(&member),
             })
         }
@@ -1329,6 +1351,14 @@ pub fn encode_action_stmt(stmt: &ActionStmt, interner: &Interner) -> Result<NetA
         }
         ActionStmt::Expr(expr) => Ok(NetActionStmt::Expr(encode_expr(expr, interner)?)),
         ActionStmt::Do(expr) => Ok(NetActionStmt::Do(encode_expr(expr, interner)?)),
+        ActionStmt::DoAt { service, expr } => {
+            let service_str = interner.get(*service);
+            validate_service_ref(service_str)?;
+            Ok(NetActionStmt::DoAt {
+                service: service_str.to_string(),
+                expr: encode_expr(expr, interner)?,
+            })
+        }
         ActionStmt::Assert(expr, text) => {
             validate_string_literal(text)?;
             Ok(NetActionStmt::Assert(
@@ -1394,6 +1424,17 @@ pub fn decode_action_stmt(stmt: NetActionStmt, interner: &mut Interner) -> Resul
         }
         NetActionStmt::Expr(expr) => Ok(ActionStmt::Expr(decode_expr(expr, interner)?)),
         NetActionStmt::Do(expr) => Ok(ActionStmt::Do(decode_expr(expr, interner)?)),
+        NetActionStmt::DoAt { service, expr } => {
+            validate_service_ref(&service)?;
+            let expr = decode_expr(expr, interner)?;
+            if expr.contains_write() {
+                return Err(Error::LimitExceeded(Expr::LOCATED_WRITE_ERROR.to_string()));
+            }
+            Ok(ActionStmt::DoAt {
+                service: interner.insert_service(&service),
+                expr,
+            })
+        }
         NetActionStmt::Assert(expr, text) => {
             validate_string_literal(&text)?;
             Ok(ActionStmt::Assert(decode_expr(expr, interner)?, text))
@@ -2761,11 +2802,16 @@ mod service_code_tests {
     /// Verify that validate_action_request accepts valid identifiers and rejects invalid ones
     #[test]
     fn test_validate_action_request() {
-        assert!(validate_action_request("valid_service").is_ok());
-        assert!(validate_action_request("invalid service").is_err());
+        assert!(validate_action_request("valid_service", &[]).is_ok());
+        assert!(validate_action_request("invalid service", &[]).is_err());
 
         let overlong_str = "a".repeat(MAX_IDENTIFIER_LENGTH + 1);
-        assert!(validate_action_request(&overlong_str).is_err());
+        assert!(validate_action_request(&overlong_str, &[]).is_err());
+
+        let env = |name: &str| [(name.to_string(), NetValue::Int { val: 1 })];
+        assert!(validate_action_request("valid_service", &env("valid_name")).is_ok());
+        assert!(validate_action_request("valid_service", &env("invalid name")).is_err());
+        assert!(validate_action_request("valid_service", &env(&overlong_str)).is_err());
     }
 
     /// Verify that validate_lock_request accepts valid lock groups and rejects invalid service or member identifiers
@@ -2842,5 +2888,120 @@ mod service_code_tests {
         let oversized_res =
             decode_update_service_request("MyService", &oversized_source, &mut interner);
         assert!(oversized_res.is_err());
+    }
+
+    #[test]
+    fn do_at_survives_the_wire_and_refuses_a_write() {
+        let mut interner = Interner::new();
+        let identity = format!("/p2p/{}/b", libp2p::PeerId::random());
+        let name = interner.insert("x");
+        let write = Expr::Action(vec![ActionStmt::Assign {
+            name,
+            expr: Expr::Variable { name },
+        }]);
+        for (service, expr, accepted) in [
+            ("b", Expr::Variable { name }, true),
+            (&identity, Expr::Variable { name }, true),
+            ("b", write, false),
+        ] {
+            let service = interner.insert_service(service);
+            let stmt = ActionStmt::DoAt { service, expr };
+            let encoded = encode_action_stmt(&stmt, &interner).unwrap();
+            let decoded = decode_action_stmt(encoded, &mut interner).ok();
+            assert_eq!(decoded, accepted.then_some(stmt));
+        }
+    }
+
+    /// A literal can hold an action: itself, or in a function, a list or a record
+    #[test]
+    fn do_at_refuses_a_write_inside_a_literal() {
+        let mut interner = Interner::new();
+        let [b, x] = ["b", "x"].map(|name| interner.insert(name));
+        let action = |stmt: &ActionStmt, env| Value::ActionClosure {
+            stmts: vec![stmt.clone()],
+            env,
+            service_net_id: crate::net::ServiceNetId::new("b"),
+        };
+        let function = |body, env| Value::Closure {
+            params: Vec::new(),
+            body: Box::new(body),
+            env,
+            service_name: b,
+            return_ty: None,
+        };
+        let var = || Expr::Variable { name: x };
+        let call = ActionStmt::Do(var());
+        let assign = ActionStmt::Assign {
+            name: x,
+            expr: var(),
+        };
+        let insert = ActionStmt::Insert {
+            row: var(),
+            table_name: x,
+        };
+        for (stmt, accepted) in [(&call, true), (&assign, false), (&insert, false)] {
+            let act = action(stmt, Vec::new());
+            let in_a_loop = ActionStmt::For {
+                var: x,
+                iterable: var(),
+                body: vec![stmt.clone()],
+            };
+            let nested = ActionStmt::Do(Expr::Action(vec![stmt.clone()]));
+            let over_a_literal = ActionStmt::For {
+                var: x,
+                iterable: Expr::Literal { val: act.clone() },
+                body: Vec::new(),
+            };
+            for val in [
+                act.clone(),
+                action(&in_a_loop, Vec::new()),
+                action(&nested, Vec::new()),
+                action(&over_a_literal, Vec::new()),
+                action(&call, vec![(x, act.clone())]),
+                function(Expr::Action(vec![stmt.clone()]), Vec::new()),
+                function(Expr::Literal { val: act.clone() }, Vec::new()),
+                function(var(), vec![(x, act.clone())]),
+                Value::List {
+                    vals: vec![act.clone()],
+                },
+                Value::Record {
+                    fields: vec![(x, act.clone())],
+                },
+            ] {
+                let expr = Expr::Literal { val };
+                let at = ActionStmt::DoAt {
+                    service: b,
+                    expr: expr.clone(),
+                };
+                // A plain `do` may call an action that writes
+                for (stmt, accepted) in [(at, accepted), (ActionStmt::Do(expr), true)] {
+                    let encoded = encode_action_stmt(&stmt, &interner).unwrap();
+                    let decoded = decode_action_stmt(encoded, &mut interner).ok();
+                    assert_eq!(decoded, accepted.then_some(stmt));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_service_is_referred_to_by_name_or_by_identity() {
+        let peer = libp2p::PeerId::random();
+        for (text, accepted) in [
+            ("b".to_string(), true),
+            (format!("/ip4/127.0.0.1/tcp/9000/p2p/{peer}/b"), true),
+            (String::new(), false),
+            ("/b".to_string(), false),
+            ("/ip4/127.0.0.1/p2p/nobody/b".to_string(), false),
+            (
+                format!("{}/b", "/ip4/127.0.0.1/tcp/9000".repeat(220)),
+                false,
+            ),
+        ] {
+            let (service, name) = (text.clone(), "x".to_string());
+            let expr = NetExpr::Variable { name };
+            let stmt = NetActionStmt::DoAt { service, expr };
+            let decoded = decode_action_stmt(stmt, &mut Interner::new());
+            assert_eq!(decoded.is_ok(), accepted, "{text}");
+        }
     }
 }

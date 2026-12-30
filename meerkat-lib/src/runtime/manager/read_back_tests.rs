@@ -76,7 +76,11 @@ async fn drain(node: &mut TestNode) {
     let request_id = Manager::next_request_id();
     let (mailbox, _wait) = mpsc::unbounded_channel();
     node.with(|m| {
-        let pending = Pending { tid: None, mailbox };
+        let pending = Pending {
+            tid: None,
+            mailbox,
+            msg_id: None,
+        };
         m.pending_replies.insert(request_id, pending)
     });
     node.inbox()
@@ -2804,8 +2808,11 @@ async fn runtime_maintenance_wakes_for_idle_held_update_deadline() {
     );
     node.with(|m| {
         assert!(m.admitted_updates.is_empty());
-        // Keepalives came at 5s and 10s, each on time
-        assert_eq!(m.keepalive_due, start + 3 * KEEPALIVE_INTERVAL);
+        // Keepalives came at each whole interval up to the deadline, each on
+        // time
+        let sent = Duration::from_secs(12).as_nanos() / KEEPALIVE_INTERVAL.as_nanos();
+        let sent = u32::try_from(sent).unwrap();
+        assert_eq!(m.keepalive_due, start + (sent + 1) * KEEPALIVE_INTERVAL);
     });
 }
 
@@ -2886,7 +2893,7 @@ async fn answer_v_and_commit(
     answer_read(owner, (request_id, reply_to), "v", 2).await;
     let mut on_commit = Some(on_commit);
     loop {
-        match receive(owner).await {
+        match receive_reply(owner).await {
             MeerkatMessage::LookupRequest {
                 request_id,
                 member,
@@ -2944,7 +2951,7 @@ async fn update_applied_during_another_keeps_its_declarations() {
         };
         let request = update_b(9920, "service b { pub def w = y + 1; }", &owner_address);
         send(&mut owner, &address.0, request).await;
-        let reply = receive(&mut owner).await;
+        let reply = receive_reply(&mut owner).await;
         assert!(
             matches!(
                 reply,
@@ -3005,7 +3012,7 @@ async fn create_c_during_updates(
         let mut ask = async |owner: &mut NetworkActor| {
             for (id, update) in (9921..).zip(updates) {
                 send(owner, &address.0, update_b(id, update, owner_address)).await;
-                replies.push(receive(owner).await);
+                replies.push(receive_reply(owner).await);
             }
         };
         if at_commit {
@@ -3229,7 +3236,7 @@ async fn service_restored_after_a_failed_replacement_is_recomputed() {
         };
         let request = update_b(9923, "service b { var y = 5; }", &owner_address);
         send(&mut owner, &address.0, request).await;
-        let reply = receive(&mut owner).await;
+        let reply = receive_reply(&mut owner).await;
         assert!(
             matches!(
                 reply,
@@ -3246,7 +3253,7 @@ async fn service_restored_after_a_failed_replacement_is_recomputed() {
         };
         send(&mut owner, &reply_to, error).await;
         loop {
-            match receive(&mut owner).await {
+            match receive_reply(&mut owner).await {
                 MeerkatMessage::Abort {
                     request_id,
                     reply_to,
@@ -3310,7 +3317,7 @@ async fn updates_from_two_peers_under_one_request_id_are_admitted_apart() {
     queue.send(request("first", "f", &first_address)).unwrap();
     let refusal = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            reply = receive(&mut first) => reply,
+            reply = receive_reply(&mut first) => reply,
             _ = node.serve() => unreachable!(),
         }
     })
@@ -3390,7 +3397,7 @@ async fn runtime_maintenance_runs_during_rpc_wait() {
     node.with(|m| hold_update(m, 1, child_address.0.clone(), deadline));
     let id = Manager::next_request_id();
     let script = async {
-        let MeerkatMessage::LockRequest { request_id, .. } = receive(&mut child).await else {
+        let MeerkatMessage::LockRequest { request_id, .. } = receive_reply(&mut child).await else {
             panic!("nested request")
         };
         assert!(
@@ -3724,7 +3731,7 @@ async fn failed_nested_request_preserves_callback_acquisitions() {
         )
         .await;
         assert!(matches!(
-            receive(&mut peer).await,
+            receive_reply(&mut peer).await,
             MeerkatMessage::LockResponse {
                 request_id: 9900,
                 success: true,
@@ -4393,4 +4400,89 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
             VarLock::Unlocked
         ));
     });
+}
+
+/// A send failure for a request's message fails that request at once with
+/// the transport's error. One for another message, a request's or one no
+/// request awaits, leaves other requests waiting (#367)
+#[tokio::test]
+async fn send_failure_fails_only_the_request_it_carried() {
+    let (mut node, _) = test_node("s").await;
+    let carried = Manager::next_request_id();
+    let other = Manager::next_request_id();
+    let (carried_tx, mut carried_rx) = mpsc::unbounded_channel();
+    let (other_tx, mut other_rx) = mpsc::unbounded_channel();
+    node.with(|m| {
+        for (request_id, mailbox, msg_id) in [
+            (carried, carried_tx, u64::MAX),
+            (other, other_tx, u64::MAX - 1),
+        ] {
+            let pending = Pending {
+                tid: None,
+                mailbox,
+                msg_id: Some(MessageId(msg_id)),
+            };
+            m.pending_replies.insert(request_id, pending);
+        }
+    });
+    node.inbox()
+        .send(NetworkEvent::SendFailed {
+            msg_id: MessageId(u64::MAX - 2),
+            error: SendError::ConnectionLost("reset by peer".into()),
+        })
+        .unwrap();
+    drain(&mut node).await;
+    assert!(carried_rx.try_recv().is_err() && other_rx.try_recv().is_err());
+    node.with(|m| {
+        assert!(m.pending_replies.contains_key(&carried) && m.pending_replies.contains_key(&other))
+    });
+    node.inbox()
+        .send(NetworkEvent::SendFailed {
+            msg_id: MessageId(u64::MAX),
+            error: SendError::ConnectionLost("reset by peer".into()),
+        })
+        .unwrap();
+    settle(&mut node, |m| !m.pending_replies.contains_key(&carried)).await;
+    let error = carried_rx.try_recv().unwrap().unwrap_err();
+    assert!(
+        error.to_string().contains("Failed to send request")
+            && error.to_string().contains("reset by peer"),
+        "{error}"
+    );
+    assert!(other_rx.try_recv().is_err());
+    node.with(|m| assert!(m.pending_replies.contains_key(&other)));
+}
+
+/// Reading a member of a service whose node is gone fails as soon as the dial
+/// does, with the transport's error, and so does the abort that follows. Both
+/// used to wait out `REPLY_TIMEOUT` (#367)
+#[tokio::test]
+async fn unreachable_owner_fails_fast_with_the_transport_error() {
+    // A dialable address with nothing listening behind it any more
+    let (gone, address) = listening().await;
+    drop(gone);
+    let (mut node, _) = node_importing(
+        "service r { var x = 0; } service s { var y = 0; }",
+        "r",
+        &address,
+    )
+    .await;
+    let s = node.sym("s");
+    let read = parse_action(&mut node, "s", "y = r.x;");
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(REPLY_TIMEOUT, node.execute_action(s, &read))
+        .await
+        .expect("the read waited out REPLY_TIMEOUT")
+        .expect_err("the owner is unreachable");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        error.to_string().contains("Failed to send request")
+            && error.to_string().contains("Outgoing connection failed"),
+        "{error}"
+    );
+    node.with(|m| assert!(m.pending_replies.is_empty() && m.txns.is_empty()));
 }

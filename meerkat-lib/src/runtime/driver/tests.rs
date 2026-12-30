@@ -1276,16 +1276,9 @@ async fn shutdown_refuses_requests_still_waiting() {
     tokio::time::advance(REPLY_TIMEOUT).await;
     tokio::time::resume();
     run.await;
-    let reply = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let reply = receive(&mut originator).await;
-            if !matches!(reply, MeerkatMessage::WaitParked { .. }) {
-                break reply;
-            }
-        }
-    })
-    .await
-    .expect("the waiting request went unanswered");
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut originator))
+        .await
+        .expect("the waiting request went unanswered");
     assert!(matches!(
         reply,
         MeerkatMessage::LookupError { request_id: 77, .. }

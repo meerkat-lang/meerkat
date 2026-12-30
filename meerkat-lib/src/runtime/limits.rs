@@ -33,7 +33,21 @@ pub const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15
 
 /// How often a node sends `WaitParked` to the requesters it is holding, so
 /// their `REPLY_TIMEOUT` doesn't fire while they wait
-pub const KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+pub const KEEPALIVE_INTERVAL: std::time::Duration = keepalive_interval();
+
+/// Five seconds. This crate's own tests can be built with another interval, in
+/// milliseconds, by setting `MEERKAT_TEST_KEEPALIVE_MS`: with 1, a test that
+/// doesn't expect a keepalive before the reply it reads fails at once.
+const fn keepalive_interval() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(ms) = option_env!("MEERKAT_TEST_KEEPALIVE_MS") {
+        match u64::from_str_radix(ms, 10) {
+            Ok(ms) if ms > 0 => return std::time::Duration::from_millis(ms),
+            _ => panic!("MEERKAT_TEST_KEEPALIVE_MS must be a positive number of milliseconds"),
+        }
+    }
+    std::time::Duration::from_secs(5)
+}
 
 // A keepalive must reach a waiter well before its reply timeout, even if one
 // is late or lost

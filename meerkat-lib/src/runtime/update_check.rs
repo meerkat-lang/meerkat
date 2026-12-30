@@ -44,7 +44,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::runtime::ast::{Decl, Stmt};
+use crate::runtime::ast::{Decl, Expr, Stmt};
 use crate::runtime::graphs::effects::{self, Effects, Member};
 use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::{Interner, Symbol};
@@ -686,19 +686,26 @@ fn check_step(
         _ => tt::check::member_type(&view, &mut env, service, name),
     };
     typed.map_err(|e| {
-        // The changes that may explain the error: to what the step reads, or
-        // to a member of its service that its delayed code names
-        let named = free_var(val, &HashSet::new());
-        let relevant = changed
-            .iter()
-            .filter(|c| {
-                reads.contains_key(&c.member)
-                    || (c.member.0 == service && named.contains(&c.member.1))
-            })
-            .cloned()
-            .collect();
+        let relevant = explaining(changed, service, val, |m| reads.contains_key(m));
         step_error(StaticError::Types(e), relevant)
     })
+}
+
+/// The type changes that may explain a type error in `val`, code of
+/// `service`: those to a member the code reads eagerly, or to a member of
+/// its service that the code names, which includes its delayed code
+fn explaining(
+    changed: &[Changed],
+    service: Symbol,
+    val: &Expr,
+    reads: impl Fn(&Member) -> bool,
+) -> Vec<Changed> {
+    let named = free_var(val, &HashSet::new());
+    changed
+        .iter()
+        .filter(|c| reads(&c.member) || (c.member.0 == service && named.contains(&c.member.1)))
+        .cloned()
+        .collect()
 }
 
 /// Check the state an update leaves: every def well typed against the final
@@ -722,11 +729,7 @@ fn check_final(
                 let reads = Effects::new(program, HashMap::new())
                     .eager_reads(*name, val)
                     .unwrap_or_default();
-                let relevant = changed
-                    .iter()
-                    .filter(|c| reads.contains(&c.member))
-                    .cloned()
-                    .collect();
+                let relevant = explaining(changed, *name, val, |m| reads.contains(m));
                 return Err(update_error(Error::Final {
                     member: Some(member),
                     cause: Box::new(StaticError::Types(e)),
@@ -1222,6 +1225,22 @@ mod tests {
              update s { var x = \"a\"; var f = fn () => x + 1; }",
         );
         assert!(e.starts_with("update of service 's', step 'f': "), "{e}");
+        assert!(
+            e.ends_with("('s.x' changed type from int to string earlier in this update)."),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_type_change_note_covers_a_retained_defs_delayed_code() {
+        let e = rejected(
+            "service s { var x = 1; def f = fn () => x + 1; }
+             update s { var x = \"a\"; }",
+        );
+        assert!(
+            e.starts_with("after the update in def 'f' of service 's': "),
+            "{e}"
+        );
         assert!(
             e.ends_with("('s.x' changed type from int to string earlier in this update)."),
             "{e}"

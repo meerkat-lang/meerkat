@@ -623,6 +623,14 @@ pub struct Manager {
     /// #24: reply address for each remote listener, keyed by the listener's
     /// ServiceNetId, so the owner can route Updates back to it.
     pub listener_addrs: HashMap<ServiceNetId, String>,
+    /// When `Some`, every pair a def installs as it advances through a batch
+    /// of its inputs is appended, in order, as (service, def, value): what
+    /// propagation sends its listeners, and the values of batches a later
+    /// batch replaces before they are sent, so a test can check each one
+    /// without sampling. Direct initial installs during service creation and
+    /// direct var writes are not logged. Def recomputations triggered by code
+    /// updates are logged. `None`, the default, records nothing
+    pub def_installs: Option<Vec<(Symbol, Symbol, Value)>>,
     /// Installed declarations and imports, excluding executable program statements
     unified_ast: Vec<Stmt>,
     /// Global local services type environment
@@ -773,6 +781,7 @@ impl Manager {
             local: false,
             interner,
             listener_addrs: HashMap::new(),
+            def_installs: None,
             unified_ast: Vec::new(),
             served_base_dir: None,
         }
@@ -1900,6 +1909,9 @@ impl Manager {
             );
             return false;
         };
+        if let Some(installs) = &mut self.def_installs {
+            installs.push((svc, def, value.clone()));
+        }
         if let Some(state) = service.vars.get_mut(&def) {
             let differs =
                 state.value != value || state.vector_clock != clock || state.sources != sources;

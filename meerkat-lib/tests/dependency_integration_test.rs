@@ -359,6 +359,92 @@ fn test_hof_curried_partial_application_ok() {
     assert!(check_program(input).is_ok());
 }
 
+#[test]
+fn recursive_member_suggests_a_type_annotation() {
+    let input = "
+        service s {
+            def g = fn (n: int) => if n == 0 then 0 else g(n - 1);
+            def d = g(3);
+        }
+    ";
+    let err = check_program(input).unwrap_err();
+    assert!(err.contains("recursive member 'g' in service 's'"), "{err}");
+    assert!(err.contains("add a type annotation"), "{err}");
+    check_program(&input.replace("def g =", "def g: (int) -> int =")).unwrap();
+}
+
+#[test]
+fn mutual_recursion_needs_only_one_type_annotation() {
+    let input = "
+        service s {
+            def even = fn (n: int) => if n == 0 then true else odd(n - 1);
+            def odd = fn (n: int) => if n == 0 then false else even(n - 1);
+        }
+    ";
+    let err = check_program(input).unwrap_err();
+    assert!(err.contains("add a type annotation"), "{err}");
+    check_program(&input.replace("def even =", "def even: (int) -> bool =")).unwrap();
+}
+
+#[test]
+fn recursive_reference_in_a_checked_lambda_suggests_an_annotation() {
+    let input = "
+        service s {
+            var f = if true then (fn (n: int) => n) else (fn (n: int) => f(n));
+        }
+    ";
+    let err = check_program(input).unwrap_err();
+    assert!(err.contains("add a type annotation"), "{err}");
+}
+
+#[test]
+fn recursive_action_suggests_a_type_annotation() {
+    let input = "service s { def act = action { do act; }; }";
+    let err = check_program(input).unwrap_err();
+    assert!(err.contains("recursive member 'act'"), "{err}");
+    assert!(err.contains("add a type annotation"), "{err}");
+    check_program("service s { def act: unit = action { do act; }; }").unwrap();
+}
+
+#[test]
+fn applying_a_lambda_eagerly_keeps_the_cycle_diagnostic() {
+    for input in [
+        "service s { def a = (fn () => a + 1)(); }",
+        "service s { var a = (fn () => a + 1)(); }",
+        "service s { def f = fn () => a + 1; def a = f(); }",
+        "service s { def a = f(); def f = fn () => a + 1; }",
+    ] {
+        let err = check_program(input).unwrap_err();
+        assert!(err.contains("dependency cycle detected"), "{input}: {err}");
+    }
+}
+
+#[test]
+fn another_cycle_does_not_hide_a_recursive_functions_missing_type() {
+    let input = "
+        service s {
+            def g = fn (n: int) => if n == 0 then 0 else g(n - 1);
+            def a = b;
+            def b = a;
+        }
+    ";
+    let err = check_program(input).unwrap_err();
+    assert!(err.contains("add a type annotation"), "{err}");
+}
+
+#[test]
+fn eager_cycle_reached_from_a_lambda_is_still_a_cycle() {
+    let input = "
+        service s {
+            def f = fn () => a;
+            def a = b;
+            def b = a;
+        }
+    ";
+    let err = check_program(input).unwrap_err();
+    assert!(err.contains("dependency cycle detected"), "{err}");
+}
+
 /// Verify valid self-recursive function in closure thunk is allowed
 #[test]
 fn test_self_recursive_function_allowed() {

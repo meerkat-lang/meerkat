@@ -36,7 +36,21 @@ pub(crate) fn check_program(
     tt::check::check_unique_services(ast).map_err(StaticError::Types)?;
     nameres::resolve(ast).map_err(StaticError::Names)?;
     let mut types = Env::new(None);
-    tt::check(ast, &mut types).map_err(StaticError::Types)?;
+    tt::check(ast, &mut types).map_err(|err| {
+        use tt::check::Error::{RecursiveMemberNeedsAnnotation, RecursiveTypeInference};
+        // An initializer can call a lambda immediately, even through another
+        // member. An annotation would not fix a cycle of immediate reads.
+        StaticError::Types(match err {
+            RecursiveMemberNeedsAnnotation {
+                service,
+                member,
+                cycle,
+            } if !effects::reads_are_acyclic(ast, &cycle) => {
+                RecursiveTypeInference { service, member }
+            }
+            other => other,
+        })
+    })?;
     effects::check(ast).map_err(StaticError::Effects)?;
     Ok(types)
 }
@@ -60,6 +74,11 @@ impl StaticError {
                     interner.get(*member)
                 )
             }
+            StaticError::Types(tt::check::Error::RecursiveMemberNeedsAnnotation { service, member, .. }) => format!(
+                "type check error: cannot infer the type of recursive member '{}' in service '{}'. Please add a type annotation.",
+                interner.get(*member),
+                interner.get(*service)
+            ),
             StaticError::Types(tt::check::Error::UnboundVariable(s)) => {
                 format!(
                     "type check error: unbound variable: '{}'.",

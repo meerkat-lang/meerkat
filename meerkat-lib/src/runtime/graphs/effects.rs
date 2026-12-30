@@ -721,6 +721,27 @@ struct Declared {
     reads: Option<Reads>,
 }
 
+/// Can the members of this type inference cycle be initialized without
+/// reading each other cyclically? Include var initializers and ignore
+/// unrelated cycles. Incomplete analysis cannot justify annotation advice.
+pub(crate) fn reads_are_acyclic(program: &[Stmt], members: &[Member]) -> bool {
+    let mut effects = Effects::new(program, HashMap::new());
+    let mut graph = DiGraphMap::new();
+    for &member in members {
+        let Some(decl) = effects.decl(member) else {
+            return false;
+        };
+        let Some((_, reads, true)) = effects.member_reads(member.0, decl) else {
+            return false;
+        };
+        for input in reads.all() {
+            graph.add_edge(input, member, ());
+        }
+    }
+    let acyclic = cyclic_members(&graph).next().is_none();
+    acyclic
+}
+
 /// Check that `program` can be initialized in declaration order, that its
 /// direct dependency graph is acyclic, and that the analysis of each member
 /// stays within the depth limit, from one analysis of its declarations

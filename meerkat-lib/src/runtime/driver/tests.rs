@@ -405,7 +405,7 @@ async fn tcp_and_websocket_route_replies_while_a_lock_request_cascades() {
             )
             .await;
             loop {
-                match receive(&mut owner).await {
+                match receive_reply(&mut owner).await {
                     MeerkatMessage::LockResponse {
                         request_id,
                         success,
@@ -697,7 +697,7 @@ async fn commands_run_while_a_peer_lock_request_awaits_its_cascade() {
                 error: None,
             }))
             .unwrap();
-        receive(&mut owner).await
+        receive_reply(&mut owner).await
     };
     let granted = tokio::time::timeout(Duration::from_secs(5), runtime.serve_until(script))
         .await

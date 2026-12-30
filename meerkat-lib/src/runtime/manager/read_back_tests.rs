@@ -2798,8 +2798,11 @@ async fn runtime_maintenance_wakes_for_idle_held_update_deadline() {
     );
     node.with(|m| {
         assert!(m.admitted_updates.is_empty());
-        // Keepalives came at 5s and 10s, each on time
-        assert_eq!(m.keepalive_due, start + 3 * KEEPALIVE_INTERVAL);
+        // Keepalives came at each whole interval up to the deadline, each on
+        // time
+        let sent = Duration::from_secs(12).as_nanos() / KEEPALIVE_INTERVAL.as_nanos();
+        let sent = u32::try_from(sent).unwrap();
+        assert_eq!(m.keepalive_due, start + (sent + 1) * KEEPALIVE_INTERVAL);
     });
 }
 
@@ -2879,7 +2882,7 @@ async fn answer_v_and_commit(
     answer_read(owner, (request_id, reply_to), "v", 2).await;
     let mut on_commit = Some(on_commit);
     loop {
-        match receive(owner).await {
+        match receive_reply(owner).await {
             MeerkatMessage::LookupRequest {
                 request_id,
                 member,
@@ -2937,7 +2940,7 @@ async fn update_applied_during_another_keeps_its_declarations() {
         };
         let request = update_b(9920, "service b { pub def w = y + 1; }", &owner_address);
         send(&mut owner, &address.0, request).await;
-        let reply = receive(&mut owner).await;
+        let reply = receive_reply(&mut owner).await;
         assert!(
             matches!(
                 reply,
@@ -2998,7 +3001,7 @@ async fn create_c_during_updates(
         let mut ask = async |owner: &mut NetworkActor| {
             for (id, update) in (9921..).zip(updates) {
                 send(owner, &address.0, update_b(id, update, owner_address)).await;
-                replies.push(receive(owner).await);
+                replies.push(receive_reply(owner).await);
             }
         };
         if at_commit {
@@ -3222,7 +3225,7 @@ async fn service_restored_after_a_failed_replacement_is_recomputed() {
         };
         let request = update_b(9923, "service b { var y = 5; }", &owner_address);
         send(&mut owner, &address.0, request).await;
-        let reply = receive(&mut owner).await;
+        let reply = receive_reply(&mut owner).await;
         assert!(
             matches!(
                 reply,
@@ -3239,7 +3242,7 @@ async fn service_restored_after_a_failed_replacement_is_recomputed() {
         };
         send(&mut owner, &reply_to, error).await;
         loop {
-            match receive(&mut owner).await {
+            match receive_reply(&mut owner).await {
                 MeerkatMessage::Abort {
                     request_id,
                     reply_to,
@@ -3303,7 +3306,7 @@ async fn updates_from_two_peers_under_one_request_id_are_admitted_apart() {
     queue.send(request("first", "f", &first_address)).unwrap();
     let refusal = tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
-            reply = receive(&mut first) => reply,
+            reply = receive_reply(&mut first) => reply,
             _ = node.serve() => unreachable!(),
         }
     })
@@ -3383,7 +3386,7 @@ async fn runtime_maintenance_runs_during_rpc_wait() {
     node.with(|m| hold_update(m, 1, child_address.0.clone(), deadline));
     let id = Manager::next_request_id();
     let script = async {
-        let MeerkatMessage::LockRequest { request_id, .. } = receive(&mut child).await else {
+        let MeerkatMessage::LockRequest { request_id, .. } = receive_reply(&mut child).await else {
             panic!("nested request")
         };
         assert!(
@@ -3717,7 +3720,7 @@ async fn failed_nested_request_preserves_callback_acquisitions() {
         )
         .await;
         assert!(matches!(
-            receive(&mut peer).await,
+            receive_reply(&mut peer).await,
             MeerkatMessage::LockResponse {
                 request_id: 9900,
                 success: true,

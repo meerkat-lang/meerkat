@@ -42,6 +42,14 @@ pub enum Error {
         /// The name of the surrounding context (e.g. service name), if any
         context_name: Option<Symbol>,
     },
+    /// The receiver of a dotted access is not declared in scope. It could have
+    /// been meant as a service or as a record.
+    UnknownReceiver {
+        /// The unknown receiver symbol
+        name: Symbol,
+        /// The name of the surrounding context (e.g. service name), if any
+        context_name: Option<Symbol>,
+    },
     /// The AST nesting depth exceeded the limit
     DepthLimit,
     /// A value was referenced eagerly before being declared
@@ -66,6 +74,10 @@ impl fmt::Display for Error {
                     write!(f, "Unknown identifier '{:?}' (expected {})", name, expected)
                 }
             }
+            Error::UnknownReceiver { name, context_name } => match context_name {
+                Some(ctx) => write!(f, "Unknown identifier '{:?}' in context '{:?}'", name, ctx),
+                None => write!(f, "Unknown identifier '{:?}'", name),
+            },
             Error::DepthLimit => {
                 write!(f, "Depth limit exceeded")
             }
@@ -102,6 +114,14 @@ impl Error {
                     interner.get(*name),
                     expected
                 ),
+            },
+            Error::UnknownReceiver { name, context_name } => match context_name {
+                Some(ctx) => format!(
+                    "Unknown identifier '{}' in service '{}'",
+                    interner.get(*name),
+                    interner.get(*ctx)
+                ),
+                None => format!("Unknown identifier '{}'", interner.get(*name)),
             },
             Error::ForwardReference(name) => format!(
                 "Invalid forward reference to uninitialized value '{}'",
@@ -760,9 +780,8 @@ impl Resolver {
                     field: member,
                 })
             }
-            None => Err(Error::UnknownIdentifier {
+            None => Err(Error::UnknownReceiver {
                 name: receiver,
-                expected: ExpectedSort::Service,
                 context_name: self.current_context,
             }),
         }
@@ -1343,7 +1362,7 @@ mod tests {
                 assert_eq!(expected, ExpectedSort::Service);
                 assert_eq!(context_name, None);
             }
-            Error::DepthLimit | Error::ForwardReference(..) => {
+            Error::UnknownReceiver { .. } | Error::DepthLimit | Error::ForwardReference(..) => {
                 panic!("Expected UnknownIdentifier error");
             }
         }

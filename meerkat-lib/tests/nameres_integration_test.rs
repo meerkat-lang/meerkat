@@ -628,11 +628,38 @@ fn test_integration_member_access_unbound() {
     let s2 = interner.insert("s2");
     assert_eq!(
         res,
-        Err(Error::UnknownIdentifier {
+        Err(Error::UnknownReceiver {
             name: s2,
-            expected: ExpectedSort::Service,
             context_name: Some(s1),
         })
+    );
+}
+
+/// The message for an unknown receiver doesn't claim it had to be a service
+#[test]
+fn test_integration_unknown_receiver_message() {
+    let message = |input: &str| {
+        let mut interner = Interner::new();
+        let mut stmts = parse_string(input, &mut interner).unwrap();
+        resolve(&mut stmts).unwrap_err().message(&interner)
+    };
+
+    for body in ["missing.a", "fn () => missing.a"] {
+        assert_eq!(
+            message(&format!("service s {{ pub def f = {body}; }}")),
+            "Unknown identifier 'missing' in service 's'"
+        );
+    }
+    assert_eq!(message("watch missing.a;"), "Unknown identifier 'missing'");
+    // The receiver is known in these, so the member is what's missing.
+    assert_eq!(
+        message("service t { pub def a = 1; } service s { pub def f = t.b; }"),
+        "Unknown identifier 'b' (expected variable) in service 't'"
+    );
+    // An `update` names a service and nothing else.
+    assert_eq!(
+        message("update missing { def a = 1; }"),
+        "Unknown identifier 'missing' (expected service)"
     );
 }
 

@@ -23,6 +23,11 @@ checks. Pass the file with `-f`; a bare file argument is a usage error. See
 
 CI (`.github/workflows/ci.yml`) and the pre-commit hooks cover the same Rust checks: formatting, `cargo clippy` and the wasm32 `cargo check` with `-D warnings`, and `cargo test --workspace`. CI checks formatting with `cargo fmt --all -- --check`; the pre-commit hook runs `cargo fmt --all --` and may rewrite files. CI also runs a `meerkat -- --help` smoke test; see both config files for exact flags.
 
+CI runs the library tests a second time with `MEERKAT_TEST_KEEPALIVE_MS=1`, so
+keepalives arrive before the replies. A peer-side test skips them by reading
+replies with `receive_reply`. `MEERKAT_TEST_KEEPALIVE_MS=1 cargo test -p
+meerkat-lib --lib` runs the same check locally.
+
 CI runs the `typos` spell checker over every file, and the hook over every
 staged file, identifiers in code included. Rename a flagged word; for a genuine false positive, add it under
 `[default.extend-words]` in a `_typos.toml`.

@@ -61,6 +61,13 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace --all-features
 
+      # A keepalive can then arrive before any reply, so a peer-side test that
+      # reads the reply without skipping keepalives fails here (#439).
+      - name: Run library tests with a 1 ms keepalive interval
+        run: cargo test --locked -p meerkat-lib --all-features --lib
+        env:
+          MEERKAT_TEST_KEEPALIVE_MS: "1"
+
       - name: Smoke test CLI
         run: cargo run --locked -p meerkat -- --help
 

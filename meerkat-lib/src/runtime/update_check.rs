@@ -453,13 +453,19 @@ fn flatten(stmts: &[Stmt], into: &mut Vec<Stmt>) {
 /// action's statements name one, and they see every member of the update),
 /// so an unknown table is no availability error: the member isn't a table
 fn unavailable_name(error: nameres::Error, new_members: &HashMap<Member, usize>) -> StaticError {
-    if let nameres::Error::UnknownIdentifier {
-        name,
-        expected: ExpectedSort::Service | ExpectedSort::Variable,
-        context_name: Some(service),
-    } = &error
-    {
-        let read = (*service, *name);
+    let missing_member = match &error {
+        nameres::Error::UnknownIdentifier {
+            name,
+            expected: ExpectedSort::Service | ExpectedSort::Variable,
+            context_name: Some(service),
+        }
+        | nameres::Error::UnknownReceiver {
+            name,
+            context_name: Some(service),
+        } => Some((*service, *name)),
+        _ => None,
+    };
+    if let Some(read) = missing_member {
         if new_members.contains_key(&read) {
             return update_error(Error::Unavailable {
                 step: None,
@@ -827,6 +833,18 @@ mod tests {
         let e =
             rejected("service s { var x = 1; } update s { var result = added; var added = 2; }");
         assert_eq!(e, "update reads 's.added' before the step that declares it");
+    }
+
+    #[test]
+    fn a_step_may_not_read_a_field_of_a_member_a_later_step_adds() {
+        let e = rejected(
+            "service s { var x = 1; }
+             update s { var result = added.a; var added = {a: 2}; }",
+        );
+        assert_eq!(e, "update reads 's.added' before the step that declares it");
+
+        let e = rejected("service s { var x = 1; } update s { var result = missing.a; }");
+        assert_eq!(e, "Unknown identifier 'missing' in service 's'");
     }
 
     #[test]

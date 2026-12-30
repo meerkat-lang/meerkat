@@ -3,6 +3,8 @@
 - `docs/design/`: designs, with their decisions and open questions.
 - `docs/plan/`: implementation plans, split into slices that are each a
   reviewable PR. `docs/plan/roadmap.md` states the first paper's claims.
+- `docs/internals/`: how the implementation works, such as the static checks
+  (`statics.md`) and live updates.
 - `docs/meerkat-semantics.pdf`: the draft formal semantics. It is a copy of
   `main.pdf` from the
   [theoretical-foundation](https://github.com/meerkat-lang/theoretical-foundation)
@@ -17,7 +19,7 @@ checks. Pass the file with `-f`; a bare file argument is a usage error. See
 
 ## Testing
 
-CI (`.github/workflows/ci.yml`) and the pre-commit hooks cover the same Rust checks: formatting, `cargo clippy` with `-D warnings`, the wasm32 `cargo check`, and `cargo test --workspace`. CI checks formatting with `cargo fmt --all -- --check`; the pre-commit hook runs `cargo fmt --all --` and may rewrite files. CI also runs a `meerkat -- --help` smoke test; see both config files for exact flags.
+CI (`.github/workflows/ci.yml`) and the pre-commit hooks cover the same Rust checks: formatting, `cargo clippy` and the wasm32 `cargo check` with `-D warnings`, and `cargo test --workspace`. CI checks formatting with `cargo fmt --all -- --check`; the pre-commit hook runs `cargo fmt --all --` and may rewrite files. CI also runs a `meerkat -- --help` smoke test; see both config files for exact flags.
 
 Both also run the `typos` spell checker over every file, identifiers in code
 included. Rename a flagged word; for a genuine false positive, add it under
@@ -26,17 +28,19 @@ included. Rename a flagged word; for a genuine false positive, add it under
 A full regression run also includes `python3 scripts/test_mkn.py`, the
 multi-node network tests. CI runs it after the smoke test; the pre-commit hooks
 don't, so run it locally before pushing a change that could affect it. It takes
-about a minute. Run `cargo build -p meerkat` first: it launches nodes with
-`cargo run`, and the hooks build with `--all-features`, so after a commit the
-first node can spend its startup time compiling and fail with "Timeout waiting
-for node ... to initialize". For the same reason, don't run it while another
-build or test run is loading the machine.
+about a minute; to rerun only some tests, pass substrings of their names, or
+full names with `--exact`. Run `cargo build -p meerkat` first: it launches
+nodes with `cargo run`, and the hooks build with `--all-features`, so after a
+commit the first node can spend its startup time compiling and fail with
+"Timeout waiting for node ... to initialize". For the same reason, don't run it
+while another build or test run is loading the machine.
 
 The tests use fixed ports, so a node left running from an earlier run, or a
 server started by hand, makes a test's server fail with "cannot listen on ...:
 Address already in use (is another node still running on this port?)". Find and
-stop it with `ps -C meerkat -o pid,args`. Stop any server you start by hand
-when you're done with it.
+stop it with `ps -C meerkat -o pid,args`. Start a server by hand with
+`--local`, so it listens on 127.0.0.1 rather than 0.0.0.0, and stop it when
+you're done with it.
 
 CI also runs a parallel `Browser` job (`python3 scripts/test_browser.py`) that
 builds `meerkat-wasm` with `wasm-pack`, starts a live server on OS-assigned

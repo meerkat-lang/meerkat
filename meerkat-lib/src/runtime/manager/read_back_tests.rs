@@ -76,7 +76,11 @@ async fn drain(node: &mut TestNode) {
     let request_id = Manager::next_request_id();
     let (mailbox, _wait) = mpsc::unbounded_channel();
     node.with(|m| {
-        let pending = Pending { tid: None, mailbox };
+        let pending = Pending {
+            tid: None,
+            mailbox,
+            msg_id: None,
+        };
         m.pending_replies.insert(request_id, pending)
     });
     node.inbox()
@@ -4388,4 +4392,89 @@ async fn forwarded_update_closes_lock_admission_before_committing_participants()
             VarLock::Unlocked
         ));
     });
+}
+
+/// A send failure for a request's message fails that request at once with
+/// the transport's error. One for another message, a request's or one no
+/// request awaits, leaves other requests waiting (#367)
+#[tokio::test]
+async fn send_failure_fails_only_the_request_it_carried() {
+    let (mut node, _) = test_node("s").await;
+    let carried = Manager::next_request_id();
+    let other = Manager::next_request_id();
+    let (carried_tx, mut carried_rx) = mpsc::unbounded_channel();
+    let (other_tx, mut other_rx) = mpsc::unbounded_channel();
+    node.with(|m| {
+        for (request_id, mailbox, msg_id) in [
+            (carried, carried_tx, u64::MAX),
+            (other, other_tx, u64::MAX - 1),
+        ] {
+            let pending = Pending {
+                tid: None,
+                mailbox,
+                msg_id: Some(MessageId(msg_id)),
+            };
+            m.pending_replies.insert(request_id, pending);
+        }
+    });
+    node.inbox()
+        .send(NetworkEvent::SendFailed {
+            msg_id: MessageId(u64::MAX - 2),
+            error: SendError::ConnectionLost("reset by peer".into()),
+        })
+        .unwrap();
+    drain(&mut node).await;
+    assert!(carried_rx.try_recv().is_err() && other_rx.try_recv().is_err());
+    node.with(|m| {
+        assert!(m.pending_replies.contains_key(&carried) && m.pending_replies.contains_key(&other))
+    });
+    node.inbox()
+        .send(NetworkEvent::SendFailed {
+            msg_id: MessageId(u64::MAX),
+            error: SendError::ConnectionLost("reset by peer".into()),
+        })
+        .unwrap();
+    settle(&mut node, |m| !m.pending_replies.contains_key(&carried)).await;
+    let error = carried_rx.try_recv().unwrap().unwrap_err();
+    assert!(
+        error.to_string().contains("Failed to send request")
+            && error.to_string().contains("reset by peer"),
+        "{error}"
+    );
+    assert!(other_rx.try_recv().is_err());
+    node.with(|m| assert!(m.pending_replies.contains_key(&other)));
+}
+
+/// Reading a member of a service whose node is gone fails as soon as the dial
+/// does, with the transport's error, and so does the abort that follows. Both
+/// used to wait out `REPLY_TIMEOUT` (#367)
+#[tokio::test]
+async fn unreachable_owner_fails_fast_with_the_transport_error() {
+    // A dialable address with nothing listening behind it any more
+    let (gone, address) = listening().await;
+    drop(gone);
+    let (mut node, _) = node_importing(
+        "service r { var x = 0; } service s { var y = 0; }",
+        "r",
+        &address,
+    )
+    .await;
+    let s = node.sym("s");
+    let read = parse_action(&mut node, "s", "y = r.x;");
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(REPLY_TIMEOUT, node.execute_action(s, &read))
+        .await
+        .expect("the read waited out REPLY_TIMEOUT")
+        .expect_err("the owner is unreachable");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        error.to_string().contains("Failed to send request")
+            && error.to_string().contains("Outgoing connection failed"),
+        "{error}"
+    );
+    node.with(|m| assert!(m.pending_replies.is_empty() && m.txns.is_empty()));
 }

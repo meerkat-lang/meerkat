@@ -2,8 +2,10 @@
 //! `docs/plan/sequential-code-updates-plan.md`). Each example's first line
 //! states the expected result; `tests/updates/README.md` describes the form.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Checking evaluates nothing, so it finishes quickly; an example whose
@@ -31,30 +33,45 @@ fn expected(file: &Path) -> Expected {
     }
 }
 
+fn read_pipe<R: Read + Send + 'static>(mut pipe: R) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        pipe.read_to_end(&mut buf).expect("readable output");
+        buf
+    })
+}
+
 /// Run `meerkat --check -f file`: whether it succeeded, and its output
 fn check(file: &Path) -> (bool, String) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_meerkat"))
         .args(["--check", "-f"])
         .arg(file)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("meerkat starts");
+    // Read the output while waiting, so that a full pipe can't block the child
+    let stdout = read_pipe(child.stdout.take().expect("stdout piped"));
+    let stderr = read_pipe(child.stderr.take().expect("stderr piped"));
     let deadline = Instant::now() + LIMIT;
-    while child.try_wait().expect("waits").is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!(
-                "--check on {} didn't finish within {LIMIT:?}; did it evaluate an initializer?",
-                file.display()
-            );
+    let status = loop {
+        match child.try_wait().expect("waits") {
+            Some(status) => break status,
+            None if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "--check on {} didn't finish within {LIMIT:?}; did it evaluate an initializer?",
+                    file.display()
+                );
+            }
+            None => thread::sleep(Duration::from_millis(20)),
         }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let output = child.wait_with_output().expect("output");
-    let text = String::from_utf8_lossy(&output.stdout).to_string()
-        + &String::from_utf8_lossy(&output.stderr);
-    (output.status.success(), text)
+    };
+    let text = String::from_utf8_lossy(&stdout.join().expect("stdout read")).to_string()
+        + &String::from_utf8_lossy(&stderr.join().expect("stderr read"));
+    (status.success(), text)
 }
 
 #[test]

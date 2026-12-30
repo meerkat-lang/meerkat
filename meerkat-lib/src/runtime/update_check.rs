@@ -46,10 +46,12 @@ use std::collections::{HashMap, HashSet};
 
 use crate::runtime::ast::{Decl, Stmt};
 use crate::runtime::graphs::effects::{self, Effects, Member};
+use crate::runtime::graphs::free_var::free_var;
 use crate::runtime::interner::{Interner, Symbol};
+use crate::runtime::nameres::{self, ExpectedSort};
 use crate::runtime::node::StaticError;
 use crate::runtime::tt::{self, ServiceType, Type};
-use crate::runtime::{nameres, Env};
+use crate::runtime::Env;
 
 /// A member's kind: what its declaration is
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,19 +79,18 @@ impl Kind {
     }
 }
 
-/// A member whose type an earlier step of the same update changed
+/// A member whose type earlier steps of the same update changed: `types`
+/// holds its type before the first such step, then each type a step gave
+/// it, in order
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Changed {
     member: Member,
-    old: Type,
-    new: Type,
+    types: Vec<Type>,
 }
 
 /// Why an update fails the check
 #[derive(Debug)]
 pub(crate) enum Error {
-    /// The update names a service the program doesn't declare
-    UnknownTarget(Symbol),
     /// A step reads a member that this update declares at that step or
     /// later. `step` is the member the step declares, when known; `through`
     /// is the def whose code makes the read, if the step doesn't make it
@@ -148,12 +149,16 @@ impl Error {
             let notes: Vec<_> = changed
                 .iter()
                 .map(|c| {
+                    let types: Vec<_> = c
+                        .types
+                        .iter()
+                        .map(|t| t.display(interner).to_string())
+                        .collect();
                     format!(
-                        "'{}.{}' changed type from {} to {}",
+                        "'{}.{}' changed type from {}",
                         name(c.member.0),
                         name(c.member.1),
-                        c.old.display(interner),
-                        c.new.display(interner)
+                        types.join(" to ")
                     )
                 })
                 .collect();
@@ -164,9 +169,6 @@ impl Error {
             )
         };
         match self {
-            Error::UnknownTarget(service) => {
-                format!("Target service '{}' for update not found", name(*service))
-            }
             Error::Unavailable {
                 step: Some((service, step)),
                 read,
@@ -287,7 +289,7 @@ impl View {
     /// each var, and an empty record for every service, so that defs are
     /// inferred again from their current code
     pub(crate) fn var_types(&self) -> Env<'static, ServiceType> {
-        var_types(&self.program, &self.types)
+        var_types(&self.program, &self.types, &HashMap::new())
     }
 
     /// Check `transaction`, the updates of one `update` or `atomic` statement,
@@ -305,7 +307,9 @@ impl View {
                 continue;
             };
             if service_decls(&self.program, *service_name).is_none() {
-                return Err(update_error(Error::UnknownTarget(*service_name)));
+                return Err(StaticError::Types(tt::check::Error::UnknownUpdateTarget(
+                    *service_name,
+                )));
             }
             tt::check::check_unique_members(*service_name, decls).map_err(StaticError::Types)?;
         }
@@ -374,7 +378,8 @@ impl View {
 struct Walked {
     program: Vec<Stmt>,
     types: HashMap<Member, Type>,
-    /// The members whose types the steps changed
+    /// The members whose types the steps changed, even if a later step
+    /// changed one back: code typed between the two saw the other type
     changed: Vec<Changed>,
     /// The type each step established, by its index
     step_types: HashMap<usize, Type>,
@@ -410,14 +415,13 @@ fn walk(
         let member = (*service, decl.name());
         match checked {
             Ok(ty) => {
-                if let Some(old) = walked.types.get(&member) {
-                    if *old != ty {
-                        walked.changed.retain(|c| c.member != member);
-                        walked.changed.push(Changed {
+                if let Some(old) = walked.types.get(&member).filter(|old| **old != ty) {
+                    match walked.changed.iter_mut().find(|c| c.member == member) {
+                        Some(c) => c.types.push(ty.clone()),
+                        None => walked.changed.push(Changed {
                             member,
-                            old: old.clone(),
-                            new: ty.clone(),
-                        });
+                            types: vec![old.clone(), ty.clone()],
+                        }),
                     }
                 }
                 walked.types.insert(member, ty.clone());
@@ -445,12 +449,14 @@ fn flatten(stmts: &[Stmt], into: &mut Vec<Stmt>) {
 /// A name resolution error, as an availability error if it names a member
 /// the update declares later: name resolution lets a step name eagerly only
 /// the members that exist before it. The error's context is the service the
-/// name was looked up in
+/// name was looked up in. A table name is never eager in an update (only an
+/// action's statements name one, and they see every member of the update),
+/// so an unknown table is no availability error: the member isn't a table
 fn unavailable_name(error: nameres::Error, new_members: &HashMap<Member, usize>) -> StaticError {
     if let nameres::Error::UnknownIdentifier {
         name,
+        expected: ExpectedSort::Service | ExpectedSort::Variable,
         context_name: Some(service),
-        ..
     } = &error
     {
         let read = (*service, *name);
@@ -501,14 +507,21 @@ fn install(program: &mut [Stmt], service: Symbol, decl: Decl) {
 fn holds_code(ty: &Type) -> bool {
     match ty {
         Type::Func(..) | Type::Unit => true,
-        Type::Tuple(tuple) => tuple.elements().iter().any(holds_code),
+        Type::Tuple(tuple) => tuple.iter().any(holds_code),
         Type::Record(record) => record.fields().iter().any(|(_, ty)| holds_code(ty)),
         Type::List(element) => holds_code(element),
         Type::Int | Type::String | Type::Bool | Type::UnresolvedService(_) => false,
     }
 }
 
-fn var_types(program: &[Stmt], types: &HashMap<Member, Type>) -> Env<'static, ServiceType> {
+/// The type environment for checking code against `program`: each var's
+/// type from `types`, and each member in `pinned` with its type there,
+/// whatever its kind. Every other def is inferred again from its code
+fn var_types(
+    program: &[Stmt],
+    types: &HashMap<Member, Type>,
+    pinned: &HashMap<Member, Type>,
+) -> Env<'static, ServiceType> {
     let mut env = Env::new(None);
     for stmt in program {
         let Stmt::Service { name, decls } = stmt else {
@@ -516,7 +529,13 @@ fn var_types(program: &[Stmt], types: &HashMap<Member, Type>) -> Env<'static, Se
         };
         let mut service = ServiceType::default();
         for decl in decls {
-            if let (Decl::VarDecl { .. }, Some(ty)) = (decl, types.get(&(*name, decl.name()))) {
+            let member = (*name, decl.name());
+            let ty = match (pinned.get(&member), decl) {
+                (Some(ty), _) => Some(ty),
+                (None, Decl::VarDecl { .. }) => types.get(&member),
+                (None, _) => None,
+            };
+            if let Some(ty) = ty {
                 let _ = service.add_field(decl.name(), ty.clone());
             }
         }
@@ -610,14 +629,13 @@ fn check_step(
     if existing.is_none() || !matches!(decl, Decl::VarDecl { .. }) {
         install(&mut view, service, decl.clone());
     }
-    // A later step's var has the type its own step establishes, once known
-    let mut types = types.clone();
-    for (member, &first) in &unavailable {
-        if let (true, Some(ty)) = (first > index, future.get(member)) {
-            types.insert(*member, ty.clone());
-        }
-    }
-    let types = &types;
+    // A member a later step adds has the type its own step establishes, once
+    // known, whether it is a var or a def
+    let pinned: HashMap<Member, Type> = unavailable
+        .iter()
+        .filter(|(_, &first)| first > index)
+        .filter_map(|(member, _)| future.get(member).map(|ty| (*member, ty.clone())))
+        .collect();
     let step_error = |cause: StaticError, changed: Vec<Changed>| {
         update_error(Error::Step {
             service,
@@ -628,7 +646,7 @@ fn check_step(
     };
 
     let (Decl::VarDecl { val, ty, .. } | Decl::DefDecl { val, ty, .. }) = decl else {
-        let mut env = var_types(&view, types);
+        let mut env = var_types(&view, types, &pinned);
         return tt::check::member_type(&view, &mut env, service, name)
             .map_err(|e| step_error(StaticError::Types(e), Vec::new()));
     };
@@ -660,7 +678,7 @@ fn check_step(
         }));
     }
 
-    let mut env = var_types(&view, types);
+    let mut env = var_types(&view, types, &pinned);
     let typed = match (decl, existing) {
         (Decl::VarDecl { .. }, Some(_)) => {
             tt::check::expr_type(&view, &mut env, service, val, ty.as_ref())
@@ -668,9 +686,15 @@ fn check_step(
         _ => tt::check::member_type(&view, &mut env, service, name),
     };
     typed.map_err(|e| {
+        // The changes that may explain the error: to what the step reads, or
+        // to a member of its service that its delayed code names
+        let named = free_var(val, &HashSet::new());
         let relevant = changed
             .iter()
-            .filter(|c| reads.contains_key(&c.member))
+            .filter(|c| {
+                reads.contains_key(&c.member)
+                    || (c.member.0 == service && named.contains(&c.member.1))
+            })
             .cloned()
             .collect();
         step_error(StaticError::Types(e), relevant)
@@ -684,7 +708,7 @@ fn check_final(
     types: &HashMap<Member, Type>,
     changed: &[Changed],
 ) -> Result<(), StaticError> {
-    let mut env = var_types(program, types);
+    let mut env = var_types(program, types, &HashMap::new());
     for stmt in program {
         let Stmt::Service { name, decls } = stmt else {
             continue;
@@ -1128,5 +1152,79 @@ mod tests {
         let update = parse_string("update s { var y = 3; var x = \"a\"; }", &mut interner).unwrap();
         assert!(view.check(&update).is_err());
         assert_eq!((view.program.clone(), view.types.clone()), before);
+    }
+
+    #[test]
+    fn delayed_code_sees_a_later_defs_type_from_its_own_step() {
+        accepted(
+            "service s { var x = 1; }
+             update s { var f: () -> string = fn () => d; var x = \"a\"; def d = x; }",
+        );
+        let e = rejected(
+            "service s { var x = 1; }
+             update s { var f: () -> int = fn () => d; var x = \"a\"; def d = x; }",
+        );
+        assert!(e.starts_with("update of service 's', step 'f': "), "{e}");
+    }
+
+    #[test]
+    fn an_unknown_table_is_no_availability_error() {
+        let e = rejected(
+            "service s { var x = 1; }
+             update s { var t = 1; var a = action { insert { c: 1 } into t }; }",
+        );
+        assert!(!e.contains("before the step"), "{e}");
+        assert!(e.contains("'t'"), "{e}");
+    }
+
+    #[test]
+    fn a_type_change_note_lists_every_type_the_member_had() {
+        let e = rejected(
+            "service s { var x = 1; }
+             atomic { update s { var x = \"a\"; } update s { var x = true; var y = x + 1; } }",
+        );
+        assert!(
+            e.ends_with("('s.x' changed type from int to string to bool earlier in this update)."),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_type_changed_and_back_still_rechecks_stored_code() {
+        // Nothing typed against the intermediate type: the stored code
+        // checks against the final bindings
+        accepted(
+            "service s { var x = 1; var f = fn () => x + 1; def d = f(); }
+             atomic { update s { var x = \"a\"; } update s { var x = 2; } }",
+        );
+        // `f` was typed while `x` was a string
+        let e = rejected(
+            "service s { var x = 1; }
+             atomic {
+                 update s { var x = \"a\"; var f: () -> string = fn () => x; }
+                 update s { var x = 2; }
+             }",
+        );
+        assert!(
+            e.starts_with("after the update, var 'f' of service 's' may hold code"),
+            "{e}"
+        );
+        assert!(
+            e.ends_with("('s.x' changed type from int to string to int earlier in this update)."),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_type_change_note_covers_delayed_code() {
+        let e = rejected(
+            "service s { var x = 1; }
+             update s { var x = \"a\"; var f = fn () => x + 1; }",
+        );
+        assert!(e.starts_with("update of service 's', step 'f': "), "{e}");
+        assert!(
+            e.ends_with("('s.x' changed type from int to string earlier in this update)."),
+            "{e}"
+        );
     }
 }

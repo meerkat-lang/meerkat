@@ -1,5 +1,6 @@
 //! Runs standalone `.mkt` and `.meerkat` fixtures under `meerkat/tests/` through
 //! the compiled `meerkat` CLI in `--local` mode (no listening socket is opened).
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -44,8 +45,7 @@ const POSITIVE_STATIC_CHECK_FIXTURES: &[&str] =
 /// Expected-failure static-check fixtures. Each assertion checks a specific
 /// static-check error substring so a parse regression cannot falsely pass.
 ///
-/// See `meerkat/tests/README.md` for the full list of excluded fixtures and why
-/// each is omitted here.
+/// See [`EXCLUDED_FIXTURES`] for the fixtures omitted here and why.
 const NEGATIVE_STATIC_CHECK_FIXTURES: &[(&str, &str)] = &[
     ("test_cycle.mkt", "dependency cycle detected"),
     (
@@ -55,6 +55,68 @@ const NEGATIVE_STATIC_CHECK_FIXTURES: &[(&str, &str)] = &[
     (
         "test_typecheck_hof_delayed_fwd.mkt",
         "illegal eager forward reference or dependency cycle on 'a'",
+    ),
+];
+
+/// Top-level fixtures this suite does not run, each with the reason: the
+/// automated coverage it has elsewhere, the fixtures that import it, manual use,
+/// or the issue that tracks its failure.
+const EXCLUDED_FIXTURES: &[(&str, &str)] = &[
+    ("html_client.mkt", "run by scripts/test_browser.py"),
+    (
+        "html_local_shadows_import.mkt",
+        "run by scripts/test_browser.py",
+    ),
+    (
+        "html_not_html.mkt",
+        "run by scripts/test_browser.py; only the browser renderer rejects it",
+    ),
+    (
+        "dist_commit_server.mkt",
+        "manual only: scripts/mkn/examples/manifest_dist_commit.json",
+    ),
+    (
+        "ryow_a.mkt",
+        "imported by dist_ryow_local_write.mkt and dist_ryow_two_remotes.mkt",
+    ),
+    ("ryow_b.mkt", "imported by dist_ryow_two_remotes.mkt"),
+    ("ryow_c.mkt", "imported by dist_ryow_nested.mkt"),
+    ("ryow_mid.mkt", "imported by dist_ryow_nested.mkt"),
+    (
+        "dist_commit_client.mkt",
+        "manual only: scripts/mkn/examples/manifest_dist_commit.json",
+    ),
+    (
+        "net_orch2.mkt",
+        "manual only: scripts/mkn/examples/manifest1.json",
+    ),
+    (
+        "net_orch3.mkt",
+        "manual only: scripts/mkn/examples/manifest1.json",
+    ),
+    ("closure_bug.mkt", "fails with `cannot infer type.` (#423)"),
+    ("test0.meerkat", "fails with `cannot infer type.` (#423)"),
+    (
+        "test_func_update.meerkat",
+        "fails with `cannot infer type.` (#423)",
+    ),
+    ("test1.meerkat", "uses the legacy `fn x,y =>` syntax (#423)"),
+    (
+        "test_cross_action.mkt",
+        "fails with a dependency cycle at `s1.action1` (#423)",
+    ),
+    (
+        "test_mutual_services.mkt",
+        "fails with `Service 'B' not found` (#423)",
+    ),
+    (
+        "test_update.mkt",
+        "fails with an eager forward reference on `is_celsius` (#423); \
+         planned in docs/plan/sequential-code-updates-plan.md",
+    ),
+    (
+        "test_nameres_warnings.mkt",
+        "stale prototype for #34 that imports a missing `s2` (#423)",
     ),
 ];
 
@@ -112,6 +174,58 @@ fn run_fixture(name: &str) -> Output {
         stdout,
         stderr,
     }
+}
+
+#[test]
+fn every_top_level_fixture_is_registered_or_excluded() {
+    let names = POSITIVE_TEST_FIXTURES
+        .iter()
+        .map(|&(name, _)| name)
+        .chain(POSITIVE_STATIC_CHECK_FIXTURES.iter().copied())
+        .chain(NEGATIVE_STATIC_CHECK_FIXTURES.iter().map(|&(name, _)| name))
+        .chain(EXCLUDED_FIXTURES.iter().map(|&(name, _)| name));
+    let mut listed = BTreeSet::new();
+    let mut problems = Vec::new();
+    for name in names {
+        if !listed.insert(name.to_string()) {
+            problems.push(format!("{name} is listed more than once"));
+        }
+    }
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let on_disk: BTreeSet<String> = std::fs::read_dir(&dir)
+        .expect("failed to read meerkat/tests")
+        .map(|entry| entry.expect("failed to read a meerkat/tests entry").path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext == "mkt" || ext == "meerkat")
+        })
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+
+    for name in on_disk.difference(&listed) {
+        problems.push(format!(
+            "{name} is not listed: add it to one of the fixture lists this suite runs, \
+             or to EXCLUDED_FIXTURES with a reason"
+        ));
+    }
+    for name in listed.difference(&on_disk) {
+        problems.push(format!(
+            "{name} is listed but not in meerkat/tests: remove its entry"
+        ));
+    }
+    for &(name, reason) in EXCLUDED_FIXTURES {
+        if reason.trim().is_empty() {
+            problems.push(format!("{name} is excluded without a reason"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "meerkat/tests/fixtures.rs is out of date:\n{}",
+        problems.join("\n")
+    );
 }
 
 #[test]

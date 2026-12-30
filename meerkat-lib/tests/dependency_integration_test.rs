@@ -445,6 +445,56 @@ fn eager_cycle_reached_from_a_lambda_is_still_a_cycle() {
     assert!(err.contains("dependency cycle detected"), "{err}");
 }
 
+/// #438: annotating only the second-declared member of a mutually recursive
+/// pair is enough, as is annotating only the first-declared one
+#[test]
+fn mutual_recursion_passes_with_either_member_annotated() {
+    let second_only = "
+        service s {
+            def even = fn (n: int) => if n == 0 then true else odd(n - 1);
+            def odd: (int) -> bool = fn (n: int) => if n == 0 then false else even(n - 1);
+        }
+    ";
+    check_program(second_only).unwrap();
+    let first_only = "
+        service s {
+            def even: (int) -> bool = fn (n: int) => if n == 0 then true else odd(n - 1);
+            def odd = fn (n: int) => if n == 0 then false else even(n - 1);
+        }
+    ";
+    check_program(first_only).unwrap();
+}
+
+/// #438: an annotated member whose body does not match its annotation is
+/// still rejected when another member of the pair is annotated
+#[test]
+fn annotated_member_with_mismatched_body_is_rejected_in_mutual_recursion() {
+    let input = "
+        service s {
+            def even = fn (n: int) => if n == 0 then true else odd(n - 1);
+            def odd: (int) -> int = fn (n: int) => if n == 0 then false else even(n - 1);
+        }
+    ";
+    assert!(check_program(input).is_err());
+}
+
+/// #438: an eager cycle with an annotated member is still rejected
+#[test]
+fn eager_cycle_with_an_annotated_member_is_rejected() {
+    let input = "
+        service s {
+            def a = b;
+            def b: int = a;
+        }
+    ";
+    let err = check_program(input).unwrap_err();
+    assert!(
+        err.contains("illegal eager forward reference")
+            || err.contains("dependency cycle detected"),
+        "{err}"
+    );
+}
+
 /// Verify valid self-recursive function in closure thunk is allowed
 #[test]
 fn test_self_recursive_function_allowed() {

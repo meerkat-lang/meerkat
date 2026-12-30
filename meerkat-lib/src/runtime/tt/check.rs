@@ -612,6 +612,19 @@ impl<'a, 'b> Context<'a, 'b> {
             }
         }
 
+        // An annotated member's type is its annotation, so a lookup needs
+        // only the signature. Its body is checked by `check_service`, so a
+        // cycle through an annotated member never re-enters inference (#438).
+        if let Some(expected) = self.declared_type(service_name, member_name)? {
+            check_type(expected, 1)?;
+            let ty = expected.clone();
+            if let Some(mut st) = self.local_services.remove(service_name) {
+                let _ = st.add_field(member_name, ty.clone());
+                self.local_services.bind(service_name, st);
+            }
+            return Ok(ty);
+        }
+
         // The checking_stack detects mutual type recursion (e.g. `def a
         // = b; def b = a;`). Execution-order dependencies are analyzed
         // in a separate compiler pass. This check strictly exists to
@@ -655,6 +668,54 @@ impl<'a, 'b> Context<'a, 'b> {
         result
     }
 
+    /// Return the annotation of a `var` or `def` member, if it has one
+    ///
+    /// Args:
+    ///     service_name (Symbol): The service name
+    ///     member_name (Symbol): The member field name
+    ///
+    /// Returns:
+    ///     Result<Option<&'a Type>, Error>: The annotation, or `None` if the
+    ///     member is unannotated or is a table
+    fn declared_type(
+        &self,
+        service_name: Symbol,
+        member_name: Symbol,
+    ) -> Result<Option<&'a Type>, Error> {
+        let decls = self.find_service_decls(service_name)?;
+        Ok(decls.iter().find_map(|d| match d {
+            Decl::VarDecl { name, ty, .. } | Decl::DefDecl { name, ty, .. }
+                if *name == member_name =>
+            {
+                ty.as_ref()
+            }
+            _ => None,
+        }))
+    }
+
+    /// Check the body of an annotated member against its annotation
+    ///
+    /// Args:
+    ///     service_name (Symbol): The service name
+    ///     expected (&Type): The member's annotation
+    ///     val (&Expr): The member's body
+    ///
+    /// Returns:
+    ///     Result<(), Error>: Ok if the body matches the annotation
+    fn check_annotated_body(
+        &mut self,
+        service_name: Symbol,
+        expected: &Type,
+        val: &Expr,
+    ) -> Result<(), Error> {
+        let prev_service = self.current_service;
+        self.current_service = Some(service_name);
+        let mut env = Env::new(None);
+        let res = self.check_expr(val, expected, &mut env);
+        self.current_service = prev_service;
+        res.map(|_| ())
+    }
+
     fn type_of_member_inner(
         &mut self,
         service_name: Symbol,
@@ -670,32 +731,10 @@ impl<'a, 'b> Context<'a, 'b> {
             .ok_or(Error::UnboundVariable(member_name))?;
 
         let ty = match decl {
-            Decl::VarDecl {
-                ty: annotated, val, ..
-            }
-            | Decl::DefDecl {
-                ty: annotated, val, ..
-            } => {
+            // Annotated members are returned by `declared_type` before this point.
+            Decl::VarDecl { val, .. } | Decl::DefDecl { val, .. } => {
                 let mut env = Env::new(None);
-                if let Some(expected) = annotated {
-                    check_type(expected, 1)?;
-                    if let Some(mut st) = self.local_services.remove(service_name) {
-                        let _ = st.add_field(member_name, expected.clone());
-                        self.local_services.bind(service_name, st);
-                    }
-                    match self.check_expr(val, expected, &mut env) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            if let Some(mut st) = self.local_services.remove(service_name) {
-                                st.remove_field(member_name);
-                                self.local_services.bind(service_name, st);
-                            }
-                            return Err(e);
-                        }
-                    }
-                } else {
-                    self.infer(val, &mut env, 1)?
-                }
+                self.infer(val, &mut env, 1)?
             }
             Decl::TableDecl { fields, .. } => table_list_type(fields)?,
         };
@@ -922,8 +961,11 @@ impl<'a, 'b> Context<'a, 'b> {
         let decls = self.find_service_decls(service_name)?;
         for decl in decls {
             match decl {
-                Decl::VarDecl { name, .. } | Decl::DefDecl { name, .. } => {
+                Decl::VarDecl { name, ty, val, .. } | Decl::DefDecl { name, ty, val, .. } => {
                     self.type_of_member(service_name, *name)?;
+                    if let Some(expected) = ty {
+                        self.check_annotated_body(service_name, expected, val)?;
+                    }
                 }
                 Decl::TableDecl { name, .. } => {
                     self.type_of_member(service_name, *name)?;

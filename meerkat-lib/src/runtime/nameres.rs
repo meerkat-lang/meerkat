@@ -749,6 +749,17 @@ impl Resolver {
                 field: member,
             }),
             Some(Binding::Service) => self.service_access(receiver, member),
+            // The body runs once the service's later members exist. A table
+            // is not a record, so it has no field to read.
+            None if self.deferred
+                && self.is_local_member(receiver)
+                && self.declared_table(receiver).is_none() =>
+            {
+                Ok(Expr::FieldAccess {
+                    record: Box::new(Expr::Variable { name: receiver }),
+                    field: member,
+                })
+            }
             None => Err(Error::UnknownIdentifier {
                 name: receiver,
                 expected: ExpectedSort::Service,
@@ -2040,6 +2051,29 @@ mod tests {
         let mut interner = Interner::new();
         let mut stmts = crate::runtime::parser::parse_string(source, &mut interner).unwrap();
         resolve(&mut stmts).is_ok()
+    }
+
+    /// A function or action body may read a field of a member declared later;
+    /// a var initializer runs in place, so may not
+    #[test]
+    fn deferred_bodies_read_fields_of_later_members() {
+        assert!(resolves(
+            "service s { pub def f = fn () => r.a; var r = {a: 1}; }"
+        ));
+        assert!(resolves(
+            "service s { var x = 0; pub def go = action { x = r.a; }; var r = {a: 1}; }"
+        ));
+        assert!(resolves(
+            "service s { var x = 0; } update s { pub def f = fn () => r.a; var r = {a: 1}; }"
+        ));
+        assert!(!resolves("service s { var x = r.a; var r = {a: 1}; }"));
+        assert!(!resolves(
+            "service s { var x = 0; } update s { var y = r.a; var r = {a: 1}; }"
+        ));
+        assert!(!resolves("service s { pub def f = fn () => q.a; }"));
+        assert!(!resolves(
+            "service s { pub def f = fn () => t.a; table t { a: int, }; }"
+        ));
     }
 
     /// A service sees the members its declaration, and those of the services

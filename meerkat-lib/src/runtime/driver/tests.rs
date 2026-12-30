@@ -527,7 +527,7 @@ async fn stopping_runtime_preserves_queued_commit_reply() {
         .unwrap();
     handle.stop().unwrap();
     runtime.run().await;
-    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut originator))
         .await
         .expect("stopping the driver lost its queued commit acknowledgement");
     assert!(matches!(
@@ -1194,7 +1194,7 @@ async fn shutdown_drains_participants_then_closes_the_network() {
         .await
         .expect("shutdown did not finish");
     assert!(rejected.await.unwrap().is_err());
-    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut originator))
         .await
         .expect("the participant's decision went unanswered");
     assert!(matches!(
@@ -1337,7 +1337,7 @@ async fn shutdown_refuses_new_work_while_draining() {
     let mut lookup = None;
     let mut action = None;
     while lookup.is_none() || action.is_none() {
-        let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+        let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut originator))
             .await
             .expect("a new request went unanswered");
         match reply {

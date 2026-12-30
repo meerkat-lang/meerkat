@@ -339,6 +339,8 @@ class NetworkOrchestrator:
         self.clean = clean
         self.success = False
         self._cleaned_up = False
+        self._cleanup_completed = False
+        self._cleanup_escalated = False
         self.nodes_by_alias = {} # Dict[alias, Node]
         self.nodes_by_peer_id = {} # Dict[peer_id, Node]
 
@@ -722,6 +724,49 @@ class NetworkOrchestrator:
             None.
         """
         if self._cleaned_up:
+            if self._cleanup_completed or not self.nodes_by_alias:
+                return
+            # A second interrupt can arrive while the first cleanup is waiting
+            # for a SIGTERM-resistant node. Escalate once, then retry silently
+            # if atexit re-enters before every child has been reaped.
+            if not self._cleanup_escalated:
+                _safe_print("Cleanup interrupted again; killing any remaining nodes.")
+                self._cleanup_escalated = True
+            all_stopped = True
+            for node in self.nodes_by_alias.values():
+                proc = node.proc
+                if not proc or proc.poll() is not None:
+                    continue
+                try:
+                    _safe_print(f"Force-killing node '{node.alias}' (PID: {proc.pid})...")
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                except Exception as e:
+                    _safe_print(
+                        f"Error: Failed to kill node '{node.alias}' (PID: {proc.pid}): {e}",
+                        file=sys.stderr,
+                    )
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    all_stopped = False
+                    _safe_print(
+                        f"Error: Node '{node.alias}' (PID: {proc.pid}) did not exit after kill.",
+                        file=sys.stderr,
+                    )
+                except Exception as e:
+                    if proc.poll() is None:
+                        all_stopped = False
+                    _safe_print(
+                        f"Error: Failed to reap node '{node.alias}' (PID: {proc.pid}): {e}",
+                        file=sys.stderr,
+                    )
+                if proc.poll() is None:
+                    all_stopped = False
+            if all_stopped:
+                self.nodes_by_alias.clear()
+                self._cleanup_completed = True
             return
         self._cleaned_up = True
 
@@ -760,6 +805,7 @@ class NetworkOrchestrator:
             self.nodes_by_alias.clear()
             _safe_print("Cleanup complete.")
 
+        self._cleanup_completed = True
         # Handle log directories cleanup
         purge_mkn_logs(clean=self.clean, log_dir_session=self.log_dir_session, success=self.success)
 

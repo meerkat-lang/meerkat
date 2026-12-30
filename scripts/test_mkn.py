@@ -16,6 +16,7 @@ import sys
 import os
 import signal
 import time
+import tempfile
 from argparse import ArgumentParser
 
 
@@ -534,6 +535,112 @@ def test_mkn_missing_service():
     return True
 
 
+def test_mkn_second_interrupt_kills_stubborn_node():
+    """A second SIGINT during cleanup must kill a node that ignores SIGTERM."""
+    if os.name != "posix":
+        return True
+
+    child_pid = None
+    orchestrator = None
+    with tempfile.TemporaryDirectory(prefix="mkn-second-signal-") as temp_dir:
+        pid_path = os.path.join(temp_dir, "child.pid")
+        term_path = os.path.join(temp_dir, "child.term")
+        manifest_path = os.path.join(temp_dir, "manifest.json")
+        child_code = (
+            "import os, signal, sys, time\n"
+            "pid_path, term_path = sys.argv[1:3]\n"
+            "def on_term(signum, frame):\n"
+            "    with open(term_path + '.tmp', 'w', encoding='utf-8') as f: f.write('term')\n"
+            "    os.replace(term_path + '.tmp', term_path)\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "signal.signal(signal.SIGTERM, on_term)\n"
+            "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+            "with open(pid_path + '.tmp', 'w', encoding='utf-8') as f: f.write(str(os.getpid()))\n"
+            "os.replace(pid_path + '.tmp', pid_path)\n"
+            "time.sleep(60)\n"
+        )
+        manifest = {
+            "settings": {
+                "startup_timeout": 30.0,
+                "monitor_poll_interval": 0.05,
+                "terminate_timeout": 10.0,
+            },
+            "nodes": [{
+                "alias": "stubborn",
+                "type": "server",
+                "cmd": [sys.executable, "-c", child_code, pid_path, term_path],
+            }],
+        }
+        with open(manifest_path, "w", encoding="utf-8") as manifest_file:
+            json.dump(manifest, manifest_file)
+
+        env = os.environ.copy()
+        env["PYTHONUNBUFFERED"] = "1"
+        orchestrator = subprocess.Popen(
+            [sys.executable, MKN, manifest_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not os.path.isfile(pid_path):
+                if orchestrator.poll() is not None or time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.025)
+            with open(pid_path, "r", encoding="utf-8") as pid_file:
+                child_pid = int(pid_file.read())
+
+            os.kill(orchestrator.pid, signal.SIGINT)
+            # The child publishes this marker only after the first cleanup has
+            # sent SIGTERM and entered its wait. This avoids timing-based sleeps.
+            deadline = time.monotonic() + 5.0
+            while not os.path.isfile(term_path):
+                if orchestrator.poll() is not None or time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.01)
+
+            os.kill(orchestrator.pid, signal.SIGINT)
+            output, _ = orchestrator.communicate(timeout=8.0)
+            if output.count("Cleanup interrupted again") != 1:
+                print(
+                    "FAIL: cleanup escalation should be logged once, not again by atexit.\n"
+                    f"orchestrator output:\n{output.strip()}"
+                )
+                return False
+
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                return True
+            # A zombie has exited and no longer holds the listening port.
+            stat_path = f"/proc/{child_pid}/stat"
+            if os.path.exists(stat_path):
+                with open(stat_path, "r", encoding="utf-8") as stat_file:
+                    if stat_file.read().split()[2] == "Z":
+                        return True
+            return False
+        finally:
+            # Kill the isolated process group even if the orchestrator exited
+            # before the child PID was read or published.
+            try:
+                os.killpg(orchestrator.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                orchestrator.communicate(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                orchestrator.kill()
+                orchestrator.communicate()
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
 def integration_tests():
     """Return the full list of integration test (name, callable) pairs.
 
@@ -547,6 +654,7 @@ def integration_tests():
         ("mkn_client_timeout_slow",   test_mkn_client_timeout_slow),
         ("mkn_client_timeout_exec",   test_mkn_client_timeout_exec),
         ("mkn_missing_service",       test_mkn_missing_service),
+        ("mkn_second_interrupt_kills_stubborn_node", test_mkn_second_interrupt_kills_stubborn_node),
         # --- import integration tests ---
         ("microservices_dag",         make_mkn_test(f"{IDIR}/imports/microservices/microservices.json")),
         ("transitive_pipeline",       make_mkn_test(f"{IDIR}/imports/pipeline/pipeline.json")),

@@ -62,5 +62,5 @@ repos:
         name: cargo test
         entry: cargo test --locked --workspace --all-features
         language: system
-        files: ^(rust-toolchain\.toml|Cargo\.toml|Cargo\.lock|meerkat(|-lib)/Cargo\.toml|.*\.(rs|lalrpop))$
+        files: ^(rust-toolchain\.toml|Cargo\.toml|Cargo\.lock|meerkat(|-lib)/Cargo\.toml|.*\.(rs|lalrpop)|meerkat/tests/.*\.(mkt|meerkat))$
         pass_filenames: false

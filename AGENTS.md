@@ -34,6 +34,12 @@ builds `meerkat-wasm` with `wasm-pack`, starts a live server on OS-assigned
 ports, and verifies initial rendering and reactive WebSocket updates in
 headless Chromium via Playwright (#243).
 
+When adding or changing `.mkt` or `.meerkat` fixtures under `meerkat/tests/`,
+identify their automated coverage: register standalone fixtures in
+`meerkat/tests/fixtures.rs`, and document other coverage or explicit exclusions
+in `meerkat/tests/README.md`. Reviewers should flag new fixtures that lack
+either automated coverage or a documented exclusion.
+
 ## Rust Toolchain
 
 `rust-toolchain.toml` pins the Rust version for local builds, the pre-commit

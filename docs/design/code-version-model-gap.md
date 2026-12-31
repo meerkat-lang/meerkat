@@ -325,9 +325,19 @@ A per-member increment alone does not implement that protocol.
 
 ### Installation alternatives and disconnected operation
 
-Keep per-declaration fencing for propagation, alongside J2/J3's coordinated
-commit among owners. A barrier or quiescence protocol over all subscribers
-would put a slow or disconnected reader on the installation's critical path.
+For the current paper, all Meerkat nodes belong to one DVM. Installation
+enforces consistency within that boundary and waits for all subscribers to the
+affected bindings, including passive subscribers. An unreachable subscriber
+can therefore prevent successful installation; disconnected operation is
+outside this scope. M2/J3 must specify subscriber discovery, registration races,
+and the installation completion condition. Owner agreement alone does not
+discharge that obligation, and V1 does not yet establish it. J4 adds the
+stronger compatibility checks needed when interfaces change.
+
+Per-declaration fencing remains useful for delayed and retained values,
+alongside J2/J3's coordinated installation. A barrier or quiescence protocol
+over subscribers is a viable choice within the paper's boundary; waiting for
+a slow subscriber is not grounds to reject it under this contract.
 Per-edge markers can delimit versions, but the current transport opens a new
 libp2p substream per message and sends concurrently (`net/actor.rs`,
 `spawn_send`); it provides no message-level FIFO guarantee. Markers would need
@@ -338,13 +348,14 @@ These alternatives remain possible, but none removes the need to relate
 concrete publication and historical observations to SC's atomic event.
 
 The [roadmap's later priorities](../plan/roadmap.md#later-priorities) include
-disconnected operation and upgrades over time. Preserve room for mixed program
-versions: J3's interface-preserving installation must not require every passive
-subscriber to acknowledge or quiesce. Required owners and transaction
-participants still take part in the decision protocol; their disconnection
-can prevent completion. This constraint does not grant offline transactions
-access to unavailable owners or bypass J4's compatibility checks for dependent
-clients when interfaces change.
+disconnected operation and upgrades over time. The anticipated future boundary
+for installation coordination is a DVM: preserve strict consistency and wait
+for subscribers inside it, while allowing subscribers outside it to lag without
+holding up installation. Interposition and compatibility across DVM boundaries
+must justify that separation. This is a future design direction, not a J3
+requirement to proceed past disconnected subscribers in the current single-DVM
+setting. It also does not grant offline transactions access to unavailable
+owners or remove required participants from a transaction's decision protocol.
 
 Supporting old programs needs version identities, compatibility or translation
 at boundaries, and an explicit retention/rejoin policy. Ajmani, Liskov and
@@ -356,9 +367,10 @@ bookkeeping, not retained executable code or an implementation of adapters;
 multiversion execution would need its own refinement argument. Program-version
 compatibility also does not imply compatibility between runtime wire formats.
 
-Reclamation cannot simply wait forever for every disconnected peer to confirm
-a stability frontier. Define which old versions remain supported and how a
-returning peer is validated, migrated, or required to resnapshot before
+For that future cross-DVM setting, reclamation cannot simply wait forever for
+every disconnected peer to confirm a stability frontier. Define which old
+versions remain supported and how a returning peer is validated, migrated, or
+required to resnapshot before
 discarding history it may still need. Timeout alone is not evidence that old
 messages are safe. Offline writes and independently evolving code add further
 questions about authority, conflict resolution, and reconciling branches;

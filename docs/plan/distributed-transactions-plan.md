@@ -51,6 +51,8 @@ claim. Decided for this plan:
   2026-12-27;
 - the formal model is written in TLA+.
 
+All nodes in the paper's scope belong to one DVM; code installation waits for
+all subscribers to the affected bindings within that consistency boundary.
 Out of scope: durability, interposition at DVM boundaries, durable browser
 nodes and disconnected operation, all after the paper. The last-agent
 shortcut stays deferred unless measurement (S2) justifies it. Tables and the
@@ -609,6 +611,10 @@ Each gates the slices named:
   - Add finalize, freeze and prepare, refining A0's patch event, with one
     complete code/data stamp and consistent publication of the unchanged
     ancestors used to finalize defs (I/J3).
+  - Include all affected subscribers in the single-DVM installation completion
+    condition. Cover discovery and registration races, and an unreachable
+    subscriber preventing successful installation; do not assume owner votes
+    alone establish completion.
   - Staged observations over a protected base, and definition locks.
   - Code versions as tokens. The invariant: version agreement, as defined
     above. A consumer combining an unchanged producer with an updated one
@@ -818,16 +824,21 @@ representation. J2 and J3 need the sequential plan's B, C (#293), E1, E2 and
 I, and Track D through D5; J3 also needs V1. J4 and J5 (stretch) also need
 its D2, H1 and H2.
 
-J3 uses the stamp encoding and counter rules settled by SC/M3. To preserve
-room for the [roadmap's disconnected-operation work](roadmap.md#later-priorities),
-interface-preserving installation must not wait for every passive subscriber
-to acknowledge or quiesce. Required owners and transaction participants still
-participate; their disconnection can prevent completion. Verify this distinction
-with a disconnected passive subscriber: a patch can complete, and delayed old
-values remain fenced after reconnect.
-J4's compatibility obligations remain separate. Mixed program versions,
-translation, retention/rejoin policy and offline-write reconciliation are later
-work, discussed in the
+J3 uses the stamp encoding and counter rules settled by SC/M3. For the current
+paper, all Meerkat nodes are in one DVM: installation enforces consistency and
+waits for all subscribers to the affected bindings, including passive ones.
+M2/J3 must specify subscriber discovery, registration races and the completion
+condition, alongside owner coordination. Verify that an unreachable subscriber
+cannot be silently excluded to report successful installation, and that delayed
+old values remain fenced when it reconnects. J4 adds interface-changing
+compatibility obligations.
+
+The [roadmap's disconnected-operation work](roadmap.md#later-priorities) is
+after the paper. The anticipated DVM boundary would retain strict consistency
+and waiting inside a DVM, while allowing subscribers outside it to lag without
+blocking installation. Cross-DVM interposition, mixed program versions,
+translation, retention/rejoin policy and offline-write reconciliation remain
+future work, discussed in the
 [model-gap assessment](../design/code-version-model-gap.md#installation-alternatives-and-disconnected-operation).
 
 | Slice | Change | Evidence before merge |

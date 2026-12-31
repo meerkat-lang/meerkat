@@ -1,7 +1,12 @@
 # V1 and the code-installation model
 
-Assessment of the Antigravity review of PR #428 at `cbb63b9`, 2026-12-31.
+Status: assessment and proposed formalization work, 2026-12-31. Started from
+the Antigravity review of PR #428 at `cbb63b9`, and extended with the
+obligations remaining if SC's PR #407 is accepted. Recommendations below do
+not establish the missing proofs or mark plan tasks complete.
 The implementation contract is [code-version fencing](code-version-fencing.md).
+The [distributed transactions plan](../plan/distributed-transactions-plan.md#model-and-spike-tasks)
+tracks the corresponding work; this document keeps its rationale and alternatives.
 The authoritative model checked here is
 [theoretical-foundation at `550fc20`](https://github.com/meerkat-lang/theoretical-foundation/tree/550fc20fc0c224e3ca9b11ac1a5aa0915681ca3d).
 Its `main.pdf` matches the workspace’s `docs/meerkat-semantics.pdf` byte for byte
@@ -21,6 +26,11 @@ are validated during initialization, recomputation, transaction memoisation,
 and write installation; transaction-history unions are validated before being
 retained. Write installation preflights all receipts before applying any write.
 Buffered reads carry transaction history without acquiring its reactive reads.
+The subsequent CodeRabbit corrections at `35b6d2d` also continue data history
+across service replacement and retain an admitted failed recomputation's code
+history with the installed declaration. Its cached old value keeps its
+original receipt, and removing an input in a later repair cannot erase the
+observed history.
 The named `ReadEntry` struct is a useful independent cleanup, not necessary
 for these corrections.
 
@@ -48,6 +58,66 @@ V1's code clock is analogous, but those hypotheses do not establish its
 correctness under graph changes. Section 7 also still refers to code
 provenance `P` and `sec:code-generations`, from the superseded section. The
 model repository should repair that reference when stating the new bridge.
+
+## Remaining obligations after SC
+
+Assume PR #407's recommended Alternative B is adopted in the formal semantics:
+one event contains installation, initializing writes, and initializer-read
+causality. Accepting the correspondence document alone still leaves its
+proposed rule changes and preservation arguments to be completed in
+`theoretical-foundation`. Choosing Alternative A instead retains the weaker
+migration-read guarantee discussed under "Paired clocks and event boundaries".
+
+Under B, extending the clock correspondence is the largest remaining piece.
+The following obligations distinguish changes to the abstract model from
+proofs relating the runtime to it.
+
+| Obligation | Required result | Where it belongs |
+| --- | --- | --- |
+| Combined-event clocks under changing code | Define a complete data/code stamp incorporating initializer-read history and earlier installations. Establish event reconstruction, version selection, and agreement as dependencies change, including code-only patches, multi-member patches, unchanged producers, and delayed values. Paired clocks and tagged coordinates are alternative encodings of this contract. | Extend §7 to §§5–6's installation model; M3 supplies executable checks or the plan's reviewed argument with targeted tests. |
+| Cached values and immutable versions | Give an abstraction for current code, cached old values, retained inputs, and pending messages. Explain failed recomputation and consistent publication of unchanged ancestors used during final def evaluation. Historical state retained only in the proof is the first approach to investigate. | Runtime-to-model simulation, with finalization obligations in I/J3 and M2. |
+| History of transactional def reads | Order a transaction after the history of the snapshot it actually reads, including when that snapshot is newer than the def's reactive cache. B addresses initializer reads; ordinary data transactions need the same rule review. | Client-Transaction and its clock counterpart; A0/M1's transcription review, coordinated with SC. |
+| Evaluated versus static dependencies | Justify a pulled value whose receipt records only evaluated dependencies, or change the implementation to obtain the model's full static observation. Preserve guards, function lookups, and every actual dependency in any path-sensitive extension. | Agreement/evaluation rules and M3; applies to fixed-code reads as well as updates. |
+| Failure and resource bounds | Separate safety from completion. State how failed recomputation, queue eviction, and receipt exhaustion map to abstract behavior, and the delivery, capacity, successful-evaluation, and scheduling assumptions needed for progress. | Simulation and theorem hypotheses; explicit failure/stall cases in model checks. |
+
+### Transactional reads must carry the computed snapshot's history
+
+PR #407's question 5 identifies a model issue beyond code installation.
+Client-Transaction observes a committed snapshot but orders the transaction
+after the cached histories `A_f`. For a def that has not caught up, those can
+be smaller than the computed snapshot's history `H*_f`.
+
+For example, let `d = x`. Transaction `t1` writes `x`, and `d`'s reactive
+cache has not propagated it. Transaction `t2` computes the current `d` and
+stores its value in `y`. Ordering `t2` only after `A_d` can omit `t1`, allowing
+a consumer of `y` and `x` to combine the new `y` with an `x` older than `t1`.
+The proposed correction is to use the history of the observation returned by
+the read (`H*_f` for the draft's committed snapshot), while preserving the
+existing overwrite-order obligations. The clock rule must likewise use the
+computed receipt. Review this for ordinary transactions as well as B's code
+events; it is relevant even with fixed code.
+
+### Scope for the paper
+
+For milestones 1–3, prioritize the clock correspondence, the cached-value
+simulation, and transactional-read history. Resolve evaluated dependencies
+explicitly, and state failure/progress assumptions with the results. Sparse
+receipts and per-member increments may simplify the implementation or proof,
+but do not discharge these obligations on their own.
+
+SC leaves intermediate checking environments open. The interface-preserving
+subset must still justify its intermediate judgments and enforce IB's kind,
+type, effect, and capability bounds. General temporarily incompatible states
+and stronger higher-order compatibility require further work before milestones
+4–5 admit interface changes. Constant and closure-valued defs also need an
+explicit treatment if included: the draft's nonempty immediate-read premise
+for T-Def excludes cases the runtime permits.
+
+M2 remains a separate protocol refinement: finalize, freeze, prepare, and
+publication across owners must implement the combined event, including its
+complete stamp and finalized ancestors. Settling the abstract event or its
+clock encoding does not establish that refinement. Restart/incarnation and
+safe history reclamation can remain outside the first paper's stated scope.
 
 ## Assessment of the proposed changes
 
@@ -185,6 +255,8 @@ that change belongs to milestone 2's interface-preserving subset.
    present model's separate installation and fixed initializer writes do not
    yet capture all sequential initializer behavior. Amend the abstract model
    for that intended language behavior, including its commutation premises.
+   Review ordinary transactional-read history alongside SC, as described in
+   "Remaining obligations after SC"; it also affects the fixed-code model.
 3. Build M3's small executable reference model with explicit event IDs and
    versioned nodes. Compare runtime traces under reordered deliveries,
    dependency addition/removal, repeated replacements, failed recomputation,
@@ -193,7 +265,8 @@ that change belongs to milestone 2's interface-preserving subset.
    stale-input exclusion matter as well as final values.
 4. Write the abstraction and forward-simulation obligations for code/data
    stamps, selected declarations, retained inputs, and installation. Prove
-   safety first. Prove completion separately under the stated resource and
+   safety with an explicit choice for evaluated versus static dependencies.
+   Prove completion separately under the stated resource and
    delivery assumptions; model checking supplies counterexamples and bounded
    evidence, not an unbounded proof.
 5. Extend that bridge through J2/J3's common cross-owner decision and stamp,

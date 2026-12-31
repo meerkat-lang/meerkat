@@ -517,7 +517,11 @@ Each gates the slices named:
 
 - **A0 and M1** (milestone 1). Start now. M1 must pass before D2 merges, and
   its state table is the one D2 implements. Both live in `docs/model/`. They
-  are not in CI at first.
+  are not in CI at first. The transcription review must resolve the
+  [transactional def-read history question](../design/code-version-model-gap.md#transactional-reads-must-carry-the-computed-snapshots-history):
+  a freshly computed snapshot carries its actual read history even when the
+  def's reactive cache is stale. Coordinate the ordinary Client-Transaction
+  rule and clock rule with SC's treatment of initializer reads.
 - **M1b, propagation and per-node commit** (milestone 1). Before D3. Adds
   def delivery with vector clocks and the §7.3 check, checks glitch freedom
   in its cut form when each node releases its locks at its own commit, and
@@ -545,17 +549,30 @@ Each gates the slices named:
   the draft semantics, or a written correspondence argument, with the
   examples above. Starts at milestone 2's entrance, which is now. Due before
   M2 is accepted as evidence and before milestone 2 is declared complete. It
-  doesn't block Track D, E1 or E2.
+  doesn't block Track D, E1 or E2. The
+  [model-gap assessment](../design/code-version-model-gap.md#remaining-obligations-after-sc)
+  separates acceptance of SC's event design from its formal rule changes and
+  the remaining clock, observation, and refinement obligations.
 - **M3, version agreement (#295)** (milestones 2 and 3). Start before
   milestone 2's implementation relies on it. Models values from old code
   that are delayed or retained across a patch, including same-type
   replacements with unchanged data clocks, and checks glitch freedom and
   consistency across versions. The design's fixed-graph argument doesn't
   cover this. Alternative: a reviewed argument with #295's targeted tests.
-  Milestones 4 and 5 extend it to type and kind changes.
+  Cover complete code/data event stamps, dependency addition/removal, and the
+  mapping from cached and queued values to immutable declaration versions,
+  including failed recomputation. Resolve evaluated versus static dependency
+  observations explicitly. State safety separately from progress under queue
+  and receipt bounds; bounded checks do not establish an unbounded clock
+  correspondence theorem. The
+  [assessment](../design/code-version-model-gap.md#remaining-obligations-after-sc)
+  gives the proof obligations and alternatives. Milestones 4 and 5 extend
+  this work to type and kind changes.
 - **M2, code updates** (milestone 3). Before J3. After SC settles the patch
   event.
-  - Add finalize, freeze and prepare, refining A0's patch event.
+  - Add finalize, freeze and prepare, refining A0's patch event, with one
+    complete code/data stamp and consistent publication of the unchanged
+    ancestors used to finalize defs (I/J3).
   - Staged observations over a protected base, and definition locks.
   - Code versions as tokens. The invariant: version agreement, as defined
     above. A consumer combining an unchanged producer with an updated one

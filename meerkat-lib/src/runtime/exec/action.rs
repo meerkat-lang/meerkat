@@ -99,24 +99,27 @@ impl ManagerHandle {
         let mut txn_id = self.with(|m| TxnId::new(m.node_id));
 
         loop {
-            let execution = self.with(|m| {
+            let (execution, seeded) = self.with(|m| {
                 let execution = m.enter_txn(&txn_id);
-                if let Some(history) = code_history.as_deref() {
-                    m.record_code_history(&txn_id, history);
-                }
-                execution
+                let seeded = code_history
+                    .as_deref()
+                    .map_or(Ok(()), |history| m.record_code_history(&txn_id, history));
+                (execution, seeded)
             });
-            let effect = match stmts {
-                [stmt] => execute(stmt, initial_env, self, service_name, &txn_id).await,
-                _ => execute_seq(
-                    stmts,
-                    &mut initial_env.to_vec(),
-                    self,
-                    service_name,
-                    &txn_id,
-                )
-                .await
-                .map(|()| ExecuteEffect::None),
+            let effect = match seeded {
+                Err(error) => Err(error),
+                Ok(()) => match stmts {
+                    [stmt] => execute(stmt, initial_env, self, service_name, &txn_id).await,
+                    _ => execute_seq(
+                        stmts,
+                        &mut initial_env.to_vec(),
+                        self,
+                        service_name,
+                        &txn_id,
+                    )
+                    .await
+                    .map(|()| ExecuteEffect::None),
+                },
             };
             // Commit begins without yielding after the last check
             let effect = match effect {

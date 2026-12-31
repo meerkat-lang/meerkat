@@ -488,23 +488,7 @@ impl Transaction {
         // also contain peer counters, which must not advance this node's clock:
         // an accepted remote counter at the wire limit would exhaust all later
         // local patches if it participated in this maximum.
-        let generation = manager
-            .services
-            .values()
-            .filter_map(|service| {
-                service
-                    .code_versions
-                    .iter()
-                    .filter_map(|(member, versions)| {
-                        let name = service.code_identity(*member, &manager.interner);
-                        versions.reads.get(&name).copied()
-                    })
-                    .max()
-            })
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| EvalError::RuntimeError("code version exhausted".into()))?;
+        let generation = manager.next_code_generation()?;
         let mut history: std::collections::BTreeMap<String, u64> = declared(&self.updates)
             .flat_map(|(svc, decls)| decls.iter().map(move |decl| (*svc, decl.name())))
             .filter_map(|(svc, member)| {

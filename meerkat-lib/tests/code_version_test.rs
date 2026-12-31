@@ -441,3 +441,91 @@ async fn remote_history_at_counter_limit_does_not_exhaust_local_patch_versions()
         assert_eq!(m.services[&c].vars[&z].value, Value::Int { val: 1 });
     });
 }
+
+#[tokio::test]
+async fn reordered_code_only_batches_select_the_older_complete_patch_first() {
+    let (mut owner, mut consumer) = pair(
+        "service a { var x = 1; pub def g = x + 1; pub def h = x + 2; }
+         service b { pub def f = a.g + a.h; }",
+        &["g", "h"],
+        5,
+    )
+    .await;
+    patch(
+        &mut owner,
+        "update a { pub def g = x + 2; pub def h = x + 3; }",
+    )
+    .await;
+    let g1 = snapshot(&mut owner, "g");
+    let h1 = snapshot(&mut owner, "h");
+    patch(
+        &mut owner,
+        "update a { pub def g = x + 3; pub def h = x + 4; }",
+    )
+    .await;
+    let g2 = snapshot(&mut owner, "g");
+    let h2 = snapshot(&mut owner, "h");
+    deliver(&mut consumer, "g", &g2, 5);
+    deliver(&mut consumer, "g", &g1, 5);
+    deliver(&mut consumer, "h", &h1, 7);
+    deliver(&mut consumer, "h", &h2, 9);
+    let [b, f] = consumer.syms(["b", "f"]);
+    consumer.with(|m| {
+        assert!(m.services[&b].dep_cache[&f]
+            .values()
+            .all(|s| s.pending.is_empty()))
+    });
+}
+
+#[tokio::test]
+async fn service_replacement_preserves_generations_and_notifies_dependents() {
+    use meerkat_lib::runtime::{ast::Stmt, testing::parse_resolved};
+    let mut node = TestNode::new(
+        "service a { var x = 1; pub def g = x + 1; }
+         service b { pub def f = a.g * 10; }",
+    )
+    .await;
+    patch(&mut node, "update a { pub def g = x + 2; }").await;
+    let before = snapshot(&mut node, "g").versions;
+    let ast =
+        node.with(|m| parse_resolved(m, "service a { var x = 1; pub def g = x + 5; }").unwrap());
+    let Stmt::Service { name, decls } = ast[0].clone() else {
+        unreachable!()
+    };
+    node.create_service(name, decls).await.unwrap();
+    let after = snapshot(&mut node, "g").versions;
+    for (name, generation) in before.reads {
+        assert!(after.reads[&name] > generation);
+    }
+    let [b, f] = node.syms(["b", "f"]);
+    node.with(|m| assert_eq!(m.services[&b].vars[&f].value, Value::Int { val: 60 }));
+    patch(&mut node, "update a { pub def g = x + 6; }").await;
+    node.with(|m| assert_eq!(m.services[&b].vars[&f].value, Value::Int { val: 70 }));
+}
+
+#[tokio::test]
+async fn oversized_recomputation_receipt_does_not_replace_the_valid_cached_value() {
+    use meerkat_lib::runtime::limits::MAX_NET_CLOCK_ENTRIES;
+    let (mut owner, mut consumer) = pair(
+        "service a { var x = 1; pub def g = x + 1; }
+         service b { pub def f = a.g * 10; }",
+        &["g"],
+        20,
+    )
+    .await;
+    patch(&mut owner, "update a { pub def g = x + 2; }").await;
+    let valid = snapshot(&mut owner, "g");
+    let mut oversized = valid.clone();
+    for i in oversized.versions.history.len()..MAX_NET_CLOCK_ENTRIES {
+        oversized.versions.history.insert(format!("extra/{i}"), 1);
+    }
+    assert_eq!(oversized.versions.history.len(), MAX_NET_CLOCK_ENTRIES);
+    deliver(&mut consumer, "g", &oversized, 20);
+    let [b, f] = consumer.syms(["b", "f"]);
+    consumer.with(|m| {
+        assert!(m.services[&b].vars[&f].code_versions.history.len() <= MAX_NET_CLOCK_ENTRIES)
+    });
+    // The rejected candidate is consumed. A later receipt covering the same
+    // history is still over capacity; failure must not spin the batch loop.
+    deliver(&mut consumer, "g", &oversized, 20);
+}

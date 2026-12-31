@@ -12,7 +12,8 @@ Sources. It contains two maps keyed by the producer's service identity and
 member name:
 
 - `reads` identifies the declarations whose code contributes to this reactive
-  value, including its own declaration. Initialization starts at version zero.
+  value, including its own declaration. First creation starts at version zero; service replacement allocates a new
+  generation and retains the previous installed and cached histories.
 - `history` records lower bounds on the declaration versions selected by
   patches the value has observed. A patch contributes all the declarations
   installed together, not just the producer that happens to deliver first.
@@ -43,7 +44,9 @@ input. The consumer's own declaration must satisfy the same check. A
 successfully evaluated def carries the joined receipt, so diamonds and
 longer paths retain the constraint.
 
-Once an edge incorporates a code history, a delayed receipt that goes
+Pending pairs are ordered by data and code history together: ahead in at
+least one and behind in neither. Adopting an input also removes pending pairs
+that are now behind it. Once an edge incorporates a code history, a delayed receipt that goes
 backwards on one of its contributing declarations is refused. Batch selection
 also preserves the histories of retained inputs and the previous result, so
 an old value queued before adoption cannot later undo it. Only their histories
@@ -56,7 +59,10 @@ Lookup replies and reactive `Update` messages carry these receipts. Identities
 remain strings on the wire; they are not reinterpreted in the receiver's
 interner. Receipt dimensions, counters and identity lengths are validated at
 the receiving boundary. Local patch installation checks these bounds before
-mutating code. These fields are required on the wire; mixed old/new binaries
+mutating code. Locally joined receipts are also checked before initialization,
+memoisation, recomputation, and write installation. Transaction-history unions
+are checked before retention. Exceeding capacity fails the operation; it is not
+history collection or a guarantee of continued progress. These fields are required on the wire; mixed old/new binaries
 are not wire-compatible.
 
 ## Transactions
@@ -66,7 +72,7 @@ patch. Transactions accumulate code history through local reads, remote
 lookup replies and participant action replies. The commit carries that
 history to every participant. Written vars retain it as a causal lower bound,
 without becoming reactive dependencies of the code that computed their
-stored value. Top-level statement execution retains this history between
+stored value. Reads of buffered writes carry that causal history too. Top-level statement execution retains this history between
 statements alongside the existing data clock. The public `execute_statement`
 API therefore takes both histories, and callers must retain both.
 
@@ -91,3 +97,7 @@ code installation (J2/J3), interface checking (IB and H1), or dependent voting
 (J4). In particular it does not enable cross-node type or kind changes, or
 claim that main's local-then-forward installation is atomic. Incarnation and
 restart recovery retain the decision layer's separate obligations.
+
+The [model-gap assessment](code-version-model-gap.md) evaluates the proposed
+clock representation changes, the missing refinement argument, and a path
+through SC, M3, and J2/J3.

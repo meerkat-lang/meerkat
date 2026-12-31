@@ -63,7 +63,7 @@ impl ManagerHandle {
             }
         };
         if let Some(tid) = tid {
-            self.with(|m| m.record_code_history(tid, &entry.3));
+            self.with(|m| m.record_code_history(tid, &entry.3))?;
         }
         if let Some(frame) = frames.last_mut() {
             frame.reads.insert((service, member), entry.clone());

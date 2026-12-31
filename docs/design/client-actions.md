@@ -2,13 +2,11 @@
 
 ## Motivation
 
-A Meerkat service can already render HTML through the `html` definition, and a
-browser client renders that markup and re-renders it reactively when the
-underlying values change.  What it cannot do is send anything back: the page is
-a view, not an interface.  Every state change in the web client demo has to be
-triggered by a separate process.
+A Meerkat service renders HTML through its `html` definition. Browser events
+invoke actions, whose writes propagate back into the page. HTML values carry
+an element tree, with handlers attached to the element that declares them.
 
-This document proposes a language extension that lets a service bind an action
+This document describes a language extension that lets a service bind an action
 to a user interface event, so that clicking a button in the browser runs an
 action -- on the client, or on the server that the client is connected to.
 
@@ -30,10 +28,10 @@ Remote invocation already exists.  `remote_action` accepts a `ServiceNetId`, the
 action's statements, and an environment -- the same three things an
 `ActionClosure` stores.
 
-What is missing is a way to write the binding in source, and a place for the
-rendered HTML to carry it.
+Source templates bind these actions to elements; evaluated HTML retains the
+bindings beside its text and attributes.
 
-## Proposed syntax
+## Syntax
 
 An event attribute in an HTML template takes an interpolated expression that
 evaluates to an action:
@@ -87,42 +85,44 @@ server, which recomputes `s1.y`, which pushes an update to the subscribed
 client, which recomputes `z` and re-renders `html`.  The click is the only new
 step; everything after it already works.
 
-## Required change to the HTML representation
+## Structured HTML representation
 
-An `Html` value is currently backed by a single rendered string.  A string can
-carry the text `z = 4`, but it cannot carry a reference to an action closure, so
-there is nowhere for an event handler to live.
+`HtmlTemplate` keeps its embedded expressions for name resolution and effects
+analysis, and a parsed tree whose interpolation slots refer to those
+expressions. `Html` contains evaluated text nodes and elements with ordinary
+attributes or event handlers. The WASM renderer creates DOM nodes and
+attaches each listener to its own element. A reactive replacement rebuilds
+both markup and handlers; handler values participate in HTML equality even
+when the visible text is unchanged. Focus and input/textarea selection, including
+direction, are restored at the same element-tree position when that control is
+replaced. Text-node changes do not shift this position. The renderer suppresses
+change/blur events caused by replacement and the single queued select event
+caused by restoring a selection; later user selections still invoke actions.
+This is positional restoration, not a keyed DOM diff.
 
-This proposal therefore requires `Html` to become a structured tree: elements
-with attributes, where an attribute value is either text or a Meerkat value.
-Event attributes hold action values; everything else renders as it does today.
-Rendering to the DOM then walks the tree and attaches real event listeners
-instead of splicing strings together.
+Interpolated strings become text content or attribute values, never markup.
+Interpolated `Html` values contribute their already-structured nodes. Display
+and `as_str` serialize escaped markup without handlers. String interpolation
+now displays the string contents without the quotes used by general value
+display. Other values retain their interner-aware formatting.
 
-The `Html` module was written with this in mind.  Its documentation states that
-the representation is private precisely so that it can change later, and names a
-structured tree as the anticipated direction.
+The initial parser accepts explicitly nested elements, void elements,
+self-closing tags, comments, quoted or unquoted attributes, and ordinary text.
+It checks matching tags, duplicate attributes, and nesting depth. Literal
+`amp`, `lt`, `gt`, `quot`, `apos`, `nbsp`, and numeric character references
+are decoded. It does not implement the browser's optional-end-tag repair or
+the complete HTML named-entity catalogue. Source markup must state its tree.
+Interpolated expressions support line comments and nested block comments.
+Script elements are rejected: constructing live script nodes would execute
+code that was inert in the previous string renderer. SVG elements use the SVG
+namespace, preserve case-sensitive names such as `viewBox`, and switch back
+to the HTML namespace inside `foreignObject`.
 
-Existing consumers treat `Html` as text, and that does not change: `as_str` and
-the `Display` impl still produce the rendered visible content, and the AST
-printer and any text encoding serialize that content. A handler is not part of
-that text. It is carried on the tree node rather than spliced into the string,
-so a printer or a text-only consumer sees the markup without the handler and
-never serializes an action as markup. Within a single node a handler is just the
-action (or lambda) value the node holds; how a handler reference travels between
-nodes is the transport question the separate trust-boundary issue covers.
-
-A tree alone does not make rendering safe.  If the renderer walks the tree and
-concatenates it back into a string, the current injection risk is preserved.
-The design therefore requires that rendering go through DOM APIs that treat
-values as data: interpolated text is set as text content, ordinary attributes
-are set as attribute values, and neither is parsed as markup.  Under that rule a
-dynamically computed value cannot introduce elements or event handlers,
-regardless of what it contains.
-
-If a service ever needs to emit markup that should be parsed as HTML, that has
-to be a distinct and explicitly named construct rather than the default
-behaviour of interpolation, so that the trusted case is visible in the source.
+Boolean-valued interpolations in boolean attributes such as `checked`,
+`disabled` and `selected` add or omit that attribute. An input with `onchange`
+must have a literal `type` if it specifies one, so its bool/string payload
+contract is known during checking. Invalid handler values are reported during
+browser rendering rather than silently ignored.
 
 ## Handlers and the browser trust boundary
 
@@ -160,7 +160,7 @@ field wants to hand the action what the user typed or toggled, so the handler
 takes that value as an argument:
 
 ```meerkat
-pub def html = (<input type="text" oninput={(s) => set_name(s)} />);
+pub def html = (<input type="text" oninput={fn(s: string) => set_name(s)} />);
 ```
 
 Resolution: the expression for an event attribute is either an action, or a
@@ -181,9 +181,8 @@ supported subset:
 
 Any other attribute beginning with `on` is accepted with a no-argument action.
 An attribute in the value-carrying subset requires a lambda whose argument type
-matches the payload, and the compiler rejects a mismatch. The lambda form above
-is illustrative; the concrete syntax follows Meerkat's existing lambda
-expression and is fixed during implementation.
+matches the payload, and the compiler rejects a mismatch. The lambda form uses
+Meerkat's existing `fn` expression syntax.
 
 This subsumes the earlier question of how an event value reaches the action: it
 arrives as the lambda's argument, needing no change to how actions themselves
@@ -226,6 +225,8 @@ the text it displays.
 `meerkat/tests/client_button.mkt` demonstrates the design.  It defines a service
 whose `html` renders a value together with a button bound to an action on an
 imported service.  It works in the browser client, and `scripts/test_browser.py`
-clicks its button in headless Chromium.  The rest of the design (binding each
-handler to its element, value-carrying events, reactive handler bindings) is
-#271.
+clicks its button in headless Chromium. `client_controls.mkt` adds separate
+local and server buttons, text inputs, a textarea, a checkbox, and SVG. The
+browser regression checks their distinct actions, reactive rebinding, focus
+and caret preservation during typing, selection-event counts, SVG namespaces,
+and text/attribute interpolation.

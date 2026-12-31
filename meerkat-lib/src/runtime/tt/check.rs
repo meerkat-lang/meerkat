@@ -1299,7 +1299,31 @@ impl<'a, 'b> Context<'a, 'b> {
                 | Value::Record { .. }
                 | Value::Range { .. } => Self::infer_value(val, type_depth),
             },
-            Expr::Html(_) => Ok(Type::String),
+            Expr::Html(template) => {
+                let handlers = template.handler_exprs();
+                for (expr, payload) in &handlers {
+                    use crate::runtime::html::EventPayload;
+                    let expected = match payload {
+                        EventPayload::None => Type::Unit,
+                        EventPayload::String => {
+                            Type::Func(Box::new(Type::String), Box::new(Type::Unit))
+                        }
+                        EventPayload::Bool => {
+                            Type::Func(Box::new(Type::Bool), Box::new(Type::Unit))
+                        }
+                    };
+                    self.check_expr(expr, &expected, env)?;
+                }
+                for expr in template.embedded_exprs() {
+                    if !handlers
+                        .iter()
+                        .any(|(handler, _)| std::ptr::eq(*handler, expr))
+                    {
+                        self.infer(expr, env, type_depth)?;
+                    }
+                }
+                Ok(Type::String)
+            }
             Expr::Variable { name } => {
                 if let Some(ty) = env.find(*name) {
                     Ok(ty.clone())

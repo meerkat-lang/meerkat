@@ -66,14 +66,66 @@ fn skip_multi_line_comments<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Skip {
     Skip
 }
 
+/// Lexical trivia inside an interpolation. Both HTML scanners use this so
+/// strings and nested comments cannot change brace or parenthesis depth.
+#[derive(Default)]
+pub(super) struct InterpolationLex {
+    string: bool,
+    line_comment: bool,
+    block_depth: usize,
+    skip_next: bool,
+}
+impl InterpolationLex {
+    pub(super) fn structural(&mut self, c: char, next: Option<char>) -> bool {
+        if self.skip_next {
+            self.skip_next = false;
+            return false;
+        }
+        if self.line_comment {
+            if matches!(c, '\n' | '\r') {
+                self.line_comment = false;
+            }
+            return false;
+        }
+        if self.block_depth > 0 {
+            if c == '/' && next == Some('*') {
+                self.block_depth += 1;
+                self.skip_next = true;
+            } else if c == '*' && next == Some('/') {
+                self.block_depth -= 1;
+                self.skip_next = true;
+            }
+            return false;
+        }
+        if self.string {
+            if c == '"' {
+                self.string = false;
+            }
+            return false;
+        }
+        match (c, next) {
+            ('"', _) => self.string = true,
+            ('/', Some('/')) => {
+                self.line_comment = true;
+                self.skip_next = true;
+            }
+            ('/', Some('*')) => {
+                self.block_depth = 1;
+                self.skip_next = true;
+            }
+            _ => return true,
+        }
+        false
+    }
+}
+
 // #39: Lex an html literal of the form `( <...> )`. The opening `(` and the
 // following `<` have already been consumed by the token regex. Starting with
 // paren depth 1 (for that `(`), scan forward until the matching `)` brings the
 // depth back to 0, then return the inner slice (between the outer parens).
 // Balanced parens inside the literal (e.g. in a `{ f(x) }` interpolation) do
-// not terminate it; only the final unbalanced `)` does. Known limitation: a
-// literal `)` inside a string inside an interpolation is not accounted for and
-// would terminate the literal early; the current examples do not hit this.
+// not terminate it; quoted attribute values and expression strings are skipped.
+// Unbalanced parentheses in ordinary markup text remain unsupported (#400).
 fn lex_html_literal<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Option<&'b str> {
     // On entry the current token is `(` + optional whitespace + `<`, so paren
     // depth is 1 for that opening `(`. `remainder()` is the source after the
@@ -81,10 +133,32 @@ fn lex_html_literal<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Option<&'b str> {
     // inside a `{ f(x) }` interpolation do not terminate the literal).
     let rem = lex.remainder();
     let mut depth: isize = 1;
-    for (consumed, &byte) in rem.as_bytes().iter().enumerate() {
-        match byte {
-            b'(' => depth += 1,
-            b')' => {
+    let mut braces = 0usize;
+    let mut in_tag = true;
+    let mut quote = None;
+    let mut chars = rem.char_indices().peekable();
+    let mut expression = InterpolationLex::default();
+    while let Some((consumed, c)) = chars.next() {
+        if braces > 0 && !expression.structural(c, chars.peek().map(|(_, c)| *c)) {
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if braces == 0 && in_tag && matches!(c, '"' | '\'') {
+            quote = Some(c);
+            continue;
+        }
+        match c {
+            '{' => braces += 1,
+            '}' => braces = braces.saturating_sub(1),
+            '<' if braces == 0 => in_tag = true,
+            '>' if braces == 0 => in_tag = false,
+            '(' => depth += 1,
+            ')' => {
                 depth -= 1;
                 if depth == 0 {
                     // Extend the token through the closing `)` (a byte count;

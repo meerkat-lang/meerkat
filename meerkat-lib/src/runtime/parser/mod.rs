@@ -202,15 +202,15 @@ pub fn parse_template(
                 text.truncate(*start);
             }
             builder.push_text(std::mem::take(&mut text).as_str());
-            // #39: brace depth counting does not account for a `}` inside a
-            // string literal within the interpolation (e.g. `{ "}" }`); such a
-            // brace would desync the counter. This mirrors the analogous
-            // paren-depth limitation documented in the html lexer; making both
-            // string-aware is tracked as a follow-up.
             let mut depth: usize = 1;
             let mut frag = String::new();
             let mut closed = false;
-            for (_, ic) in chars.by_ref() {
+            let mut lexical = lex::InterpolationLex::default();
+            while let Some((_, ic)) = chars.next() {
+                if !lexical.structural(ic, chars.peek().map(|(_, c)| *c)) {
+                    frag.push(ic);
+                    continue;
+                }
                 match ic {
                     '{' => {
                         depth += 1;
@@ -253,7 +253,9 @@ pub fn parse_template(
         }
     }
     builder.push_text(text.as_str());
-    Ok(builder.build())
+    let template = builder.build();
+    template.validate()?;
+    Ok(template)
 }
 
 /// #39: Parse a single interpolation fragment into an `Expr` using the public
@@ -533,11 +535,11 @@ mod tests {
         for (source, markup) in [
             (
                 "<button onclick=\"{bump}\">go</button>",
-                "<button >go</button>",
+                "<button>go</button>",
             ),
             (
                 "<button onclick='{bump}' class=\"wide\">go</button>",
-                "<button  class=\"wide\">go</button>",
+                "<button class=\"wide\">go</button>",
             ),
         ] {
             let mut interner = Interner::new();

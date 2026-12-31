@@ -71,18 +71,28 @@ fn skip_multi_line_comments<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Skip {
 // paren depth 1 (for that `(`), scan forward until the matching `)` brings the
 // depth back to 0, then return the inner slice (between the outer parens).
 // Balanced parens inside the literal (e.g. in a `{ f(x) }` interpolation) do
-// not terminate it; only the final unbalanced `)` does. Known limitation: a
-// literal `)` inside a string inside an interpolation is not accounted for and
-// would terminate the literal early; the current examples do not hit this.
+// not terminate it; only the final unbalanced `)` does. Inside `{ ... }`
+// interpolations, `"` toggles string state without backslash escapes to match
+// `Token::StrLit` (`"[^"]*"`).
 fn lex_html_literal<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Option<&'b str> {
     // On entry the current token is `(` + optional whitespace + `<`, so paren
     // depth is 1 for that opening `(`. `remainder()` is the source after the
-    // `<`; scan it for the matching `)`, counting balanced parens (so parens
-    // inside a `{ f(x) }` interpolation do not terminate the literal).
+    // `<`; scan it for the matching `)`.
     let rem = lex.remainder();
     let mut depth: isize = 1;
+    let mut brace_depth: usize = 0;
+    let mut in_string = false;
     for (consumed, &byte) in rem.as_bytes().iter().enumerate() {
+        if in_string {
+            if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
         match byte {
+            b'"' if brace_depth > 0 => in_string = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
             b'(' => depth += 1,
             b')' => {
                 depth -= 1;
@@ -358,6 +368,58 @@ mod html_lex_tests {
                 Token::Ident("b"),
                 Token::Ident("c"),
             ]
+        );
+    }
+
+    #[test]
+    fn test_html_literal_ignores_delimiters_in_interpolation_strings() {
+        for src in [
+            r#"(<p>{")"}</p>)"#,
+            r#"(<p>{"("}</p>)"#,
+            r#"(<p>{"}"}</p>)"#,
+            r#"(<p>{"{"}</p>)"#,
+            r#"(<p>{"})"}</p>)"#,
+            r#"(<p>{")"} {"("}</p>)"#,
+            r#"(<button onclick={action { let s = "})"; }}>go</button>)"#,
+            r#"(<button onclick="{action { let s = "})"; }}">go</button>)"#,
+            r#"(<button onclick='{action { let s = "})"; }}'>go</button>)"#,
+        ] {
+            assert_eq!(
+                lex_all(src),
+                vec![Token::HtmlLit(&src[1..src.len() - 1])],
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_html_literal_matches_strlit_backslash_and_markup_quotes() {
+        // Token::StrLit is `"[^"]*"` (no backslash escapes), so `\` before `"`
+        // is literal and the quote still closes the string.
+        let trailing_bs = r#"(<p>{"a\"}</p>)"#;
+        assert_eq!(
+            lex_all(trailing_bs),
+            vec![Token::HtmlLit(&trailing_bs[1..trailing_bs.len() - 1])]
+        );
+
+        let closed_before_paren = r#"(<p>{"a\")</p>)"#;
+        let toks = lex_all(closed_before_paren);
+        assert_eq!(toks.first(), Some(&Token::HtmlLit(r#"<p>{"a\""#)));
+
+        let markup_quote = r#"(<p>5" tall</p>)"#;
+        assert_eq!(
+            lex_all(markup_quote),
+            vec![Token::HtmlLit(&markup_quote[1..markup_quote.len() - 1])]
+        );
+    }
+
+    #[test]
+    fn test_html_literal_unterminated_string_in_interpolation() {
+        let toks = lex_all(r#"(<p>{"unterminated)</p>)"#);
+        assert!(
+            !toks.iter().any(|t| matches!(t, Token::HtmlLit(_))),
+            "unterminated string must not yield HtmlLit: {:?}",
+            toks
         );
     }
 }

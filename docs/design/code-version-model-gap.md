@@ -42,7 +42,14 @@ candidate after a transient oversized delivery. It does not cure monotonically
 growing history: later receipts from an honest producer still contain the
 dimensions that overflowed the join. Dropping a dependency can stop requiring
 its rejected input, but cannot erase already observed history. Progress under
-sustained growth needs reclamation or a different representation.
+sustained dimensional growth needs reclamation or a different representation.
+Dimensions count distinct declaration identities in the causal past, including
+removed-member tombstones, not patches: repeatedly updating the same names
+advances counters without adding keys. The 8,192-entry bound therefore limits
+causal footprint, which may span services and exceed the current live program's
+size. A fixed footprint below the limit avoids this source of exhaustion, but
+does not imply indefinite progress: counters are finite too. Reclamation can
+wait for the first paper only under explicit footprint and counter bounds.
 Nor does local preflight make distributed commit atomic. A participant can
 still refuse a commit after another node has installed it; finalization must
 collect and check the complete receipt before the durable decision, alongside
@@ -83,7 +90,7 @@ proofs relating the runtime to it.
 | Combined-event clocks under changing code | Define a complete data/code stamp incorporating initializer-read history and earlier installations. Establish event reconstruction, version selection, and agreement as dependencies change, including code-only patches, multi-member patches, unchanged producers, and delayed values. Paired clocks and tagged coordinates are alternative encodings of this contract. | Extend §7 to §§5–6's installation model; M3 supplies executable checks or the plan's reviewed argument with targeted tests. |
 | Cached values and immutable versions | Give an abstraction for current code, cached old values, retained inputs, and pending messages. Explain failed recomputation and consistent publication of unchanged ancestors used during final def evaluation. Historical state retained only in the proof is the first approach to investigate. | Runtime-to-model simulation, with finalization obligations in I/J3 and M2. |
 | History of transactional def reads | Order a transaction after the history of the snapshot it actually reads, including when that snapshot is newer than the def's reactive cache. B addresses initializer reads; ordinary data transactions need the same rule review. | Client-Transaction and its clock counterpart; A0/M1's transcription review, coordinated with SC. |
-| Evaluated versus static dependencies | Justify a pulled value whose receipt records only evaluated dependencies, or change the implementation to obtain the model's full static observation. Preserve guards, function lookups, and every actual dependency in any path-sensitive extension. | Agreement/evaluation rules and M3; applies to fixed-code reads as well as updates. |
+| Evaluated versus static dependencies | Justify a pulled value whose receipt records only evaluated dependencies, or change the implementation to obtain the model's full static observation. Preserve guards, function lookups, and every actual dependency in any path-sensitive extension. | A0/#408's fixed-code reconciliation decision before M1's refinement mapping relies on it; M3 extends that decision to changing code. |
 | Failure and resource bounds | Separate safety from completion. State how failed recomputation, queue eviction, and receipt exhaustion map to abstract behavior, and the delivery, capacity, successful-evaluation, and scheduling assumptions needed for progress. | Simulation and theorem hypotheses; explicit failure/stall cases in model checks. |
 
 ### Transactional reads must carry the computed snapshot's history
@@ -209,12 +216,38 @@ that preserves the existing wire format would not require that break.
 
 ### Paired clocks and event boundaries
 
+Prefer **code as data at the logical level**: a patch transaction writes
+declaration coordinates as well as initialized value coordinates, and each
+def evaluation observes its own declaration coordinate. Every observation
+carries the full event stamp, including initializer-read causality. This gives
+SC one causal contract for code and data, while preserving the distinction
+between declaration identity and a value write.
+
 A unified clock with tagged data/code coordinates and a pair of clocks can
 represent the same event stamp. Paired clocks minimize disruption to the
 current runtime; a unified clock may simplify the model's event-reconstruction
 notation. Neither is sound if it treats code and value causality as independent:
 initializer reads and code-derived writes cross that boundary. Define the
-complete stamp of each event first, then prove either encoding preserves it.
+complete stamp of each event first, then prove the chosen encoding preserves it.
+SC/M3 should decide the encoding and counter rules before J3 implements them.
+Prefer tagged coordinates for the reference model; paired runtime maps remain
+an option if they implement that same contract at every event boundary.
+
+This is more than representation work. Merging maps alone neither propagates
+an installation's full history nor makes a transactional read use `H*_f`
+instead of a stale `A_f`. The latter defect exists even with fixed code and one
+clock. Changing graphs, historical typing, and the single-slot simulation also
+remain proof obligations after unification.
+
+Relevant precedents are Rae et al.'s
+[online schema change in F1](https://www.vldb.org/pvldb/vol6/p1045-rae.pdf)
+(VLDB 2013), which coordinates compatible schema transitions with data access,
+and Neamtiu et al.'s
+[transactional version consistency](https://www.cs.ucr.edu/~neamtiu/pubs/ctxeffs-tr.pdf)
+(POPL 2008; linked full technical report), which makes a transaction appear to
+execute under one code version. These motivate a common contract; neither
+establishes Meerkat's proposed code-coordinate clock correspondence. F1 also
+bounds schema lag, so it is not a solution for indefinitely disconnected peers.
 
 [SC's PR #407](https://github.com/meerkat-lang/meerkat/pull/407), checked at
 `875e6cc`, compares a combined event (B) with a mapping to separate installation
@@ -286,14 +319,65 @@ counter through deletion/recreation. Both schemes need an incarnation or
 persisted generation across restart. For a distributed patch, all owners must
 first agree on one event and its complete code/data stamp, then publish it
 through the decision protocol. Sending the union in `Commit` after an owner
-has already published is too late. Choose counter representation with J2/J3's
-finalized event protocol rather than treating a per-member increment as that
-protocol.
+has already published is too late. Settle counter representation with SC/M3,
+checking its feasibility against M2's finalization protocol before J3 starts.
+A per-member increment alone does not implement that protocol.
+
+### Installation alternatives and disconnected operation
+
+Keep per-declaration fencing for propagation, alongside J2/J3's coordinated
+commit among owners. A barrier or quiescence protocol over all subscribers
+would put a slow or disconnected reader on the installation's critical path.
+Per-edge markers can delimit versions, but the current transport opens a new
+libp2p substream per message and sends concurrently (`net/actor.rs`,
+`spawn_send`); it provides no message-level FIFO guarantee. Markers would need
+sequencing and reordering rules, or an ordered transport. A global epoch with
+an equality gate would also invalidate unchanged producers' receipts; a more
+selective compatibility rule could avoid that, at additional protocol cost.
+These alternatives remain possible, but none removes the need to relate
+concrete publication and historical observations to SC's atomic event.
+
+The [roadmap's later priorities](../plan/roadmap.md#later-priorities) include
+disconnected operation and upgrades over time. Preserve room for mixed program
+versions: J3's interface-preserving installation must not require every passive
+subscriber to acknowledge or quiesce. Required owners and transaction
+participants still take part in the decision protocol; their disconnection
+can prevent completion. This constraint does not grant offline transactions
+access to unavailable owners or bypass J4's compatibility checks for dependent
+clients when interfaces change.
+
+Supporting old programs needs version identities, compatibility or translation
+at boundaries, and an explicit retention/rejoin policy. Ajmani, Liskov and
+Shrira's [simulation objects](https://doi.org/10.1007/11785477_26) (ECOOP 2006)
+and [Cambria's schema lenses](https://www.inkandswitch.com/cambria/) are useful
+starting points for compatibility across versions. Retaining a cached value
+with an old receipt is weaker than executing old code. Ghost state is proof
+bookkeeping, not retained executable code or an implementation of adapters;
+multiversion execution would need its own refinement argument. Program-version
+compatibility also does not imply compatibility between runtime wire formats.
+
+Reclamation cannot simply wait forever for every disconnected peer to confirm
+a stability frontier. Define which old versions remain supported and how a
+returning peer is validated, migrated, or required to resnapshot before
+discarding history it may still need. Timeout alone is not evidence that old
+messages are safe. Offline writes and independently evolving code add further
+questions about authority, conflict resolution, and reconciling branches;
+V1's ordered per-name generations do not settle them. These are future work,
+not additions to the first paper's completion criteria.
 
 ### Dynamic dependencies and typing need explicit choices
 
 Pushed recomputation uses graph inputs; pulled memoisation records evaluated
 reads. In `if c then g else h`, a pull through the `g` branch omits `h`.
+This fixed-code difference predates V1 (#305). Follow the reconciliation
+decision requested in [A0's PR #408](https://github.com/meerkat-lang/meerkat/pull/408)
+before M1's refinement mapping relies on its static reads, locks, and base
+clock. M3 should extend that decision, not choose a separate discipline for
+updates. Compare static and evaluated reads in a guarded-def instance and
+retain counterexamples; passing bounded checks motivates a semantic amendment
+and proof, rather than establishing the general result. Keep propagation's
+static batch selection separate from the proposed subscription changes (#306).
+
 Section 5's agreement nevertheless requires a witness for every static
 dependency. A path-sensitive model could justify omitting `h` if it records
 and preserves the guard, function lookup, and every actual dependency, and
@@ -323,9 +407,10 @@ that change belongs to milestone 2's interface-preserving subset.
    for that intended language behavior, including its commutation premises.
    Review ordinary transactional-read history alongside SC, as described in
    "Remaining obligations after SC"; it also affects the fixed-code model.
-3. Build M3's small executable reference model with explicit event IDs and
-   versioned nodes. Compare runtime traces under reordered deliveries,
-   dependency addition/removal, repeated replacements, failed recomputation,
+3. Extend the A0/M1 TLA+ framework with M3's versioned nodes and complete event
+   stamps, rather than introduce a separate reference formalism. Use TV's TLC
+   trace-validation approach for selected runtime executions under reordered
+   deliveries, dependency addition/removal, repeated replacements, failed recomputation,
    unchanged producers, and code-derived writes. Include queue and receipt
    exhaustion as explicit error/stall outcomes. State-by-state agreement and
    stale-input exclusion matter as well as final values.
@@ -335,8 +420,9 @@ that change belongs to milestone 2's interface-preserving subset.
    Prove completion separately under the stated resource and
    delivery assumptions; model checking supplies counterexamples and bounded
    evidence, not an unbounded proof.
-5. Extend that bridge through J2/J3's common cross-owner decision and stamp,
-   then add restart/incarnation and safe reclamation. Dropping historical
+5. Decide the stamp encoding and counters in SC/M3 before J3 implementation;
+   extend the bridge through J2/J3's common cross-owner decision and stamp.
+   Later add restart/incarnation and safe reclamation. Dropping historical
    dimensions requires a stability frontier, epoch, or equivalent evidence
    that delayed messages cannot need them. Zero elision helps untouched
    programs but does not collect nonzero causal history or source identities.

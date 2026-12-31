@@ -522,6 +522,11 @@ Each gates the slices named:
   a freshly computed snapshot carries its actual read history even when the
   def's reactive cache is stale. Coordinate the ordinary Client-Transaction
   rule and clock rule with SC's treatment of initializer reads.
+  Resolve the fixed-code static/evaluated-read mismatch raised in #408 before
+  M1's refinement mapping relies on A0's reads, locks and base clock (before
+  D2). Compare the disciplines on a guarded def, record counterexamples, and
+  choose a justified model amendment or implementation correction. M3 reuses
+  that decision for changing code; propagation subscriptions remain separate.
 - **M1b, propagation and per-node commit** (milestone 1). Before D3. Adds
   def delivery with vector clocks and the §7.3 check, checks glitch freedom
   in its cut form when each node releases its locks at its own commit, and
@@ -568,22 +573,34 @@ Each gates the slices named:
   [model-gap assessment](../design/code-version-model-gap.md#remaining-obligations-after-sc)
   separates acceptance of SC's event design from its formal rule changes and
   the remaining clock, observation, and refinement obligations.
+  Prefer code as data in the logical contract: patches write declaration
+  coordinates and evaluations observe their own declarations, carrying one
+  complete causal stamp. SC/M3 must decide the runtime encoding and counter
+  rules, checked against M2's finalization needs, before J3 implements them.
+  Tagged coordinates are the reference-model preference; paired runtime maps
+  are acceptable if they preserve the same complete stamp. Unification does
+  not itself fix stale read history or prove correspondence under graph changes.
 - **M3, version agreement (#295)** (milestones 2 and 3). Start before
   milestone 2's implementation relies on it. Models values from old code
   that are delayed or retained across a patch, including same-type
   replacements with unchanged data clocks, and checks glitch freedom and
   consistency across versions. The design's fixed-graph argument doesn't
-  cover this. Alternative: a reviewed argument with #295's targeted tests.
+  cover this. Prefer a TLA+ extension of the A0/M1 framework, with selected
+  runtime traces checked using TV's approach, avoiding another reference
+  formalism. Alternative: a reviewed argument with #295's targeted tests;
+  record that evidence limitation if chosen.
   Cover complete code/data event stamps, dependency addition/removal, and the
   mapping from cached and queued values to immutable declaration versions,
   including failed recomputation. Include the
   [cross-channel causality counterexample](../design/code-version-model-gap.md#cross-channel-causality-counterexample):
   a patch's defs must preserve its initializer-read data history through later
   reads and writes before claiming SC Alternative B's causal guarantee.
-  Resolve evaluated versus static dependency
-  observations explicitly. State safety separately from progress under queue
+  Extend A0/#408's decision on evaluated versus static dependency
+  observations. State safety separately from progress under queue
   and receipt bounds; bounded checks do not establish an unbounded clock
-  correspondence theorem. The
+  correspondence theorem. Receipt dimensions count distinct causal identities,
+  including tombstones, rather than patches; progress assumptions must bound
+  both footprint and counters. The
   [assessment](../design/code-version-model-gap.md#remaining-obligations-after-sc)
   gives the proof obligations and alternatives. Milestones 4 and 5 extend
   this work to type and kind changes.
@@ -800,6 +817,18 @@ These slices replace unit J of the
 representation. J2 and J3 need the sequential plan's B, C (#293), E1, E2 and
 I, and Track D through D5; J3 also needs V1. J4 and J5 (stretch) also need
 its D2, H1 and H2.
+
+J3 uses the stamp encoding and counter rules settled by SC/M3. To preserve
+room for the [roadmap's disconnected-operation work](roadmap.md#later-priorities),
+interface-preserving installation must not wait for every passive subscriber
+to acknowledge or quiesce. Required owners and transaction participants still
+participate; their disconnection can prevent completion. Verify this distinction
+with a disconnected passive subscriber: a patch can complete, and delayed old
+values remain fenced after reconnect.
+J4's compatibility obligations remain separate. Mixed program versions,
+translation, retention/rejoin policy and offline-write reconciliation are later
+work, discussed in the
+[model-gap assessment](../design/code-version-model-gap.md#installation-alternatives-and-disconnected-operation).
 
 | Slice | Change | Evidence before merge |
 | --- | --- | --- |

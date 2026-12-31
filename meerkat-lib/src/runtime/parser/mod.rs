@@ -191,72 +191,62 @@ pub fn parse_template(
 ) -> Result<crate::runtime::html::HtmlTemplate, String> {
     let mut builder = crate::runtime::html::HtmlTemplateBuilder::new();
     let mut text = String::new();
-    let mut chars = raw.char_indices().peekable();
+    let mut cursor = 0;
 
-    while let Some((_, c)) = chars.next() {
-        if c == '{' {
-            // #153: detect an event-attribute prefix so the following
-            // interpolation becomes a handler, not rendered content.
-            let handler_event = trailing_event_attr(&text);
-            if let Some((_, start, _)) = &handler_event {
-                text.truncate(*start);
-            }
-            builder.push_text(std::mem::take(&mut text).as_str());
-            // Inside the interpolation, `"` toggles string state without
-            // backslash escapes to match `Token::StrLit` (`"[^"]*"`).
-            let mut depth: usize = 1;
-            let mut in_string = false;
-            let mut frag = String::new();
-            let mut closed = false;
-            for (_, ic) in chars.by_ref() {
-                frag.push(ic);
-                if in_string {
-                    if ic == '"' {
-                        in_string = false;
+    while let Some(relative_open) = raw[cursor..].find('{') {
+        let open = cursor + relative_open;
+        text.push_str(&raw[cursor..open]);
+        // #153: detect an event-attribute prefix so the following
+        // interpolation becomes a handler, not rendered content.
+        let handler_event = trailing_event_attr(&text);
+        if let Some((_, start, _)) = &handler_event {
+            text.truncate(*start);
+        }
+        builder.push_text(std::mem::take(&mut text).as_str());
+
+        let expression_start = open + 1;
+        let end = match lex::find_interpolation_end(&raw[expression_start..]) {
+            lex::InterpolationScan::Closed(end) => end,
+            error => {
+                return Err(match error {
+                    lex::InterpolationScan::UnterminatedString => {
+                        "Parse error: unterminated string literal in html interpolation".to_string()
                     }
-                    continue;
-                }
-                match ic {
-                    '"' => in_string = true,
-                    '{' => depth += 1,
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            frag.pop();
-                            closed = true;
-                            break;
-                        }
+                    lex::InterpolationScan::Unterminated => {
+                        "Parse error: unterminated { } interpolation in html literal".to_string()
                     }
-                    _ => {}
-                }
-            }
-            if !closed {
-                return Err(if in_string {
-                    "Parse error: unterminated string literal in html interpolation".to_string()
-                } else {
-                    "Parse error: unterminated { } interpolation in html literal".to_string()
+                    lex::InterpolationScan::ClosingParen(_) => {
+                        "Parse error: unexpected ) in html interpolation".to_string()
+                    }
+                    lex::InterpolationScan::InvalidToken => {
+                        "Parse error: invalid token in html interpolation".to_string()
+                    }
+                    lex::InterpolationScan::Closed(_) => unreachable!(),
                 });
             }
-            let expr = parse_expr_fragment(frag.trim(), interner)?;
-            match handler_event {
-                Some((event, _, quote)) => {
-                    // The quotes belong to the handler, so the closing one must
-                    // not end up in the following literal text.
-                    if let Some(quote) = quote {
-                        if chars.next_if(|&(_, c)| c == quote).is_none() {
-                            return Err(format!(
-                                "Parse error: expected closing {quote} after {event} handler in html literal"
-                            ));
-                        }
+        };
+        let close = expression_start + end - 1;
+        let expr = parse_expr_fragment(raw[expression_start..close].trim(), interner)?;
+        cursor = expression_start + end;
+
+        match handler_event {
+            Some((event, _, quote)) => {
+                // The quotes belong to the handler, so the closing one must
+                // not end up in the following literal text.
+                if let Some(quote) = quote {
+                    if !raw[cursor..].starts_with(quote) {
+                        return Err(format!(
+                            "Parse error: expected closing {quote} after {event} handler in html literal"
+                        ));
                     }
-                    builder.push_handler_with_quote(event, quote, expr);
+                    cursor += quote.len_utf8();
                 }
-                None => builder.push_expr(expr),
+                builder.push_handler_with_quote(event, quote, expr);
             }
-        } else {
-            text.push(c);
+            None => builder.push_expr(expr),
         }
     }
+    text.push_str(&raw[cursor..]);
     builder.push_text(text.as_str());
     Ok(builder.build())
 }
@@ -624,6 +614,34 @@ mod tests {
             )
             .unwrap();
         assert_eq!(html.as_str(), r#"<p>"a\""}</p>"#);
+    }
+
+    #[test]
+    fn test_parse_template_ignores_comments_and_nested_html_context() {
+        use crate::ast::Expr;
+
+        for source in [
+            r#"<p>{ /* say " } ) /* nested */ */ 1 }</p>"#,
+            concat!("<p>{ 1 // say \" }", "\n + 2 }</p>"),
+            r#"<p>{ "/* } */" }</p>"#,
+            r#"<p>{ "// } /*" }</p>"#,
+        ] {
+            let mut interner = Interner::new();
+            let template = parse_template(source, &mut interner).unwrap();
+            assert_eq!(template.embedded_exprs().count(), 1, "{source}");
+        }
+
+        for source in [
+            r#"<div>{(<p>5" tall</p>)}</div>"#,
+            r#"<div>{(<p title="x">text</p>)}</div>"#,
+            r#"<div>{(<p>{")"}</p>)}</div>"#,
+        ] {
+            let mut interner = Interner::new();
+            let template = parse_template(source, &mut interner).unwrap();
+            let expressions: Vec<&Expr> = template.embedded_exprs().collect();
+            assert_eq!(expressions.len(), 1, "{source}");
+            assert!(matches!(expressions[0], Expr::Html(_)), "{source}");
+        }
     }
 
     #[test]

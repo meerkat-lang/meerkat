@@ -2267,6 +2267,62 @@ async fn repl_resolves_services_without_session_bindings() {
     );
 }
 
+// `update` and `atomic` change a service the session declared (#326). A
+// watch shows each new value, and what the update reads is resolved without
+// the session's bindings
+#[tokio::test]
+async fn repl_updates_a_local_service() {
+    let (lines, errors) = repl(concat!(
+        "service s { var x = 1; pub def d = x + 1; } let x = 40;\n",
+        "watch s.d;\n",
+        "update s { var x = 5; }\n",
+        "atomic { update s { var x = 7; } update s { def d = x * 2; } }\n",
+        "s.d;\n",
+    ))
+    .await;
+    assert_eq!(errors, Vec::<String>::new());
+    assert_eq!(
+        lines,
+        [
+            "Service 's' loaded.",
+            "Watching: s.d (current value: 2)",
+            "Update applied.",
+            "[watch] s.d: 2 => 6",
+            "Update applied.",
+            "[watch] s.d: 6 => 14",
+            "14",
+        ]
+    );
+}
+
+// A rejected update changes nothing and keeps no locks: the session goes on
+// to write and update the same member
+#[tokio::test]
+async fn repl_continues_after_a_rejected_update() {
+    let (lines, errors) = repl(concat!(
+        "service s { var x: int = 1; pub def ready: bool = x > 0; pub def set = action { x = 2; }; }\n",
+        "update s { var x: int = 3; def ready: bool = \"yes\"; }\n",
+        "s.x; do s.set; s.x;\n",
+        "update missing { var x = 1; }\n",
+        "update s { var x: int = 4; } s.x;\n",
+    ))
+    .await;
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[0].starts_with("Update error: ")
+            && errors[0].contains("expected bool, found string"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].starts_with("Update error: ") && errors[1].contains("'missing'"),
+        "{errors:?}"
+    );
+    assert_eq!(
+        lines,
+        ["Service 's' loaded.", "1", "2", "Update applied.", "4"]
+    );
+}
+
 // An unresolved name fails only its own statement
 #[tokio::test]
 async fn repl_reports_unknown_names_and_keeps_bindings() {

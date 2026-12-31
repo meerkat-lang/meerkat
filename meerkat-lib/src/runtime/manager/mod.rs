@@ -1725,7 +1725,17 @@ impl Manager {
         if let Some(write) = self.txn(tid).written.get(&key) {
             let committed = &self.services[&service].vars[&member].value;
             // A buffered value still depends causally on this transaction's reads.
-            let mut versions = self.services[&service].code_versions[&member].clone();
+            let mut versions = self.services[&service]
+                .code_versions
+                .get(&member)
+                .cloned()
+                .ok_or_else(|| {
+                    EvalError::VarNotFound(format!(
+                        "Variable '{}' has no installed declaration in service '{}'",
+                        self.interner.get(member),
+                        self.interner.get(service)
+                    ))
+                })?;
             merge_code_history(&mut versions, &self.txn(tid).code_history);
             codec::validate_code_versions(&versions)
                 .map_err(|e| EvalError::RuntimeError(e.to_string()))?;

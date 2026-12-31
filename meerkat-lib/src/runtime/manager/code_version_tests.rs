@@ -80,6 +80,44 @@ async fn buffered_read_keeps_causal_history_without_adding_reactive_dependencies
 }
 
 #[tokio::test]
+async fn buffered_read_of_a_lock_placeholder_returns_an_error_without_poisoning_the_manager() {
+    let mut node = TestNode::new("service a { var x = 1; }").await;
+    let [a, x, missing] = node.syms(["a", "x", "missing"]);
+    node.with(|m| {
+        let tid = TxnId::new(m.node_id);
+        let execution = m.enter_txn(&tid);
+        // Peer write-lock requests allow placeholders for structural updates.
+        let groups = HashMap::from([(
+            "a".to_string(),
+            LockGroup {
+                service_level_lock: false,
+                reads: HashSet::new(),
+                writes: HashSet::from(["missing".to_string()]),
+            },
+        )]);
+        m.lock_locally(&tid, &groups).unwrap();
+        assert!(m.services[&a].vars.contains_key(&missing));
+        assert!(!m.services[&a].code_versions.contains_key(&missing));
+        let key = m.begin_write(a, missing, &tid).unwrap();
+        m.assign(key, Value::Int { val: 9 }, &tid);
+        assert!(matches!(
+            m.begin_read(missing, a, Some(&tid)),
+            Err(Blocked::Error(EvalError::VarNotFound(_)))
+        ));
+        m.release_all_locks(&tid);
+        m.leave_and_remove_txn(&tid, execution);
+    });
+    // A separate handle access still works after rejecting the bad read.
+    node.with(|m| {
+        assert!(m.txns.is_empty());
+        let Read::Done(entry) = m.begin_read(x, a, None).unwrap() else {
+            panic!("local read")
+        };
+        assert_eq!(entry.0, Value::Int { val: 1 });
+    });
+}
+
+#[tokio::test]
 async fn commit_preflights_all_writes_before_installing_or_entering_committing() {
     let mut node = TestNode::new("service a { var x = 1; var y = 2; }").await;
     let [a, x, y] = node.syms(["a", "x", "y"]);

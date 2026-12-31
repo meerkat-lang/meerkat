@@ -81,3 +81,34 @@ async fn runtime_refuses_a_remote_write_to_a_def() {
     assert_eq!(owner.stored_value(s, x), Value::Int { val: 5 });
     assert_eq!(owner.stored_value(s, d), Value::Int { val: 6 });
 }
+
+/// An action value a listening test node returns carries its dialable service
+/// address, so a peer can execute it without rebuilding the service URL.
+#[tokio::test]
+async fn a_test_node_returns_a_dialable_action_value() {
+    let (mut owner, owner_address) =
+        TestNode::listening("service s { var x = 0; pub def increment = action { x = x + 1; }; }")
+            .await;
+    let (mut client, _) = TestNode::listening("service c { var y = 0; }").await;
+    let [owner_s, x] = owner.syms(["s", "x"]);
+    let [s, increment, c] = client.syms(["s", "increment", "c"]);
+    client.import("s", &owner_address);
+    let action = tokio::select! {
+        result = client.lookup(increment, s, None) => result,
+        _ = owner.serve() => unreachable!(),
+    }
+    .expect("the peer reads the owner's action value");
+    let Value::ActionClosure { service_net_id, .. } = &action else {
+        panic!("expected an action value, got {action:?}");
+    };
+    assert_eq!(service_net_id.0, format!("{}/s", owner_address.0));
+
+    let execute = [ActionStmt::Do(Expr::Literal { val: action })];
+    let result = tokio::select! {
+        result = client.execute_action(c, &execute) => result,
+        _ = owner.serve() => unreachable!(),
+    };
+    result.expect("the peer executes the returned action");
+    owner.wait_until(|manager| manager.txns.is_empty()).await;
+    assert_eq!(owner.stored_value(owner_s, x), Value::Int { val: 1 });
+}

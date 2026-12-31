@@ -481,16 +481,77 @@ impl Transaction {
             let read_clock = manager.transaction_history(manager.txn(tid)).0;
             manager.write_clock(read_clock, &write_set)?
         };
+        // Every declaration installed by this local commit belongs to the
+        // same patch. Its values carry the patch's complete version selection,
+        // so downstream joins cannot observe only half of a multi-member edit.
+        // Only locally installed declarations allocate generations. Histories
+        // also contain peer counters, which must not advance this node's clock:
+        // an accepted remote counter at the wire limit would exhaust all later
+        // local patches if it participated in this maximum.
+        let generation = manager.next_code_generation()?;
+        let mut history: std::collections::BTreeMap<String, u64> = declared(&self.updates)
+            .flat_map(|(svc, decls)| decls.iter().map(move |decl| (*svc, decl.name())))
+            .filter_map(|(svc, member)| {
+                manager
+                    .services
+                    .get(&svc)
+                    .map(|service| (service.code_identity(member, &manager.interner), generation))
+            })
+            .collect();
+        // A later patch includes the earlier patches whose declarations it
+        // replaces, and the code histories observed by its initializers. Installed
+        // declarations and cached values can differ after a failed recomputation.
+        for versions in declared(&self.updates)
+            .flat_map(|(svc, decls)| {
+                decls.iter().flat_map(|decl| {
+                    let service = manager.services.get(svc);
+                    [
+                        service.and_then(|s| s.code_versions.get(&decl.name())),
+                        service.and_then(|s| {
+                            s.vars.get(&decl.name()).map(|state| &state.code_versions)
+                        }),
+                    ]
+                    .into_iter()
+                    .flatten()
+                })
+            })
+            .chain([&manager.txn(tid).code_history])
+        {
+            for (name, version) in &versions.history {
+                let known = history.entry(name.clone()).or_default();
+                *known = (*known).max(*version);
+            }
+        }
+        // Reject an unrepresentable receipt before mutating installed code.
+        crate::net::codec::validate_code_versions(&crate::runtime::txn::CodeVersions {
+            reads: Default::default(),
+            history: history.clone(),
+        })
+        .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+        for (svc, decls) in declared(&self.updates) {
+            if let Some(service) = manager.services.get_mut(svc) {
+                for decl in decls {
+                    let own = crate::runtime::txn::CodeVersions::installed(
+                        service.code_identity(decl.name(), &manager.interner),
+                        generation,
+                        history.clone(),
+                    );
+                    service.code_versions.insert(decl.name(), own);
+                }
+            }
+        }
         for ((svc_name, var_name), val) in std::mem::take(&mut self.values) {
             if let Some(service) = manager.services.get_mut(&svc_name) {
                 if let Some(var_state) = service.vars.get_mut(&var_name) {
                     var_state.value = val;
                     var_state.vector_clock = clock.clone();
                     var_state.sources = Some(HashSet::from([(svc_name, var_name)]));
+                    var_state.code_versions = service.code_versions[&var_name].clone();
                 } else {
                     let mut state = crate::runtime::txn::VarState::new(val);
                     state.vector_clock = clock.clone();
                     state.sources = Some(HashSet::from([(svc_name, var_name)]));
+                    state.code_versions = service.code_versions[&var_name].clone();
                     service.vars.insert(var_name, state);
                 }
             }

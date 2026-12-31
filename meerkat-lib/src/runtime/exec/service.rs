@@ -75,7 +75,7 @@ impl ManagerHandle {
         // transaction: no member is a local, so no closure captures one
         for decl in decls {
             match decl {
-                Decl::TableDecl { name, .. } => self.with(|m| m.add_table(creation, name)),
+                Decl::TableDecl { name, .. } => self.with(|m| m.add_table(creation, name))?,
                 Decl::VarDecl { name, val, .. } => {
                     let mut ctx = EvalContext {
                         handle: self,
@@ -83,7 +83,7 @@ impl ManagerHandle {
                         txn: Some(&tid),
                     };
                     let value = eval(&val, &[], &mut ctx).await?;
-                    self.with(|m| m.add_var(creation, name, value))
+                    self.with(|m| m.add_var(creation, name, value))?
                 }
                 // A def is evaluated as a read inside a transaction computes
                 // it, recording its reads

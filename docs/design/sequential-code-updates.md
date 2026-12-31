@@ -667,28 +667,21 @@ differences or open questions, agreed with the draft's author where noted.
   block is the sequential composition of its patches (§3.3.4), committed as
   one transaction. Only the last version of each name is installed, so each
   commit still has one version per name ("Repeated declarations").
-- **Open requirement: values from old versions.** The draft tags each
-  propagated value with the version that produced it. Its use must agree
-  with the versions selected by the consumer's history and the types expected
-  by its declaration (§5.1, Definition 12, §6). Historical values can remain
-  valid under compatible historical selections; installation does not mean
-  every consumer must immediately discard every old value. The implementation
-  has no such tags; its current-graph delivery filter (#264) does not itself
-  establish this version agreement. A consumer expecting a new version must
-  not accept an incompatible old value, whether delayed in transit or retained
-  in an input cache. Type equality alone does not establish code provenance,
-  so this concerns same-type replacements as well as type and kind changes.
-  Main lacks explicit code-version tags; #295 investigates whether delayed
-  or retained values can consequently be accepted incorrectly. A failure has
-  not yet been reproduced. Same-type replacements, including type-preserving
-  def-to-var changes, keep main's existing behavior; this design makes no
-  claim that they are safe, and #295's question covers them too. If #295
-  confirms a failure, its fix covers them, or they are restricted then. Until
-  the question is settled, the design enables no new affected cases: other
-  type and kind changes whose old values can reach a consumer (locally or on
-  another node) stay unsupported.
-  Version tags (the draft's "generation fencing") are one possible mechanism;
-  vector clocks alone do not encode code versions (§7).
+- **Values from old versions (V1).** The draft tags each propagated value
+  with the version that produced it. Its use must agree with the versions
+  selected by the consumer's history and the types expected by its declaration
+  (§5.1, Definition 12, §6). Historical values can remain valid under compatible
+  historical selections; installation does not mean every consumer must
+  immediately discard every old value. The current-graph delivery filter
+  (#264) alone does not establish this agreement.
+  The delayed-value failure is reproduced by `code_version_test.rs`.
+  [V1's receipt design](code-version-fencing.md) adds declaration versions and
+  patch histories to reads, propagation and transaction writes, with
+  retained-input and unchanged-producer regressions. This is implementation
+  evidence for the existing same-type update subset, not a proof of the draft.
+  M3, distributed atomic installation and the later interface-changing units
+  retain their own obligations. Cross-node type and kind changes remain
+  unsupported; version receipts alone do not establish interface agreement.
 - **Stored functions.** The draft's latent effects in function types (§2.1)
   are the basis for checking stored function values across type and kind
   changes ("Temporarily incompatible code"): a var's type bounds the effects

@@ -34,7 +34,7 @@ use meerkat_lib::net::{
 use meerkat_lib::runtime::ast::{ActionStmt, Expr, Value};
 use meerkat_lib::runtime::interpreter::{EvalError, WAIT_DIE_DISPLAY_PREFIX};
 use meerkat_lib::runtime::testing::{listening, TestNode};
-use meerkat_lib::runtime::txn::{BufferedWrite, Transaction, TxnEntry, TxnId};
+use meerkat_lib::runtime::txn::{BufferedWrite, CodeVersions, Transaction, TxnEntry, TxnId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -127,6 +127,7 @@ fn gc_update(listener: &(String, String), value: i32, clock: Vec<ClockEntry>) ->
         value: NetValue::Int { val: value },
         clock,
         sources: Some(vec![("rc".into(), "cv".into())]),
+        code_versions: CodeVersions::from([("rc/cv".into(), 0), ("rc/gc".into(), 0)]),
     }
 }
 
@@ -136,6 +137,7 @@ fn gc_lookup_response(request_id: u64, value: i32, clock: Vec<ClockEntry>) -> Me
         value: NetValue::Int { val: value },
         clock: Some(clock),
         sources: Some(vec![("rc".into(), "cv".into())]),
+        code_versions: CodeVersions::from([("rc/cv".into(), 0), ("rc/gc".into(), 0)]),
     }
 }
 
@@ -355,7 +357,7 @@ async fn a_def_never_combines_the_remote_commit_with_the_local_old_value() {
                 m.services[&mid].dep_cache.get(&mid_view)
                     .and_then(|inputs| inputs.get(&(rc_svc, gc)))
                     .and_then(|input| input.newest())
-                    .is_some_and(|(value, _, _)| value == &Value::Int { val: 11 })
+                    .is_some_and(|(value, _, _, _)| value == &Value::Int { val: 11 })
             });
             assert!(
                 tokio::time::timeout(LIMIT, delivered).await.is_ok(),

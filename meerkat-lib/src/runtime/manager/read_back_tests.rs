@@ -115,6 +115,7 @@ fn delivery(
     NetworkEvent::MessageReceived {
         peer: "owner".into(),
         msg: MeerkatMessage::Update {
+            code_versions: Default::default(),
             listener_service: listener.0.into(),
             listener_def: listener.1.into(),
             source_service: "r".into(),
@@ -645,6 +646,7 @@ async fn delivery_during_initialization_does_not_fail_its_batch() {
                     let (val, counter) = if member == "r" { (10, 1) } else { (2, 2) };
                     let (value, clock) = wire_int(&mut interner, &member, val, counter);
                     let reply = MeerkatMessage::LookupResponse {
+                        code_versions: Default::default(),
                         request_id,
                         value,
                         clock: Some(clock),
@@ -838,6 +840,7 @@ async fn delivery_during_a_computation_does_not_split_its_snapshot() {
                 &mut owner,
                 &reply_to,
                 MeerkatMessage::LookupResponse {
+                    code_versions: Default::default(),
                     request_id,
                     value,
                     clock: Some(clock),
@@ -1530,6 +1533,7 @@ async fn abort_then_success(
     };
     let address = peer_address(peer).await;
     let success = MeerkatMessage::ActionResponse {
+        code_history: Default::default(),
         request_id,
         success: true,
         error: None,
@@ -1957,6 +1961,7 @@ async fn abort_cleanup_waits_for_the_child_while_it_waits() {
     );
     // A racing commit is refused, not answered as for an absent transaction
     let commit = MeerkatMessage::Commit {
+        code_history: Default::default(),
         request_id: 9005,
         txn_id: tid.clone(),
         reply_to,
@@ -2300,6 +2305,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
                     MeerkatMessage::LookupError { request_id, error }
                 } else {
                     MeerkatMessage::LookupResponse {
+                        code_versions: Default::default(),
                         request_id,
                         value: NetValue::Int { val: 10 },
                         clock: Some(vec![]),
@@ -2865,6 +2871,7 @@ async fn answer_read(
 ) {
     let (value, clock) = wire_int(&mut Interner::new(), member, val, 1);
     let reply = MeerkatMessage::LookupResponse {
+        code_versions: Default::default(),
         request_id,
         value,
         clock: Some(clock),
@@ -4161,6 +4168,7 @@ async fn abort_forwarding_keeps_the_entry_aborted_until_acknowledged() {
         assert!(m.served.contains(&(above_addr.0.clone(), 9020)));
     });
     let commit = MeerkatMessage::Commit {
+        code_history: Default::default(),
         request_id: 9021,
         txn_id: tid.clone(),
         reply_to: above_addr.0.clone(),

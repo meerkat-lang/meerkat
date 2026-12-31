@@ -7,7 +7,7 @@ use crate::runtime::ast::{ActionStmt, Value};
 use crate::runtime::interner::Symbol;
 use crate::runtime::interpreter::{execute, execute_seq, EvalError, ExecuteEffect};
 use crate::runtime::manager::{retry_backoff, MAX_WAIT_DIE_RETRIES};
-use crate::runtime::txn::{TxnExecution, TxnId, VClock};
+use crate::runtime::txn::{CodeVersions, TxnExecution, TxnId, VClock};
 
 impl ManagerHandle {
     pub async fn execute_action(
@@ -25,21 +25,22 @@ impl ManagerHandle {
         stmts: &[ActionStmt],
         initial_env: &[(Symbol, Value)],
     ) -> Result<(), EvalError> {
-        self.execute_transaction(service_name, stmts, initial_env, None)
+        self.execute_transaction(service_name, stmts, initial_env, None, None)
             .await
             .map(|_| ())
     }
 
     /// Commit one top-level client statement, retaining its history and any
     /// binding for the next statement. Return an expression's value for display.
-    /// Start each session with an empty environment and clock and carry that
-    /// pair across its statements.
+    /// Start each session with an empty environment, data clock, and code
+    /// history, and carry them across its statements.
     pub async fn execute_statement(
         &mut self,
         service_name: Symbol,
         stmt: &ActionStmt,
         env: &mut Vec<(Symbol, Value)>,
         session_clock: &mut VClock,
+        code_history: &mut CodeVersions,
     ) -> Result<Option<Value>, EvalError> {
         let effect = self
             .execute_transaction(
@@ -47,6 +48,7 @@ impl ManagerHandle {
                 std::slice::from_ref(stmt),
                 env,
                 Some(session_clock),
+                Some(code_history),
             )
             .await?;
         match effect {
@@ -68,9 +70,16 @@ impl ManagerHandle {
     ) -> Result<(), EvalError> {
         let mut env = Vec::new();
         let mut session_clock = VClock::new();
+        let mut code_history = CodeVersions::default();
         for stmt in stmts {
-            self.execute_statement(service_name, stmt, &mut env, &mut session_clock)
-                .await?;
+            self.execute_statement(
+                service_name,
+                stmt,
+                &mut env,
+                &mut session_clock,
+                &mut code_history,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -85,22 +94,32 @@ impl ManagerHandle {
         stmts: &[ActionStmt],
         initial_env: &[(Symbol, Value)],
         mut session_clock: Option<&mut VClock>,
+        mut code_history: Option<&mut CodeVersions>,
     ) -> Result<ExecuteEffect, EvalError> {
         let mut txn_id = self.with(|m| TxnId::new(m.node_id));
 
         loop {
-            let execution = self.with(|m| m.enter_txn(&txn_id));
-            let effect = match stmts {
-                [stmt] => execute(stmt, initial_env, self, service_name, &txn_id).await,
-                _ => execute_seq(
-                    stmts,
-                    &mut initial_env.to_vec(),
-                    self,
-                    service_name,
-                    &txn_id,
-                )
-                .await
-                .map(|()| ExecuteEffect::None),
+            let (execution, seeded) = self.with(|m| {
+                let execution = m.enter_txn(&txn_id);
+                let seeded = code_history
+                    .as_deref()
+                    .map_or(Ok(()), |history| m.record_code_history(&txn_id, history));
+                (execution, seeded)
+            });
+            let effect = match seeded {
+                Err(error) => Err(error),
+                Ok(()) => match stmts {
+                    [stmt] => execute(stmt, initial_env, self, service_name, &txn_id).await,
+                    _ => execute_seq(
+                        stmts,
+                        &mut initial_env.to_vec(),
+                        self,
+                        service_name,
+                        &txn_id,
+                    )
+                    .await
+                    .map(|()| ExecuteEffect::None),
+                },
             };
             // Commit begins without yielding after the last check
             let effect = match effect {
@@ -120,6 +139,11 @@ impl ManagerHandle {
                     // installed (#191). Report the error without retrying them.
                     let committed = self.commit_txn(&txn_id, session_clock.as_deref_mut()).await;
                     self.with(|m| {
+                        if committed.is_ok() {
+                            if let Some(history) = code_history.as_deref_mut() {
+                                *history = m.txn(&txn_id).code_history.clone();
+                            }
+                        }
                         m.release_all_locks(&txn_id);
                         m.leave_and_remove_txn(&txn_id, execution);
                     });

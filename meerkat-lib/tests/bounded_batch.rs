@@ -62,6 +62,7 @@ impl Diamond {
                 },
                 clock.clone(),
                 Some(clock.keys().copied().collect()),
+                Default::default(),
             )
         });
     }
@@ -76,7 +77,7 @@ impl Diamond {
 
     async fn published(&mut self, version: u64) {
         let (sink, z) = (self.sink, self.z);
-        let (value, clock, _) = self
+        let (value, clock, _, _) = self
             .node
             .run(|mut h| async move { h.lookup_with_clock(z, sink, None).await })
             .await

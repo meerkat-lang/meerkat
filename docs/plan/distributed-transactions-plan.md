@@ -51,6 +51,8 @@ claim. Decided for this plan:
   2026-12-27;
 - the formal model is written in TLA+.
 
+All nodes in the paper's scope belong to one DVM; code installation waits for
+all subscribers to the affected bindings within that consistency boundary.
 Out of scope: durability, interposition at DVM boundaries, durable browser
 nodes and disconnected operation, all after the paper. The last-agent
 shortcut stays deferred unless measurement (S2) justifies it. Tables and the
@@ -517,7 +519,16 @@ Each gates the slices named:
 
 - **A0 and M1** (milestone 1). Start now. M1 must pass before D2 merges, and
   its state table is the one D2 implements. Both live in `docs/model/`. They
-  are not in CI at first.
+  are not in CI at first. The transcription review must resolve the
+  [transactional def-read history question](../design/code-version-model-gap.md#transactional-reads-must-carry-the-computed-snapshots-history):
+  a freshly computed snapshot carries its actual read history even when the
+  def's reactive cache is stale. Coordinate the ordinary Client-Transaction
+  rule and clock rule with SC's treatment of initializer reads.
+  Resolve the fixed-code static/evaluated-read mismatch raised in #408 before
+  M1's refinement mapping relies on A0's reads, locks and base clock (before
+  D2). Compare the disciplines on a guarded def, record counterexamples, and
+  choose a justified model amendment or implementation correction. M3 reuses
+  that decision for changing code; propagation subscriptions remain separate.
 - **M1b, propagation and per-node commit** (milestone 1). Before D3. Adds
   def delivery with vector clocks and the §7.3 check, checks glitch freedom
   in its cut form when each node releases its locks at its own commit, and
@@ -560,17 +571,50 @@ Each gates the slices named:
   the draft semantics, or a written correspondence argument, with the
   examples above. Starts at milestone 2's entrance, which is now. Due before
   M2 is accepted as evidence and before milestone 2 is declared complete. It
-  doesn't block Track D, E1 or E2.
+  doesn't block Track D, E1 or E2. The
+  [model-gap assessment](../design/code-version-model-gap.md#remaining-obligations-after-sc)
+  separates acceptance of SC's event design from its formal rule changes and
+  the remaining clock, observation, and refinement obligations.
+  Prefer code as data in the logical contract: patches write declaration
+  coordinates and evaluations observe their own declarations, carrying one
+  complete causal stamp. SC/M3 must decide the runtime encoding and counter
+  rules, checked against M2's finalization needs, before J3 implements them.
+  Tagged coordinates are the reference-model preference; paired runtime maps
+  are acceptable if they preserve the same complete stamp. Unification does
+  not itself fix stale read history or prove correspondence under graph changes.
 - **M3, version agreement (#295)** (milestones 2 and 3). Start before
   milestone 2's implementation relies on it. Models values from old code
   that are delayed or retained across a patch, including same-type
   replacements with unchanged data clocks, and checks glitch freedom and
   consistency across versions. The design's fixed-graph argument doesn't
-  cover this. Alternative: a reviewed argument with #295's targeted tests.
-  Milestones 4 and 5 extend it to type and kind changes.
+  cover this. Prefer a TLA+ extension of the A0/M1 framework, with selected
+  runtime traces checked using TV's approach, avoiding another reference
+  formalism. Alternative: a reviewed argument with #295's targeted tests;
+  record that evidence limitation if chosen.
+  Cover complete code/data event stamps, dependency addition/removal, and the
+  mapping from cached and queued values to immutable declaration versions,
+  including failed recomputation. Include the
+  [cross-channel causality counterexample](../design/code-version-model-gap.md#cross-channel-causality-counterexample):
+  a patch's defs must preserve its initializer-read data history through later
+  reads and writes before claiming SC Alternative B's causal guarantee.
+  Extend A0/#408's decision on evaluated versus static dependency
+  observations. State safety separately from progress under queue
+  and receipt bounds; bounded checks do not establish an unbounded clock
+  correspondence theorem. Receipt dimensions count distinct causal identities,
+  including tombstones, rather than patches; progress assumptions must bound
+  both footprint and counters. The
+  [assessment](../design/code-version-model-gap.md#remaining-obligations-after-sc)
+  gives the proof obligations and alternatives. Milestones 4 and 5 extend
+  this work to type and kind changes.
 - **M2, code updates** (milestone 3). Before J3. After SC settles the patch
   event.
-  - Add finalize, freeze and prepare, refining A0's patch event.
+  - Add finalize, freeze and prepare, refining A0's patch event, with one
+    complete code/data stamp and consistent publication of the unchanged
+    ancestors used to finalize defs (I/J3).
+  - Include all affected subscribers in the single-DVM installation completion
+    condition. Cover discovery and registration races, and an unreachable
+    subscriber preventing successful installation; do not assume owner votes
+    alone establish completion.
   - Staged observations over a protected base, and definition locks.
   - Code versions as tokens. The invariant: version agreement, as defined
     above. A consumer combining an unchanged producer with an updated one
@@ -779,6 +823,23 @@ These slices replace unit J of the
 representation. J2 and J3 need the sequential plan's B, C (#293), E1, E2 and
 I, and Track D through D5; J3 also needs V1. J4 and J5 (stretch) also need
 its D2, H1 and H2.
+
+J3 uses the stamp encoding and counter rules settled by SC/M3. For the current
+paper, all Meerkat nodes are in one DVM: installation enforces consistency and
+waits for all subscribers to the affected bindings, including passive ones.
+M2/J3 must specify subscriber discovery, registration races and the completion
+condition, alongside owner coordination. Verify that an unreachable subscriber
+cannot be silently excluded to report successful installation, and that delayed
+old values remain fenced when it reconnects. J4 adds interface-changing
+compatibility obligations.
+
+The [roadmap's disconnected-operation work](roadmap.md#later-priorities) is
+after the paper. The anticipated DVM boundary would retain strict consistency
+and waiting inside a DVM, while allowing subscribers outside it to lag without
+blocking installation. Cross-DVM interposition, mixed program versions,
+translation, retention/rejoin policy and offline-write reconciliation remain
+future work, discussed in the
+[model-gap assessment](../design/code-version-model-gap.md#installation-alternatives-and-disconnected-operation).
 
 | Slice | Change | Evidence before merge |
 | --- | --- | --- |

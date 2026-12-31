@@ -154,13 +154,14 @@ async fn failed_statement_keeps_the_previous_bindings_writes_and_clock() {
     let stmts = &blocks[1].1;
     let mut env = Vec::new();
     let mut clock = VClock::new();
+    let mut code_history = Default::default();
     for stmt in &stmts[..2] {
-        m.execute_statement(s, stmt, &mut env, &mut clock)
+        m.execute_statement(s, stmt, &mut env, &mut clock, &mut code_history)
             .await
             .unwrap();
     }
     let error = m
-        .execute_statement(s, &stmts[2], &mut env, &mut clock)
+        .execute_statement(s, &stmts[2], &mut env, &mut clock, &mut code_history)
         .await
         .unwrap_err();
     assert!(matches!(error, EvalError::AssertionError(_)));
@@ -484,7 +485,12 @@ async fn test_remote_dependency_is_never_served_from_dep_cache() {
             .or_default()
             .insert(
                 (rmt, gb),
-                InputState::seeded((Value::Int { val: 100 }, Some(VClock::new()), None)),
+                InputState::seeded((
+                    Value::Int { val: 100 },
+                    Some(VClock::new()),
+                    None,
+                    Default::default(),
+                )),
             );
 
         // Re-point `rmt` at another node. `lookup` consults `remote_services`
@@ -923,7 +929,7 @@ async fn test_participant_read_of_a_def_locks_its_inputs() {
         node_id: 42,
         iteration: 0,
     };
-    let (value, clock, sources) = m.remote_read_participant(s, y, tid.clone()).await.unwrap();
+    let (value, clock, sources, _) = m.remote_read_participant(s, y, tid.clone()).await.unwrap();
     assert_eq!(value, Value::Int { val: 6 });
     assert_eq!(clock, Some(VClock::from([((s, x), 1)])));
     assert_eq!(sources, Some(HashSet::from([(s, x), (s, b)])));

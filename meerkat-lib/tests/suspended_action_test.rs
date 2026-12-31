@@ -219,6 +219,7 @@ async fn child_peer(net: &mut NetworkActor, child: &mut TestNode, served: &mut V
                     (Vec::new(), Vec::new())
                 };
                 let response = MeerkatMessage::ActionResponse {
+                    code_history: Default::default(),
                     request_id,
                     success: outcome.is_ok(),
                     error: outcome.err().map(|e| e.to_string()),

@@ -119,6 +119,7 @@ pub enum MeerkatMessage {
         /// or a reply from a peer that does not provide clocks.
         clock: Option<Vec<ClockEntry>>,
         sources: Option<Vec<(String, String)>>,
+        code_versions: crate::runtime::txn::CodeVersions,
     },
 
     /// Response indicating lookup failed
@@ -147,6 +148,7 @@ pub enum MeerkatMessage {
         /// the nodes it composed onto have read or overwritten in it so far.
         /// Empty outside a transaction
         history: Vec<ClockEntry>,
+        code_history: crate::runtime::txn::CodeVersions,
         /// The vars they have written, as `(service, member)`
         writes: Vec<(String, String)>,
     },
@@ -161,6 +163,7 @@ pub enum MeerkatMessage {
         /// The clock every write of the transaction is stamped with, on
         /// every node
         clock: Vec<ClockEntry>,
+        code_history: crate::runtime::txn::CodeVersions,
     },
 
     /// Acknowledgement that a `Commit` was applied (or failed) on a
@@ -235,6 +238,7 @@ pub enum MeerkatMessage {
         value: NetValue,
         clock: Vec<ClockEntry>,
         sources: Option<Vec<(String, String)>>,
+        code_versions: crate::runtime::txn::CodeVersions,
     },
 
     /// #39: request the source of a `.mkt` file by path. A (browser) client

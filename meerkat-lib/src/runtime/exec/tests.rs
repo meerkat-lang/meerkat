@@ -144,6 +144,7 @@ fn abort_response(msg: MeerkatMessage) -> Option<(u64, bool)> {
 
 fn answer(request_id: u64, val: i32) -> MeerkatMessage {
     MeerkatMessage::LookupResponse {
+        code_versions: Default::default(),
         request_id,
         value: NetValue::Int { val },
         clock: Some(Vec::new()),
@@ -240,6 +241,7 @@ async fn abort_of_a_suspended_participant() {
         reply_to: reply_to.clone(),
     };
     let commit = MeerkatMessage::Commit {
+        code_history: Default::default(),
         request_id: 3,
         txn_id: tid.clone(),
         reply_to,
@@ -331,6 +333,7 @@ async fn participant_commit_follows_option_a() {
     let tid = TxnId::new(7);
     let reply_to = origin_address.0.clone();
     let commit_msg = |request_id| MeerkatMessage::Commit {
+        code_history: Default::default(),
         request_id,
         txn_id: tid.clone(),
         reply_to: reply_to.clone(),
@@ -817,6 +820,7 @@ async fn shutdown_deadline_ends_a_committing_participant() {
             .lock = VarLock::WriteLocked(tid.clone());
     });
     let commit = MeerkatMessage::Commit {
+        code_history: Default::default(),
         request_id: 1,
         txn_id: tid,
         reply_to: String::new(),

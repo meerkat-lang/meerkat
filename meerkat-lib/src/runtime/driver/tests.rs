@@ -242,6 +242,7 @@ async fn rpc_wait_blocks_no_command_or_commit_and_an_abort_wakes_it() {
         );
         handle
             .deliver(message(MeerkatMessage::Commit {
+                code_history: Default::default(),
                 request_id: 900,
                 txn_id: TxnId::new(999),
                 clock: vec![],
@@ -519,6 +520,7 @@ async fn stopping_runtime_preserves_queued_commit_reply() {
     let handle = runtime.handle();
     handle
         .deliver(message(MeerkatMessage::Commit {
+            code_history: Default::default(),
             request_id: 902,
             txn_id: TxnId::new(999),
             clock: vec![],
@@ -574,6 +576,7 @@ async fn dropping_pending_declaration_reply_does_not_cancel_initialization() {
             &mut owner,
             &reply_to,
             MeerkatMessage::LookupResponse {
+                code_versions: Default::default(),
                 request_id,
                 value,
                 clock: Some(vec![]),
@@ -927,6 +930,7 @@ async fn first_value_wait_completes_on_delivery() {
 /// The peer's delivery of `remote.current` to the subscribed def
 fn delivery(listener_service: String, listener_def: String) -> MeerkatMessage {
     MeerkatMessage::Update {
+        code_versions: Default::default(),
         listener_service,
         listener_def,
         source_service: "remote".into(),
@@ -1184,6 +1188,7 @@ async fn shutdown_drains_participants_then_closes_the_network() {
     let rejected = handle.submit(1, expression(1)).unwrap();
     handle
         .deliver(message(MeerkatMessage::Commit {
+            code_history: Default::default(),
             request_id: 903,
             txn_id: tid,
             clock: vec![],

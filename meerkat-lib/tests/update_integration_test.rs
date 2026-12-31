@@ -763,6 +763,7 @@ async fn test_update_def_to_var_ignores_update_from_stale_subscription() {
             value,
             Default::default(),
             None,
+            Default::default(),
         );
 
         assert!(
@@ -1023,6 +1024,7 @@ async fn test_update_waits_for_missing_input_without_publishing() {
         .handle_command(NetworkCommand::SendMessage {
             addr: Address::new(reply_to),
             msg: MeerkatMessage::Update {
+                code_versions: Default::default(),
                 listener_service,
                 listener_def,
                 source_service: "remote".to_string(),
@@ -1061,7 +1063,8 @@ async fn test_update_waits_for_missing_input_without_publishing() {
             (
                 Value::Int { val: 20 },
                 Some(clock.clone()),
-                Some(std::collections::HashSet::from([(remote, input)]))
+                Some(std::collections::HashSet::from([(remote, input)])),
+                Default::default()
             )
         );
         let vars = &m.services[&local].vars;
@@ -1186,6 +1189,7 @@ async fn test_update_requests_held_for_first_values_are_limited_per_peer() {
 
     // The first def gets its input, so its update is answered
     let input = MeerkatMessage::Update {
+        code_versions: Default::default(),
         listener_service,
         listener_def,
         source_service: "remote".to_string(),
@@ -1269,6 +1273,7 @@ async fn test_update_being_applied_counts_toward_the_peer_limit() {
         })
         .await;
         let value = MeerkatMessage::LookupResponse {
+            code_versions: Default::default(),
             request_id,
             value: NetValue::Int { val: 20 },
             clock: Some(Vec::new()),

@@ -6,7 +6,7 @@ use meerkat_lib::runtime::ast::{ActionStmt, Decl, Expr, Stmt, Value};
 use meerkat_lib::runtime::interner::Symbol;
 use meerkat_lib::runtime::parser::parse_string;
 use meerkat_lib::runtime::testing::{listening, parse_action, parse_resolved, TestNode};
-use meerkat_lib::runtime::txn::{VClock, VarLock};
+use meerkat_lib::runtime::txn::{CodeVersions, VClock, VarLock};
 use meerkat_lib::runtime::update::Transaction;
 use meerkat_lib::runtime::{Manager, Node};
 use std::collections::HashMap;
@@ -636,10 +636,15 @@ async fn typed_at_the_repl() {
     for apart in [false, true] {
         let (mut world, stmts) = World::new(apart, false, typed).await.unwrap();
         let (mut env, mut clock) = (Vec::new(), VClock::new());
+        let mut code_history = CodeVersions::new();
         for stmt in &stmts {
-            let run = world
-                .a
-                .execute_statement(Symbol::empty(), stmt, &mut env, &mut clock);
+            let run = world.a.execute_statement(
+                Symbol::empty(),
+                stmt,
+                &mut env,
+                &mut clock,
+                &mut code_history,
+            );
             serving(&mut world.others, run).await.unwrap();
         }
         for more in [
@@ -649,7 +654,13 @@ async fn typed_at_the_repl() {
             "let w = fn (hits: int) => action { hits = hits + 1; }; @b do w(3);",
         ] {
             for (i, stmt) in parse(&mut world.a, more).unwrap().iter().enumerate() {
-                let run = (world.a).execute_statement(Symbol::empty(), stmt, &mut env, &mut clock);
+                let run = (world.a).execute_statement(
+                    Symbol::empty(),
+                    stmt,
+                    &mut env,
+                    &mut clock,
+                    &mut code_history,
+                );
                 let run = tokio::time::timeout(Duration::from_secs(1), run);
                 let result = serving(&mut world.others, run).await.expect("no answer");
                 assert_eq!(result.is_err(), i == 1, "apart={apart} {more}");

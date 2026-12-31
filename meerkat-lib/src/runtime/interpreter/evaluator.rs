@@ -142,7 +142,7 @@ impl EvalState<'_> {
             } => handle
                 .read(input.1, input.0, *tid, frames)
                 .await
-                .map(|(value, _, _)| value),
+                .map(|(value, _, _, _)| value),
         }
     }
 }

@@ -234,8 +234,74 @@ impl VarLock {
 pub type VClock = HashMap<(Symbol, Symbol), u64>;
 pub type Sources = HashSet<(Symbol, Symbol)>;
 
-/// A read value and its committed clock. Buffered writes have no clock yet.
-pub type ReadEntry = (Value, Option<VClock>, Option<Sources>);
+/// Declaration versions selected by a value. Keys use service identities and
+/// member names, never the receiving node's interner. Missing keys mean the
+/// value does not depend on that declaration, rather than generation zero.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CodeVersions {
+    /// Code that actually contributes to this reactive value.
+    pub reads: std::collections::BTreeMap<String, u64>,
+    /// Patches this value has observed, including their other declarations.
+    /// These are lower bounds, not dependencies: an unchanged producer can
+    /// still combine with a later version of a sibling from an earlier patch.
+    pub history: std::collections::BTreeMap<String, u64>,
+}
+
+impl CodeVersions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn installed(
+        name: String,
+        generation: u64,
+        history: std::collections::BTreeMap<String, u64>,
+    ) -> Self {
+        Self {
+            reads: [(name, generation)].into(),
+            history,
+        }
+    }
+}
+
+impl<const N: usize> From<[(String, u64); N]> for CodeVersions {
+    fn from(entries: [(String, u64); N]) -> Self {
+        let reads: std::collections::BTreeMap<_, _> = entries.into();
+        Self {
+            history: reads.clone(),
+            reads,
+        }
+    }
+}
+
+/// A read value, its committed clock, data sources, and code receipt.
+/// Buffered writes have no clock yet.
+pub type ReadEntry = (Value, Option<VClock>, Option<Sources>, CodeVersions);
+
+pub(crate) fn merge_versions(target: &mut CodeVersions, versions: &CodeVersions) {
+    for (name, generation) in &versions.reads {
+        let known = target.reads.entry(name.clone()).or_default();
+        *known = (*known).max(*generation);
+    }
+    merge_code_history(target, versions);
+}
+
+/// Remember observed patches without retaining dependencies of an older value.
+pub(crate) fn merge_code_history(target: &mut CodeVersions, versions: &CodeVersions) {
+    for (name, generation) in &versions.history {
+        let known = target.history.entry(name.clone()).or_default();
+        *known = (*known).max(*generation);
+    }
+}
+
+pub(crate) fn versions_reached(target: &CodeVersions, versions: &CodeVersions) -> bool {
+    versions.reads.iter().all(|(name, generation)| {
+        target
+            .history
+            .get(name)
+            .is_none_or(|required| generation >= required)
+    })
+}
 
 /// Composite state for a single variable represented by `VarState`
 ///
@@ -256,6 +322,7 @@ pub struct VarState {
     pub vector_clock: VClock,
     /// Sources paired with this value and clock; None means not yet known.
     pub sources: Option<Sources>,
+    pub code_versions: CodeVersions,
 }
 
 impl VarState {
@@ -267,6 +334,7 @@ impl VarState {
             latest_write_txn: None,
             vector_clock: HashMap::new(),
             sources: None,
+            code_versions: CodeVersions::new(),
         }
     }
 
@@ -277,6 +345,7 @@ impl VarState {
             self.value.clone(),
             Some(self.vector_clock.clone()),
             self.sources.clone(),
+            self.code_versions.clone(),
         )
     }
 }
@@ -351,6 +420,7 @@ pub struct Transaction {
     /// they read and of the vars they overwrote. Joined into the one clock
     /// every write of the transaction is stamped with
     pub(crate) participant_history: VClock,
+    pub(crate) code_history: CodeVersions,
     /// The vars the participants wrote, from the same replies
     pub(crate) participant_writes: HashSet<(Symbol, Symbol)>,
 }
@@ -375,6 +445,7 @@ impl Transaction {
             written: HashMap::new(),
             participants: HashSet::new(),
             participant_history: VClock::new(),
+            code_history: CodeVersions::default(),
             participant_writes: HashSet::new(),
         }
     }

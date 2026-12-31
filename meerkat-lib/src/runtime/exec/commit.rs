@@ -36,7 +36,7 @@ impl ManagerHandle {
             }
         };
         if writes {
-            let changed = self.with(|m| m.install_writes(tid, &clock));
+            let changed = self.with(|m| m.install_writes(tid, &clock))?;
             self.commit_stamped(tid, &clock, changed).await?;
         } else {
             // Read-only participants need only the Commit that releases their locks.

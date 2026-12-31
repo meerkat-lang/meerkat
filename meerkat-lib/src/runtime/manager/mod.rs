@@ -1,5 +1,6 @@
 use super::exec::Work;
 use super::interpreter::evaluator::RUNNING_TRANSACTION_PREFIX;
+use crate::runtime::txn::{merge_code_history, merge_versions, versions_reached, CodeVersions};
 
 use super::ast::{table_decl_in_service, ActionStmt, Decl, Expr, Stmt, Value};
 use super::graphs::{
@@ -232,12 +233,21 @@ impl InputState {
     /// every version known on the edge, since what a caller runs is the
     /// newest code its owner delivered, unless it is behind the newest
     fn offer(&mut self, entry: ReadEntry) -> bool {
+        // An incorporated code history cannot move backwards even when the
+        // data clock did not advance. Pending historical pairs remain usable.
+        if self
+            .retained
+            .as_ref()
+            .is_some_and(|held| !versions_reached(&held.3, &entry.3))
+        {
+            return false;
+        }
         // A counter beyond the queue's upper bound rules out a repeat
         // without scanning the backlog on every in-order delivery.
         let novel = !self.crossed
             && matches!(
                 (&entry.1, self.pending.back()),
-                (Some(clock), Some((_, Some(last), _))) if !caught_up(clock, last, None)
+                (Some(clock), Some((_, Some(last), _, _))) if !caught_up(clock, last, None)
             );
         if self.retained.as_ref() == Some(&entry) || (!novel && self.pending.contains(&entry)) {
             return false;
@@ -268,7 +278,7 @@ impl InputState {
             .map_or(0, |i| i + 1);
         // An insertion before the end is covered by its successor.
         if at == self.pending.len() {
-            if let Some((_, last, _)) = self.pending.back() {
+            if let Some((_, last, _, _)) = self.pending.back() {
                 self.crossed |= !matches!(
                     (last, &entry.1),
                     (Some(last), Some(clock)) if caught_up(last, clock, None)
@@ -282,7 +292,9 @@ impl InputState {
     /// The pending pair at `index` was incorporated: it is retained, and it
     /// and the pairs before it are consumed
     fn adopt_pending(&mut self, index: usize) {
-        if let Some(entry) = self.pending.drain(..=index).next_back() {
+        let adopted = self.pending.drain(..=index).next_back();
+        if let Some(entry) = adopted {
+            self.pending.retain(|pending| !behind(pending, &entry));
             self.retained = Some(entry);
         }
         if self.pending.len() < 2 {
@@ -291,6 +303,14 @@ impl InputState {
         if self.pending.is_empty() {
             self.dropping = false;
         }
+    }
+
+    /// Reject an unrepresentable batch without observing its input history.
+    /// Consume its pending candidates so the propagation loop can continue.
+    fn discard_pending(&mut self, index: usize) {
+        self.pending.drain(..=index);
+        self.crossed &= self.pending.len() > 1;
+        self.dropping &= !self.pending.is_empty();
     }
 
     /// Only the arriving edge can be one over the limit. Report its first
@@ -329,7 +349,13 @@ fn service_boundary(
 
 /// Whether `entry` is behind `incorporated` on a dimension its value depends
 /// on, so a def that incorporated the latter cannot incorporate it
-fn behind((_, clock, sources): &ReadEntry, (_, incorporated, _): &ReadEntry) -> bool {
+fn behind(
+    (_, clock, sources, versions): &ReadEntry,
+    (_, incorporated, _, known): &ReadEntry,
+) -> bool {
+    if !versions_reached(known, versions) {
+        return true;
+    }
     match (clock, incorporated) {
         (Some(clock), Some(incorporated)) => !caught_up(incorporated, clock, sources.as_ref()),
         _ => false,
@@ -337,11 +363,21 @@ fn behind((_, clock, sources): &ReadEntry, (_, incorporated, _): &ReadEntry) -> 
 }
 
 /// Whether `later` is ahead of `earlier` on some dimension and behind on none
-fn strictly_ahead((_, later, _): &ReadEntry, (_, earlier, _): &ReadEntry) -> bool {
-    match (later, earlier) {
-        (Some(later), Some(earlier)) => later != earlier && caught_up(earlier, later, None),
+fn strictly_ahead(later: &ReadEntry, earlier: &ReadEntry) -> bool {
+    let data_reached = match (&later.1, &earlier.1) {
+        (Some(later), Some(earlier)) => caught_up(earlier, later, None),
+        (None, None) => true,
         _ => false,
-    }
+    };
+    let history_reached =
+        earlier.3.history.iter().all(|(name, generation)| {
+            later.3.history.get(name).copied().unwrap_or(0) >= *generation
+        });
+    let code_ahead =
+        later.3.history.iter().any(|(name, generation)| {
+            *generation > earlier.3.history.get(name).copied().unwrap_or(0)
+        });
+    data_reached && history_reached && (later.1 != earlier.1 || code_ahead)
 }
 
 /// One input of an evaluation and the pairs it may select, oldest first: the
@@ -364,7 +400,7 @@ fn selected<'a>(
 
 /// Whether `entry` has caught up with `target` on every dimension its value
 /// depends on; a pair without a clock has not
-fn reached(target: &VClock, (_, clock, sources): &ReadEntry) -> bool {
+fn reached(target: &VClock, (_, clock, sources, _): &ReadEntry) -> bool {
     clock
         .as_ref()
         .is_some_and(|clock| caught_up(target, clock, sources.as_ref()))
@@ -374,8 +410,9 @@ fn reached(target: &VClock, (_, clock, sources): &ReadEntry) -> bool {
 /// each has caught up with the join of all their clocks. This is
 /// `close_batch` with a single candidate per input
 fn is_batch<'a>(mut pairs: impl Iterator<Item = &'a ReadEntry> + Clone) -> bool {
-    let target = join_clocks(pairs.clone().filter_map(|(_, clock, _)| clock.as_ref()));
-    pairs.all(|pair| reached(&target, pair))
+    let target = join_clocks(pairs.clone().filter_map(|(_, clock, _, _)| clock.as_ref()));
+    let versions = joined_versions(pairs.clone());
+    pairs.all(|pair| reached(&target, pair) && versions_reached(&versions, &pair.3))
 }
 
 /// The clock and Sources of a def evaluated against `receipts`, one pair per
@@ -386,12 +423,38 @@ fn is_batch<'a>(mut pairs: impl Iterator<Item = &'a ReadEntry> + Clone) -> bool 
 fn join_receipts<'a>(
     receipts: impl Iterator<Item = &'a ReadEntry> + Clone,
 ) -> (VClock, Option<Sources>) {
-    let clock = join_clocks(receipts.clone().filter_map(|(_, clock, _)| clock.as_ref()));
+    let clock = join_clocks(
+        receipts
+            .clone()
+            .filter_map(|(_, clock, _, _)| clock.as_ref()),
+    );
     let sources = receipts
-        .map(|(_, _, sources)| sources.as_ref())
+        .map(|(_, _, sources, _)| sources.as_ref())
         .collect::<Option<Vec<_>>>()
         .map(|all| all.into_iter().flatten().copied().collect());
     (clock, sources)
+}
+
+fn joined_versions<'a>(receipts: impl Iterator<Item = &'a ReadEntry>) -> CodeVersions {
+    let mut versions = CodeVersions::new();
+    for entry in receipts {
+        merge_versions(&mut versions, &entry.3);
+    }
+    versions
+}
+
+/// A selected batch inherits observed history from retained inputs even when
+/// it selects a pending value instead. Old reads are not new dependencies.
+fn batch_versions(chains: &[Chain], selection: &[usize], own: &CodeVersions) -> CodeVersions {
+    let mut versions = joined_versions(selected(chains, selection));
+    merge_versions(&mut versions, own);
+    for retained in chains
+        .iter()
+        .filter_map(|chain| chain.state.retained.as_ref())
+    {
+        merge_code_history(&mut versions, &retained.3);
+    }
+    versions
 }
 
 /// #24: the delivered inputs of each def: the pair it incorporated and the
@@ -404,6 +467,7 @@ pub struct Service {
     pub name: Symbol,
     /// Per-variable state: value, lock, and latest write transaction in one place
     pub vars: HashMap<Symbol, VarState>,
+    pub code_versions: HashMap<Symbol, CodeVersions>,
     pub defs: HashMap<Symbol, Expr>, // original def expressions for re-evaluation
     pub graphs: ServiceGraphs,       // dependency graph container
     /// #24: who depends on each member: member -> {(listener service id, def)}.
@@ -416,6 +480,13 @@ pub struct Service {
 
     /// Optional lock for whole-service blocking during structural updates
     pub service_lock: Option<TxnId>,
+}
+
+impl Service {
+    /// Stable declaration identity shared by installed receipts and generation lookup.
+    pub(crate) fn code_identity(&self, member: Symbol, interner: &Interner) -> String {
+        format!("{}/{}", self.id.0, interner.get(member))
+    }
 }
 
 /// A peer's request under its transaction, with what is needed to serve and
@@ -660,6 +731,7 @@ pub(crate) fn action_response(request_id: u64, result: Result<(), String>) -> Me
         success: result.is_ok(),
         error: result.err(),
         history: Vec::new(),
+        code_history: CodeVersions::default(),
         writes: Vec::new(),
     }
 }
@@ -748,6 +820,10 @@ pub(crate) struct Creation {
     pub(crate) name: Symbol,
     pub(crate) tid: TxnId,
     id: ServiceNetId,
+    code_versions: HashMap<Symbol, CodeVersions>,
+    /// Replacement continues the previous instance's data history and stamps
+    /// all its new sources together; first creation retains the initial clock.
+    data_clock: VClock,
     /// Its declaration, if the installed ones lack it. It joins them only
     /// once the service commits, so a code update applied while it
     /// initializes neither reads nor erases it
@@ -875,7 +951,7 @@ impl Manager {
                     if self.remote_services.contains_key(&member.0)
                         && inputs.is_some_and(|inputs| inputs.contains(member))
                     {
-                        for (value, _, _) in state.versions() {
+                        for (value, _, _, _) in state.versions() {
                             publish(&mut published, *member, value);
                         }
                     }
@@ -1203,6 +1279,51 @@ impl Manager {
             // Replacing the service also replaces its members and their locks.
             self.lock(tid, Want::Service(name))?;
         }
+        // A replacement is a new installation, including names it reintroduces.
+        // Retain removed names as tombstones so their generations cannot reset.
+        let mut code_versions = HashMap::new();
+        let mut data_clock = VClock::new();
+        if let Some(previous) = self.services.get(&name) {
+            // Replacement is a simultaneous write to its new sources. Retaining
+            // the whole prior history also covers dependencies the new code drops.
+            let previous_clock =
+                join_clocks(previous.vars.values().map(|state| &state.vector_clock));
+            let writes = decls
+                .iter()
+                .filter(|decl| !matches!(decl, Decl::DefDecl { .. }))
+                .map(|decl| (name, decl.name()))
+                .collect();
+            data_clock = commit_clock(previous_clock, &writes)?;
+            code_versions = previous.code_versions.clone();
+            let generation = self.next_code_generation()?;
+            let mut history = CodeVersions::default();
+            for versions in previous
+                .code_versions
+                .values()
+                .chain(previous.vars.values().map(|state| &state.code_versions))
+            {
+                merge_code_history(&mut history, versions);
+            }
+            for decl in decls {
+                let known = history
+                    .history
+                    .entry(previous.code_identity(decl.name(), &self.interner))
+                    .or_default();
+                *known = (*known).max(generation);
+            }
+            codec::validate_code_versions(&history)
+                .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+            for decl in decls {
+                let own = CodeVersions::installed(
+                    previous.code_identity(decl.name(), &self.interner),
+                    generation,
+                    history.history.clone(),
+                );
+                codec::validate_code_versions(&own)
+                    .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+                code_versions.insert(decl.name(), own);
+            }
+        }
         self.txn_mut(tid).service_locked.insert(id.clone());
         let declaration =
             (!local_service_names(&self.unified_ast).contains(&name)).then(|| Stmt::Service {
@@ -1214,6 +1335,8 @@ impl Manager {
             name,
             tid: tid.clone(),
             id,
+            code_versions,
+            data_clock,
             declaration,
             installed_before,
             previous: None,
@@ -1231,7 +1354,11 @@ impl Manager {
         let name = creation.name;
         // Earlier services may already depend on this not-yet-created owner.
         // Reuse initialization's deferred publication to complete those inputs.
-        let mut listeners: HashMap<_, HashSet<_>> = HashMap::new();
+        let mut listeners = self
+            .services
+            .get(&name)
+            .map(|service| service.listeners.clone())
+            .unwrap_or_default();
         if !self.remote_services.contains_key(&name) {
             for service in self.services.values() {
                 for (&def, inputs) in &service.graphs.cross_deps {
@@ -1259,6 +1386,7 @@ impl Manager {
                 graphs,
                 listeners,
                 dep_cache: HashMap::new(),
+                code_versions: creation.code_versions.clone(),
                 initializing: Some(creation.tid.clone()),
                 service_lock: Some(creation.tid.clone()),
             },
@@ -1268,14 +1396,19 @@ impl Manager {
     }
 
     /// Add an empty table to the service `creation` builds
-    pub(crate) fn add_table(&mut self, creation: &Creation, name: Symbol) {
+    pub(crate) fn add_table(&mut self, creation: &Creation, name: Symbol) -> Result<(), EvalError> {
         let mut state = VarState::new(Value::List { vals: vec![] });
         state.sources = Some(Sources::from([(creation.name, name)]));
         self.add_member(creation, name, state, None)
     }
 
     /// Add a var, initialized to `value`, to the service `creation` builds
-    pub(crate) fn add_var(&mut self, creation: &Creation, name: Symbol, value: Value) {
+    pub(crate) fn add_var(
+        &mut self,
+        creation: &Creation,
+        name: Symbol,
+        value: Value,
+    ) -> Result<(), EvalError> {
         let mut state = VarState::new(value);
         state.sources = Some(Sources::from([(creation.name, name)]));
         self.add_member(creation, name, state, None)
@@ -1317,8 +1450,8 @@ impl Manager {
         let mut state = VarState::new(value);
         state.vector_clock = vector_clock;
         state.sources = sources;
-        self.add_member(creation, name, state, Some(code));
-        Ok(())
+        state.code_versions = joined_versions(reads.values());
+        self.add_member(creation, name, state, Some(code))
     }
 
     fn add_member(
@@ -1327,14 +1460,36 @@ impl Manager {
         name: Symbol,
         mut state: VarState,
         code: Option<Expr>,
-    ) {
+    ) -> Result<(), EvalError> {
         state.latest_write_txn = Some(creation.tid.clone());
+        merge_clock(&mut state.vector_clock, &creation.data_clock);
+        codec::validate_clock_bounds(
+            state.vector_clock.len(),
+            state.vector_clock.values().copied(),
+        )
+        .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+        merge_code_history(
+            &mut state.code_versions,
+            &self.txn(&creation.tid).code_history,
+        );
         if let Some(service) = self.services.get_mut(&creation.name) {
+            let own = service
+                .code_versions
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| {
+                    CodeVersions::from([(service.code_identity(name, &self.interner), 0)])
+                });
+            merge_versions(&mut state.code_versions, &own);
+            codec::validate_code_versions(&state.code_versions)
+                .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+            service.code_versions.insert(name, own);
             service.vars.insert(name, state);
             if let Some(code) = code {
                 service.defs.insert(name, code);
             }
         }
+        Ok(())
     }
 
     /// The graphs to publish the service `creation` initialized with, once
@@ -1578,11 +1733,27 @@ impl Manager {
         let key = (self.service_net_id_for_name(service), member);
         if let Some(write) = self.txn(tid).written.get(&key) {
             let committed = &self.services[&service].vars[&member].value;
+            // A buffered value still depends causally on this transaction's reads.
+            let mut versions = self.services[&service]
+                .code_versions
+                .get(&member)
+                .cloned()
+                .ok_or_else(|| {
+                    EvalError::VarNotFound(format!(
+                        "Variable '{}' has no installed declaration in service '{}'",
+                        self.interner.get(member),
+                        self.interner.get(service)
+                    ))
+                })?;
+            merge_code_history(&mut versions, &self.txn(tid).code_history);
+            codec::validate_code_versions(&versions)
+                .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
             // Not yet committed, so it has no clock
             return Ok(Read::Done((
                 write.read(committed),
                 None,
                 Some(Sources::from([(service, member)])),
+                versions,
             )));
         }
         if let Some(cached) = self
@@ -1616,7 +1787,7 @@ impl Manager {
         }
         self.ensure_service_visible(service, None)?;
         self.stored_entry(service, member)
-            .map(|(value, _, _)| value)
+            .map(|(value, _, _, _)| value)
     }
 
     fn stored_entry(&self, service: Symbol, member: Symbol) -> Result<ReadEntry, EvalError> {
@@ -1655,10 +1826,49 @@ impl Manager {
     ) -> Result<ReadEntry, EvalError> {
         self.check_txn(tid)?;
         let (clock, sources) = join_receipts(reads.values());
-        let entry = (value, Some(clock), sources);
+        let mut versions = joined_versions(reads.values());
+        merge_versions(&mut versions, &self.services[&def.0].code_versions[&def.1]);
+        codec::validate_code_versions(&versions)
+            .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+        let entry = (value, Some(clock), sources, versions);
         let key = (self.service_net_id_for_name(def.0), def.1);
         self.txn_mut(tid).computed.insert(key, entry.clone());
         Ok(entry)
+    }
+
+    pub(crate) fn record_code_history(
+        &mut self,
+        tid: &TxnId,
+        versions: &CodeVersions,
+    ) -> Result<(), EvalError> {
+        // Validate the union before retaining it, not just each incoming receipt.
+        let mut history = self.txn(tid).code_history.clone();
+        merge_code_history(&mut history, versions);
+        codec::validate_code_versions(&history)
+            .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+        self.txn_mut(tid).code_history = history;
+        Ok(())
+    }
+
+    /// Allocate only from local declarations' own counters, never peer history.
+    pub(crate) fn next_code_generation(&self) -> Result<u64, EvalError> {
+        self.services
+            .values()
+            .flat_map(|service| {
+                service
+                    .code_versions
+                    .iter()
+                    .filter_map(|(member, versions)| {
+                        versions
+                            .reads
+                            .get(&service.code_identity(*member, &self.interner))
+                            .copied()
+                    })
+            })
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| EvalError::RuntimeError("code version exhausted".into()))
     }
 
     /// Column names of a table on `service_name`, in schema order.
@@ -1696,6 +1906,8 @@ impl Manager {
             .into());
         }
         self.lock(tid, Want::Write(service, member, false))?;
+        let versions = self.services[&service].vars[&member].code_versions.clone();
+        self.record_code_history(tid, &versions)?;
         let key = (self.service_net_id_for_name(service), member);
         self.invalidate(tid, key.clone());
         Ok(key)
@@ -1769,7 +1981,7 @@ impl Manager {
         let v_base = join_clocks(
             txn.read_cache
                 .values()
-                .filter_map(|(_, clock, _)| clock.as_ref())
+                .filter_map(|(_, clock, _, _)| clock.as_ref())
                 .chain(
                     local_writes
                         .iter()
@@ -1901,6 +2113,7 @@ impl Manager {
         value: Value,
         clock: VClock,
         sources: Option<Sources>,
+        code_versions: CodeVersions,
     ) -> bool {
         let Some(service) = self.services.get_mut(&svc) else {
             log::warn!(
@@ -1913,16 +2126,20 @@ impl Manager {
             installs.push((svc, def, value.clone()));
         }
         if let Some(state) = service.vars.get_mut(&def) {
-            let differs =
-                state.value != value || state.vector_clock != clock || state.sources != sources;
+            let differs = state.value != value
+                || state.vector_clock != clock
+                || state.sources != sources
+                || state.code_versions != code_versions;
             state.value = value;
             state.vector_clock = clock;
             state.sources = sources;
+            state.code_versions = code_versions;
             differs
         } else {
             let mut state = VarState::new(value);
             state.vector_clock = clock;
             state.sources = sources;
+            state.code_versions = code_versions;
             service.vars.insert(def, state);
             true
         }
@@ -1946,16 +2163,25 @@ impl Manager {
     /// one code generation do (§5 of the semantics assumes fixed
     /// generations), it fails only when a chain has no such candidate, and
     /// then no acceptable batch at or above `selection` exists (DESIGN D-6)
-    fn close_batch(chains: &[Chain], selection: &mut [usize]) -> bool {
+    fn close_batch(chains: &[Chain], selection: &mut [usize], own: &CodeVersions) -> bool {
         loop {
-            let target =
-                join_clocks(selected(chains, selection).filter_map(|(_, clock, _)| clock.as_ref()));
-            let Some(k) = selected(chains, selection).position(|entry| !reached(&target, entry))
-            else {
+            let target = join_clocks(
+                selected(chains, selection).filter_map(|(_, clock, _, _)| clock.as_ref()),
+            );
+            let versions = batch_versions(chains, selection, own);
+            if !versions_reached(&versions, own) {
+                return false;
+            }
+            let Some(k) = selected(chains, selection).position(|entry| {
+                !reached(&target, entry) || !versions_reached(&versions, &entry.3)
+            }) else {
                 return true;
             };
             let mut later = selection[k] + 1..chains[k].state.len();
-            let Some(next) = later.find(|&i| reached(&target, chains[k].state.version(i))) else {
+            let Some(next) = later.find(|&i| {
+                let entry = chains[k].state.version(i);
+                reached(&target, entry) && versions_reached(&versions, &entry.3)
+            }) else {
                 return false;
             };
             selection[k] = next;
@@ -1969,9 +2195,10 @@ impl Manager {
     /// batch, so its value agrees with the clock and Sources it is gated
     /// with; evaluation reads nothing but the batch. An input whose owner
     /// runs neither here nor remotely can never arrive: it is left out, and
-    /// leaves the def's Sources unknown. A batch whose evaluation fails is
-    /// incorporated all the same, so the failure does not hold back the
-    /// deliveries after it
+    /// leaves the def's Sources unknown. An admitted batch whose evaluation
+    /// fails is incorporated all the same, so the failure does not hold back
+    /// later deliveries. An unrepresentable receipt is discarded without
+    /// advancing retained history.
     ///
     /// Returns:
     ///     Whether the installed pair changed; None while no acceptable batch
@@ -2003,7 +2230,13 @@ impl Manager {
                 _ => 0,
             })
             .collect();
-        if !Self::close_batch(&chains, &mut selection) {
+        let service = &self.services[&svc];
+        let mut own = service.code_versions[&def].clone();
+        if let Some(previous) = service.vars.get(&def) {
+            // Graph changes may have removed a previously observed input.
+            merge_code_history(&mut own, &previous.code_versions);
+        }
+        if !Self::close_batch(&chains, &mut selection, &own) {
             return Ok(None);
         }
         let values = chains
@@ -2011,8 +2244,10 @@ impl Manager {
             .zip(&selection)
             .map(|(chain, &i)| (chain.input, chain.state.version(i).0.clone()))
             .collect();
-        let result = eval_now(expr, &[], self, svc, Snapshot::Inputs(&values));
         let (clock, sources) = join_receipts(selected(&chains, &selection));
+        let versions = batch_versions(&chains, &selection, &own);
+        let admitted = codec::validate_code_versions(&versions)
+            .map_err(|e| EvalError::RuntimeError(e.to_string()));
         // Release the borrowed queues before consuming the selected deliveries.
         let adopted: Vec<_> = chains
             .iter()
@@ -2028,26 +2263,49 @@ impl Manager {
         {
             for (input, index) in adopted {
                 if let Some(state) = cache.get_mut(&input) {
-                    state.adopt_pending(index);
+                    if admitted.is_ok() {
+                        state.adopt_pending(index);
+                    } else {
+                        state.discard_pending(index);
+                    }
                 }
             }
         }
-        let value = result?;
+        admitted?;
+        let result = eval_now(expr, &[], self, svc, Snapshot::Inputs(&values));
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                // A later graph edit can remove the retained input. Preserve its
+                // observed history with the declaration, without relabeling the
+                // cached old value or making those names reactive dependencies.
+                let installed = self
+                    .services
+                    .get_mut(&svc)
+                    .unwrap()
+                    .code_versions
+                    .get_mut(&def)
+                    .unwrap();
+                merge_code_history(installed, &versions);
+                return Err(error);
+            }
+        };
         let sources = sources.filter(|_| !absent);
         Ok(Some(self.install_recomputed(
             (svc, def),
             value,
             clock,
             sources,
+            versions,
         )))
     }
 
     /// Advance `def` through the batches its inputs allow (§3.3.2): the base
     /// observation first, unless `delivered` says a pending delivery is
     /// the only change, then each input with a pending delivery roots a
-    /// batch, until no root yields one. Each batch adopted consumes a
-    /// delivery, so this ends. A batch whose evaluation fails is adopted all
-    /// the same (`advance_batch`), so the batches after it are still tried
+    /// batch, until no root yields one. Each batch consumes a delivery, so
+    /// this ends. Failed batches are incorporated or discarded according to
+    /// receipt admission (`advance_batch`), so later batches are still tried.
     ///
     /// Returns:
     ///     Whether the installed pair changed, and the first failure
@@ -2096,7 +2354,7 @@ impl Manager {
                         waited.insert(root);
                     }
                 }
-                // Adopted all the same, so the pairs retained changed
+                // Failed batches still consume pending deliveries.
                 Err(e) => {
                     failed.get_or_insert(e);
                     waited.clear();
@@ -2512,6 +2770,7 @@ impl Manager {
             source_service: self.interner.get(svc).to_string(),
             member: self.interner.get(member).to_string(),
             value: net_val,
+            code_versions: state.code_versions.clone(),
             clock: codec::encode_clock(&state.vector_clock, &self.interner),
             sources: state
                 .sources
@@ -2599,6 +2858,10 @@ impl Manager {
 
     /// #24 listener side: a remote member changed (or its initial value). Cache
     /// it, recompute the dependent def from cache, and cascade to its listeners.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the decoded Update fields are handled together at the receiving boundary"
+    )]
     pub fn handle_update(
         &mut self,
         listener_id: ServiceNetId,
@@ -2607,12 +2870,16 @@ impl Manager {
         value: crate::net::ast::NetValue,
         clock: VClock,
         sources: Option<Sources>,
+        code_versions: CodeVersions,
     ) {
+        if codec::validate_code_versions(&code_versions).is_err() {
+            return;
+        }
         let value = match codec::decode_value(value, &mut self.interner) {
             Ok(v) => v,
             Err(_) => return,
         };
-        let entry = (value, Some(clock), sources);
+        let entry = (value, Some(clock), sources, code_versions);
         // Function code changed the graphs: a delivery refused before may be
         // taken now. Data leaves them as they were
         if self.deliver(listener_id, listener_def_sym, source, entry) == Some(true) {
@@ -2688,7 +2955,8 @@ impl Manager {
         // callers read: what the edge held decides whether the graphs can
         // take it
         let new_code = entry.0.is_function()
-            && !held.is_some_and(|state| state.versions().any(|(known, _, _)| *known == entry.0));
+            && !held
+                .is_some_and(|state| state.versions().any(|(known, _, _, _)| *known == entry.0));
         let kept = new_code.then(|| (held.cloned(), entry.clone()));
         let state = self
             .services
@@ -2810,6 +3078,7 @@ impl Manager {
                 value,
                 clock,
                 sources,
+                code_versions,
             } => {
                 if let Ok((listener_def_sym, source_sym, member_sym, vclock, sources)) =
                     codec::decode_update(
@@ -2828,6 +3097,7 @@ impl Manager {
                         value,
                         vclock,
                         sources,
+                        code_versions,
                     );
                 }
             }
@@ -2941,12 +3211,18 @@ impl Manager {
                 txn_id,
                 reply_to,
                 clock,
+                code_history,
             } => {
                 // An undecodable clock commits nothing: the transaction
                 // stays held, as if this `Commit` had never arrived
                 let begun = codec::clock_entry_to_vclock(clock, &mut self.interner)
                     .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))
                     .and_then(|clock| {
+                        codec::validate_code_versions(&code_history)
+                            .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
+                        if self.txns.contains_key(&txn_id) {
+                            self.record_code_history(&txn_id, &code_history)?;
+                        }
                         let changed = self.begin_participant_commit(&txn_id, &clock)?;
                         Ok(changed.map(|changed| (clock, changed)))
                     });
@@ -3306,6 +3582,7 @@ impl Manager {
                 value,
                 clock,
                 sources,
+                code_versions,
                 ..
             } => {
                 if let Some(tid) = tid {
@@ -3321,7 +3598,9 @@ impl Manager {
                     .map(|sources| codec::decode_sources(sources, &mut self.interner))
                     .transpose()
                     .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
-                let entry = (value, clock, sources);
+                codec::validate_code_versions(&code_versions)
+                    .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
+                let entry = (value, clock, sources, code_versions);
                 if let Some(tid) = tid {
                     // A node that only serves reads never answers an action,
                     // so what it read reaches the commit stamp only through
@@ -3429,6 +3708,7 @@ impl Manager {
             MeerkatMessage::ActionResponse {
                 success: true,
                 history,
+                code_history,
                 writes,
                 ..
             } => {
@@ -3439,6 +3719,9 @@ impl Manager {
                         .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
                     let writes = codec::decode_sources(writes, &mut self.interner)
                         .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
+                    codec::validate_code_versions(&code_history)
+                        .map_err(|e| EvalError::LocalDispatchFailed(e.to_string()))?;
+                    self.record_code_history(tid, &code_history)?;
                     let txn = self.txn_mut(tid);
                     merge_clock(&mut txn.participant_history, &history);
                     txn.participant_writes.extend(writes);
@@ -3504,21 +3787,23 @@ impl Manager {
             } => {
                 // What the transaction has read and written through this
                 // node so far, for the originator's commit stamp
-                let (history, writes) = match &result {
+                let (history, code_history, writes) = match &result {
                     Ok(_) => {
                         let (v_base, write_set) = self.transaction_history(self.txn(&tid));
                         (
                             codec::encode_clock(&v_base, &self.interner),
+                            self.txn(&tid).code_history.clone(),
                             codec::encode_sources(&write_set, &self.interner),
                         )
                     }
-                    Err(_) => (Vec::new(), Vec::new()),
+                    Err(_) => (Vec::new(), CodeVersions::default(), Vec::new()),
                 };
                 MeerkatMessage::ActionResponse {
                     request_id,
                     success: result.is_ok(),
                     error: result.err().map(|e| e.to_string()),
                     history,
+                    code_history,
                     writes,
                 }
             }
@@ -3554,16 +3839,17 @@ impl Manager {
         result: Result<ReadEntry, EvalError>,
     ) -> MeerkatMessage {
         result
-            .and_then(|(mut value, clock, sources)| {
+            .and_then(|(mut value, clock, sources, code_versions)| {
                 if self.is_identity(service) {
                     self.name_services_in_value(&mut value, service)?;
                 }
-                Ok((value, clock, sources))
+                Ok((value, clock, sources, code_versions))
             })
             .map_err(|e| e.to_string())
-            .and_then(|(value, clock, sources)| {
+            .and_then(|(value, clock, sources, code_versions)| {
                 Ok(MeerkatMessage::LookupResponse {
                     request_id,
+                    code_versions,
                     value: codec::encode_value(&value, &self.interner)
                         .map_err(|e| e.to_string())?,
                     clock: clock.map(|clock| codec::encode_clock(&clock, &self.interner)),
@@ -4006,6 +4292,7 @@ impl Manager {
         tid: &TxnId,
         session_clock: Option<&VClock>,
     ) -> Result<(VClock, bool), EvalError> {
+        self.write_code_history(tid)?;
         let (mut clock, write_set) = self.transaction_history(self.txn(tid));
         if let Some(previous) = session_clock {
             merge_clock(&mut clock, previous);
@@ -4018,10 +4305,43 @@ impl Manager {
         Ok((clock, !write_set.is_empty()))
     }
 
+    /// Validate the complete causal history and each resulting write receipt.
+    fn write_code_history(&self, tid: &TxnId) -> Result<CodeVersions, EvalError> {
+        let mut history = self.txn(tid).code_history.clone();
+        let states: Vec<_> = self
+            .txn(tid)
+            .written
+            .keys()
+            .filter_map(|(sid, member)| {
+                self.service_name_for_net_id(sid)
+                    .and_then(|svc| self.services[&svc].vars.get(member))
+            })
+            .collect();
+        for state in &states {
+            merge_code_history(&mut history, &state.code_versions);
+        }
+        codec::validate_code_versions(&history)
+            .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+        for state in states {
+            let mut versions = state.code_versions.clone();
+            merge_code_history(&mut versions, &history);
+            codec::validate_code_versions(&versions)
+                .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
+        }
+        Ok(history)
+    }
+
     /// Store `tid`'s writes on this node with `clock`, the transaction's
     /// `V_new`, returning the members changed, to propagate once its
     /// participants have committed
-    pub(crate) fn install_writes(&mut self, tid: &TxnId, clock: &VClock) -> Vec<(Symbol, Symbol)> {
+    pub(crate) fn install_writes(
+        &mut self,
+        tid: &TxnId,
+        clock: &VClock,
+    ) -> Result<Vec<(Symbol, Symbol)>, EvalError> {
+        // Preflight every completed receipt before draining or applying any write.
+        let history = self.write_code_history(tid)?;
+        self.txn_mut(tid).code_history = history.clone();
         let written: Vec<_> = self.txn_mut(tid).written.drain().collect();
         let mut changed = Vec::with_capacity(written.len());
         for ((sid, var), write) in written {
@@ -4030,11 +4350,12 @@ impl Manager {
                     write.apply(&mut state.value);
                     state.latest_write_txn = Some(tid.clone());
                     state.vector_clock = clock.clone();
+                    merge_versions(&mut state.code_versions, &history);
                     changed.push((service.name, var));
                 }
             }
         }
-        changed
+        Ok(changed)
     }
 
     /// The participants of `tid` to send `Commit`. Forwarded updates may
@@ -4223,6 +4544,7 @@ impl Manager {
     /// must enter commit without awaiting after this check.
     pub(crate) fn begin_commit_txn(&mut self, tid: &TxnId) -> Result<(), EvalError> {
         self.check_commit(tid)?;
+        self.write_code_history(tid)?;
         if let Some(entry) = self.txns.get_mut(tid) {
             entry.state = TxnState::Committing;
         }
@@ -4249,8 +4571,9 @@ impl Manager {
         match entry.state {
             TxnState::Committing => Ok(None),
             TxnState::Active if entry.active_execs() == 0 => {
-                entry.state = TxnState::Committing;
-                Ok(Some(self.install_writes(tid, clock)))
+                let changed = self.install_writes(tid, clock)?;
+                self.txns.get_mut(tid).unwrap().state = TxnState::Committing;
+                Ok(Some(changed))
             }
             TxnState::Active | TxnState::Aborted => Err(EvalError::RunningTransaction(format!(
                 "cannot commit {tid:?} in state {:?} with {} active execution(s)",
@@ -4502,6 +4825,7 @@ impl Manager {
             txn_id: tid.clone(),
             reply_to: self.local_reply_addr(),
             clock: codec::encode_clock(clock, &self.interner),
+            code_history: self.txn(tid).code_history.clone(),
         };
         (msg, request_id)
     }
@@ -4546,6 +4870,7 @@ mod tests {
                 },
                 Some(VClock::from([(w, counter)])),
                 None,
+                Default::default(),
             )
         };
         let mut state = InputState::default();
@@ -4744,6 +5069,7 @@ mod tests {
                 net_val,
                 clock,
                 sources,
+                Default::default(),
             );
         });
 
@@ -5485,6 +5811,7 @@ mod tests {
             net_val,
             clock,
             sources,
+            Default::default(),
         );
     }
 
@@ -5694,6 +6021,7 @@ mod tests {
     ) {
         // send side (mirrors emit_update)
         let msg = MeerkatMessage::Update {
+            code_versions: Default::default(),
             listener_service: listener_net_id.to_string(),
             listener_def: src.interner.get(update.listener_def).to_string(),
             source_service: src.interner.get(update.source).to_string(),
@@ -5718,6 +6046,7 @@ mod tests {
             wire_sources,
         ) = match msg {
             MeerkatMessage::Update {
+                code_versions: _,
                 listener_service,
                 listener_def,
                 source_service,
@@ -5752,6 +6081,7 @@ mod tests {
             net_val,
             vclock,
             sources,
+            Default::default(),
         );
     }
 
@@ -7271,6 +7601,7 @@ mod tests {
                         net_val,
                         clk.clone(),
                         sources,
+                        Default::default(),
                     );
                 };
 
@@ -7358,3 +7689,6 @@ mod tests {
 mod lock_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod read_back_tests;
+
+#[cfg(test)]
+mod code_version_tests;

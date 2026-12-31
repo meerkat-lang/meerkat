@@ -19,3 +19,6 @@
 
 # Distributed virtual machines
  - the next big research push.  the goal is a security model and a way for meerkat clusters operated as part of different organizations to interoperate.
+
+# Later priorities
+ - disconnected operation and support for upgrades over time. could benefit from DVM infrastructure.

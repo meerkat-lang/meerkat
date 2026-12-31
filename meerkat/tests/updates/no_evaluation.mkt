@@ -1,0 +1,9 @@
+// check: error: step 'z': type check error: type mismatch: expected int, found bool.
+// Checking evaluates nothing: neither the division by zero nor g(1), which
+// would never return, runs, and the type error after them is still found.
+service s { var g: (int) -> int = fn (n: int) => g(n); }
+update s {
+    var x = 1 / 0;
+    var y = g(1);
+    var z = x + true;
+}

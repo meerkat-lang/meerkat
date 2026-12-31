@@ -1,0 +1,12 @@
+// check: ok
+service s {
+    var c = true;
+    var a = 1;
+    var b = 2;
+    var f = fn () => a;
+    def d = f();
+}
+update s {
+    var f = if c then (fn () => a) else (fn () => b);
+    var r = d;
+}

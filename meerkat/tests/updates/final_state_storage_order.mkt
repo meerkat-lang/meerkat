@@ -1,0 +1,9 @@
+// check: ok
+// a keeps its place before b, which it now reads: storage order doesn't
+// matter, in this update or the next.
+service s { var a = 1; }
+update s {
+    var b = 2;
+    var a = b;
+}
+update s { var c = a; }

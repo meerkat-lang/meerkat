@@ -1,0 +1,7 @@
+// check: error: after the update in def 'd' of service 's': type check error: type mismatch: expected int, found string
+// A def the update keeps must be well typed against the final bindings.
+service s {
+    var x = 1;
+    def d = x * 2;
+}
+update s { var x = "a"; }

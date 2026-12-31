@@ -191,3 +191,14 @@ Add a new top-level `.mkt` or `.meerkat` file to one of the lists in
 
 `every_top_level_fixture_is_registered_or_excluded` fails for a file that is in
 none of them, and for an entry whose file is gone.
+
+## Update check examples
+
+`meerkat/tests/updates/` holds programs that update their services. Each one's
+first line states what `meerkat --check -f <file>` must report, and
+`meerkat/tests/update_check.rs` runs them all:
+
+    cargo test -p meerkat --test update_check
+
+`updates/README.md` describes the form. These state static validity only (E1
+of `docs/plan/sequential-code-updates-plan.md`); `fixtures.rs` doesn't run them.

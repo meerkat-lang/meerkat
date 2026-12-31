@@ -22,6 +22,7 @@ pub mod testing;
 pub mod tt;
 pub mod txn;
 pub mod update;
+pub(crate) mod update_check;
 
 pub use env::Env;
 pub use html::Html;

@@ -13,8 +13,8 @@ issues and branches before starting a unit.
 
 | When | Units |
 | --- | --- |
-| Now, independently | ~~#86 (lexical closure capture)~~ (done), A (startup history: #285 item 1), B (one traversal, union locks), C (#293: no writes to defs), D1 (spike: checking without execution), X (example corpus) |
-| After #86 and D1, alongside task 12 | E1 (pure update checking), then E2 (ordered execution and staged vars); F follows E1, G follows installed-state checking |
+| Now, independently | ~~#86 (lexical closure capture)~~ (done), ~~A (startup history: #285 item 1)~~ (done, #356), B (one traversal, union locks), ~~C (#293: no writes to defs)~~ (done, #403), ~~D1 (spike: checking without execution)~~ (done), X (example corpus) |
+| After #86 and D1, alongside task 12 | ~~E1 (pure update checking)~~ (done), then E2 (ordered execution and staged vars); F follows E1, G follows installed-state checking |
 | After E1 | D2 (effect-system design and prototype: type and kind changes, stored functions, live metadata) |
 | After C, D2 and E1 | H1 (static type/kind migration checks); no initializer execution required |
 | Independently of the units above | T1 (#298: tables as vars that hold a list of records, with an optional initializer) |
@@ -102,11 +102,11 @@ through the CLI; the rest are from reading the code.
 | Grammar (`meerkat.lalrpop:98`) | `atomic` contains only `update` statements; nesting is impossible. `manager::run_update` flattens the one level | B |
 | `update.rs` traversals | Lock collection, evaluation, `unvalued_defs` and `declared` each walk `Stmt::Update`/`Stmt::Service` separately | B |
 | `tt/check.rs` `ActionStmt::Assign`; `Manager::assign` | Assigning to a def type-checks and succeeds at runtime, and the next recompute overwrites it (ran; #293) | C |
-| `node.rs` `static_checks`, `update.rs` `try_apply` | Run whole-program `check_program` on the merged declarations | E |
+| `node.rs` `static_checks`, `update.rs` `try_apply` | Ran whole-program `check_program` on the merged declarations. `static_checks` now checks updates step by step (E1, `update_check.rs`); `try_apply` still checks the merged declarations | E1 (done), E2 |
 | `interpreter/evaluator.rs` capture filters for `Expr::Func` and `Expr::Action`; `graphs/effects.rs` capture filter in `visit_expr`, and the `shadowing` second pass in `member_value` and `check` | A closure drops a local that shares its name with an existing member and reads the member instead (#86). The effects analysis mirrors this with positions, so capture depends on which members exist when the closure is created | #86 (done) |
-| `graphs/effects.rs` `forward_reference` | Compares declaration positions (`Declared::at`) | E1 |
-| `graphs/effects.rs` `read` | Discards a def's own reads, as suited to reading an initialized cached value; that does not establish safety of later compute-on-read after dependencies change | E1 (check code activated by derived reads in the current view) |
-| `tt/check.rs` `type_of_member` | Fast path returns a member's type from `local_services` before inferring its declaration | E1 (seed with var types established by earlier steps) |
+| `graphs/effects.rs` `forward_reference` | Compares declaration positions (`Declared::at`). Now used only for initialization; an update's final state uses `check_graph`, and availability comes from its steps | E1 (done) |
+| `graphs/effects.rs` `read` | Discards a def's own reads, as suited to reading an initialized cached value; that does not establish safety of later compute-on-read after dependencies change. `update_check` follows each def a step reads through its current code | E1 (done) |
+| `tt/check.rs` `type_of_member` | Fast path returns a member's type from `local_services` before inferring its declaration. `update_check` seeds it with var types established by earlier steps | E1 (done) |
 | `update.rs` `try_apply` | Evaluates var initializers per update statement, each as name resolution rewrote it in source order (#387), overwritten ones included; results go to `self.values`, which later initializers cannot see | E2 |
 | `update.rs` `try_apply`, `Manager::first_values` | Defs get values only after commit (`recompute_def`). A new def that lacks an input, such as a remote one that depends on the update's forwarded part, waits for propagation to deliver it (`await_first_values`) | I (local inputs), J (remote inputs) |
 | Kind changes | `var x0 = x; def x = x0 + y;` and `var d = d;` both fail with "dependency cycle detected" (ran) | E2 (def to var), H1/H2 (var to def) |
@@ -199,6 +199,9 @@ Cover root and imported services, with sequential updates and an `atomic`
 block, and apply each update at its original position. Close #285's item 1
 with this unit, and check whether #280 can close with it or needs more.
 
+Done (2026-12-26) in #356, with regression tests for sequential updates, an
+`atomic` block and imported services; #280 closed with #387.
+
 ### B. One traversal, union locks
 
 Add one helper that yields an update's steps in order (service and
@@ -213,6 +216,10 @@ that both updates' locks are held.
 Reject `ActionStmt::Assign` to a def in the type checker. Also reject it in
 `Manager::assign`, since writes arrive from other nodes. This is a
 prerequisite for var-to-def changes (H).
+
+Done (2026-12-28) in #403, which closed #293: the type checker rejects
+assignments to defs and to locals, and `Manager::begin_write` refuses a
+write to a def, including one from another node.
 
 ### D. Analysis and design investigations
 
@@ -229,6 +236,15 @@ evaluate no initializers, and report concrete accepted and rejected examples.
   conservatively without running its condition or body;
 - a whole file of declarations and updates checked without a running
   `Manager`.
+
+Done (2026-12-28; findings on #390). All three answer yes with existing
+machinery: the effects analysis attributes `later` to the unchanged `d`
+from source alone; it analyzes a conditional function initializer on both
+branches; and `--check` already ran without a `Manager`
+(`Node::static_checks`). The gap was that checks ran on each batch's merged
+final declarations, so they rejected valid migrations such as
+`var x = x + 1` and couldn't tell the invalid `f`/`d`/`later` order from the
+valid one. E1 closes it.
 
 **D2, after E1 and before H1: effect-system design and prototype.** Cover
 type and kind changes, stored functions, and live metadata:
@@ -332,6 +348,40 @@ Evidence: checking accepts `var x = 1 / 0` without running it, but diagnoses
 checks function-valued initializers conservatively; and leaves runtime state
 unchanged. Test the checker directly without service creation, plus CLI
 `--check`. Neither path may evaluate a var initializer or a final def.
+
+Done (2026-12-29) in `meerkat-lib/src/runtime/update_check.rs`, which
+`Node::static_checks` uses for every `update` and `atomic` statement of a
+file, so `--check` and startup share it. The view is a program of services,
+one declaration per member, plus the type each member's step established.
+For each step it builds the view before the step, with the declarations of
+members the transaction adds later so delayed code has their types (the
+types their own steps establish, found by walking the steps until they
+stand still); finds
+the step's reads with a fresh `Effects`, following each def it reads through
+the def's current code; rejects a read of a member the transaction declares
+at that step or later; types the step with var types seeded; then installs
+the declaration. A change of kind is reported as not yet supported. The
+final state is checked with `effects::check_graph`, which has no
+declaration-order check, and every def is typed against the final bindings.
+
+Until D2 gives stored code types of its own, a var whose type may hold a
+function or action has its initializer type checked against the final
+bindings, whenever the update changed some member's type. That catches a
+retained `var f = fn () => x + 1` after `x` becomes a string, and keeps a
+var holding a plain value at its step's type. It is conservative for an
+initializer that reads members it no longer could, such as one that builds
+the function from an old value. Tests: the `update_check` unit tests, and the
+`--check` examples in `meerkat/tests/updates/`, run by
+`meerkat/tests/update_check.rs`.
+
+Two interim limits. Name resolution still lets a step name eagerly only the
+members that exist before it, so the checker reports such a read as
+unavailable from the resolver's error, without the step. And after a step
+`var f = e` where `e` applies `f`'s old function value, the analysis no
+longer sees the old function, so applying the new `f` reads only what its
+own code reads. Execution keeps its existing validation (`update.rs`
+`patched_ast`) until E2: a file that passes `--check` can still fail when
+its updates run.
 
 #### E2. Execute ordered updates using E1
 

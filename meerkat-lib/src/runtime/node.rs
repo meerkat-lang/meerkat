@@ -17,14 +17,14 @@ use crate::net::types::MeerkatMessage;
 use crate::net::{
     codec, Address, MessageId, NetworkActor, NetworkCommand, NetworkEvent, NetworkReply, NodeType,
 };
-use crate::runtime::ast::{apply_updates_to_ast, Stmt};
+use crate::runtime::ast::Stmt;
 use crate::runtime::driver::Runtime;
 use crate::runtime::graphs::effects;
 use crate::runtime::imports::Imports;
 use crate::runtime::interner::Interner;
 use crate::runtime::limits::{IMPORT_POLL_INTERVAL_MS, IMPORT_RETRY_DELAY_MS};
 use crate::runtime::tt::types::ServiceType;
-use crate::runtime::{nameres, tt, Env, Manager};
+use crate::runtime::{nameres, tt, update_check, Env, Manager};
 
 /// Run the static checks before a program starts or is installed.
 /// Verify unique service names, resolve names, check types, and ensure the
@@ -56,10 +56,13 @@ pub(crate) fn check_program(
 }
 
 /// The failure of one of the static checks
+#[derive(Debug)]
 pub(crate) enum StaticError {
     Names(nameres::Error),
     Types(tt::check::Error),
     Effects(effects::Error),
+    /// An update fails the sequential checks (`update_check`)
+    Update(Box<update_check::Error>),
 }
 
 impl StaticError {
@@ -139,6 +142,7 @@ impl StaticError {
                 format!("type check error: {}.", e.message(interner))
             }
             StaticError::Effects(e) => format!("type check error: {}", e.message(interner)),
+            StaticError::Update(e) => e.message(interner),
         }
     }
 }
@@ -764,41 +768,31 @@ impl Node {
             return Ok(());
         }
 
-        // Initial validation of base service declarations
-        check_program(&mut service_ast).map_err(|e| self.format_static_error(e))?;
+        // The services before any update, checked as a program to initialize
+        let base_types =
+            check_program(&mut service_ast).map_err(|e| self.format_static_error(e))?;
         // Startup runs each update at its original position, so both the root
         // and any imported service must be created from this resolved copy.
-        // `service_ast` below is the post-update copy used only for checking.
         let base_services = service_ast.clone();
         install_resolved_services(&mut self.unified_ast, &base_services);
 
-        let last_batch = update_batches.pop().unwrap();
-
-        // Process (n - 1) intermediate atomic batches
-        for batch in update_batches {
-            service_ast = apply_updates_to_ast(&service_ast, &batch).map_err(|sym| {
-                Error::Message(format!(
-                    "Target service '{}' for update not found",
-                    self.interner.get(sym)
-                ))
-            })?;
-
-            check_program(&mut service_ast).map_err(|e| self.format_static_error(e))?;
+        // Each `update` or `atomic` statement is one transaction, checked
+        // step by step against the state the ones before it leave
+        let mut view = update_check::View::new(service_ast, &base_types);
+        for batch in &update_batches {
+            view.check(batch).map_err(|e| self.format_static_error(e))?;
         }
 
-        // Process final atomic transaction batch
-        service_ast = apply_updates_to_ast(&service_ast, &last_batch).map_err(|sym| {
-            Error::Message(format!(
-                "Target service '{}' for update not found",
-                self.interner.get(sym)
-            ))
-        })?;
-
-        let mut final_ast = service_ast;
-        final_ast.extend(top_level_stmts);
-
-        self.local_services =
-            check_program(&mut final_ast).map_err(|e| self.format_static_error(e))?;
+        // Tests, watches and actions are checked against the final state
+        let mut statements = top_level_stmts;
+        nameres::resolve_in(view.program(), [], &mut statements)
+            .map_err(|e| self.format_static_error(StaticError::Names(e)))?;
+        let mut final_ast = view.program().to_vec();
+        final_ast.extend(statements);
+        let mut types = view.var_types();
+        tt::check(&final_ast, &mut types)
+            .map_err(|e| self.format_static_error(StaticError::Types(e)))?;
+        self.local_services = types;
         // Validate future updates without installing their declarations.
         // The runtime transaction installs each update only after evaluation.
         // Services come from the pre-update copy; tests, watches and actions
@@ -1216,27 +1210,18 @@ mod tests {
         });
     }
 
-    /// Verify error mapping when apply_updates_to_ast encounters an unknown
-    /// target service symbol
+    /// An update of a service the program doesn't declare fails the static
+    /// checks, naming the service
     #[test]
     fn test_update_missing_service_err() {
         let mut node = Node::new();
-        let sym = node.interner.insert("unknown_s");
-
-        let update_stmt = Stmt::Update {
-            service_name: sym,
-            decls: Vec::new(),
-        };
-
-        let res = apply_updates_to_ast(&node.unified_ast, &[update_stmt]).map_err(|s| {
-            Error::Message(format!(
-                "Target service '{}' for update not found",
-                node.interner.get(s)
-            ))
-        });
-
+        node.unified_ast = parse_string(
+            "service s { var x = 1; } update unknown_s { var y = 1; }",
+            &mut node.interner,
+        )
+        .unwrap();
         assert_eq!(
-            res,
+            node.static_checks(),
             Err(Error::Message(
                 "Target service 'unknown_s' for update not found".to_string()
             ))

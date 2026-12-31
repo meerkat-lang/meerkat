@@ -1,0 +1,9 @@
+// check: error: after the update, var 'f' of service 's' may hold code that no longer type checks
+// f's body runs against the final bindings when d calls it, and x is now a
+// string.
+service s {
+    var x = 1;
+    var f = fn () => x + 1;
+    def d = f();
+}
+update s { var x = "a"; }

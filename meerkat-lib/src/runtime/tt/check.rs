@@ -1664,5 +1664,38 @@ pub fn check(
     context.check_all()
 }
 
+/// The type of `member` of `service`, inferred on demand from its declaration
+/// in `program`. A member whose type `local_services` already holds is not
+/// inferred again, and neither is anything inferred along the way afterwards
+pub(crate) fn member_type(
+    program: &[Stmt],
+    local_services: &mut Env<'static, ServiceType>,
+    service: Symbol,
+    member: Symbol,
+) -> Result<Type, Error> {
+    Context::new(program, local_services).type_of_member(service, member)
+}
+
+/// The type of `expr`, code of `service` in `program`, checked against
+/// `annotation` if there is one, as a member's initializer is
+pub(crate) fn expr_type(
+    program: &[Stmt],
+    local_services: &mut Env<'static, ServiceType>,
+    service: Symbol,
+    expr: &Expr,
+    annotation: Option<&Type>,
+) -> Result<Type, Error> {
+    let mut context = Context::new(program, local_services);
+    context.current_service = Some(service);
+    let mut env = Env::new(None);
+    match annotation {
+        Some(expected) => {
+            check_type(expected, 1)?;
+            context.check_expr(expr, expected, &mut env)
+        }
+        None => context.infer(expr, &mut env, 1),
+    }
+}
+
 #[cfg(test)]
 mod tests;

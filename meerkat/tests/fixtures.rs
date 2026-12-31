@@ -111,8 +111,10 @@ const EXCLUDED_FIXTURES: &[(&str, &str)] = &[
     ),
     (
         "test_update.mkt",
-        "fails with an eager forward reference on `is_celsius` (#423); \
-         planned in docs/plan/sequential-code-updates-plan.md",
+        "passes `--check`, but running it still fails with an eager forward \
+         reference on `is_celsius` until E2 of \
+         docs/plan/sequential-code-updates-plan.md (#423); \
+         updates/weather_station_265.mkt checks the same update",
     ),
     (
         "test_nameres_warnings.mkt",

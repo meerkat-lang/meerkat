@@ -1,0 +1,9 @@
+// check: error: step 'x': changing a var into a def is not supported yet
+service s {
+    var x = 1;
+    var y = 5;
+}
+update s {
+    var x0 = x;
+    def x = x0 + y;
+}

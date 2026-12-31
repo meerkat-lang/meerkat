@@ -140,6 +140,73 @@ async fn deferred_bodies_read_fields_of_later_members() {
     }
 }
 
+/// A member declared after a function or action body hides the outer service
+/// of the same name there, in a service and in an update. What calls the
+/// function follows the member, not the service
+#[tokio::test]
+async fn later_members_hide_outer_services_in_deferred_bodies() {
+    let outer = "service r { var a = 2; }";
+    let members = "pub def f = fn () => r.a; pub def go = action { x = r.a; }; var r = {a: 1};";
+    let mut declared =
+        TestNode::new(&format!("{outer} service s {{ var x = 0; {members} }}")).await;
+    let mut updated = TestNode::new(&format!("{outer} service s {{ var x = 0; }}")).await;
+    update_service_code(&mut updated, &format!("update s {{ {members} }}"))
+        .await
+        .unwrap();
+
+    for node in [&mut declared, &mut updated] {
+        update_service_code(node, "update s { pub def d = f(); }")
+            .await
+            .unwrap();
+        let [s, x, d, go] = node.syms(["s", "x", "d", "go"]);
+        assert_eq!(node.stored_value(s, d), Value::Int { val: 1 });
+
+        update_service_code(node, "update r { var a = 20; }")
+            .await
+            .unwrap();
+        assert_eq!(node.stored_value(s, d), Value::Int { val: 1 });
+        update_service_code(node, "update s { var r = {a: 10}; }")
+            .await
+            .unwrap();
+        assert_eq!(node.stored_value(s, d), Value::Int { val: 10 });
+
+        let run = ActionStmt::Do(Expr::Variable { name: go });
+        node.execute_action(s, &[run]).await.unwrap();
+        assert_eq!(node.stored_value(s, x), Value::Int { val: 10 });
+    }
+}
+
+/// The member is selected before its type is checked, so reading a field of
+/// an int is an error even where the service it hides has that member
+#[tokio::test]
+async fn hidden_service_is_not_a_fallback_for_a_later_member() {
+    let mut node = TestNode::new("service r { var a = 2; } service s { var x = 0; }").await;
+    let result = update_service_code(
+        &mut node,
+        "update s { pub def f = fn () => r.a; var r = 1; }",
+    )
+    .await;
+    assert!(result.is_err());
+}
+
+/// A member a separate, later update adds does not change what a body
+/// installed before it reads
+#[tokio::test]
+async fn separate_update_keeps_an_installed_service_reference() {
+    let mut node = TestNode::new(
+        "service r { var a = 2; } service s { var x = 0; pub def f = fn () => r.a; }",
+    )
+    .await;
+    update_service_code(&mut node, "update s { var r = {a: 1}; }")
+        .await
+        .unwrap();
+    update_service_code(&mut node, "update s { var result = f(); }")
+        .await
+        .unwrap();
+    let [s, result] = node.syms(["s", "result"]);
+    assert_eq!(node.stored_value(s, result), Value::Int { val: 2 });
+}
+
 /// Verify Step 1: Malformed update syntax is rejected during parsing
 ///
 /// Ensures syntax validation fails early before `Transaction` creation

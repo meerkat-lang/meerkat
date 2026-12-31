@@ -1124,7 +1124,7 @@ async fn expired_request_times_out_at_once_and_a_queued_callback_is_still_served
     assert!(!node.with(|m| m.pending_replies.contains_key(&id)));
     let reply = tokio::time::timeout(
         Duration::from_secs(5),
-        serving(&mut node, receive(&mut peer)),
+        serving(&mut node, receive_reply(&mut peer)),
     )
     .await
     .expect("the queued callback was not served");
@@ -1338,7 +1338,7 @@ async fn nested_wait_allows_later_network_lock_request() {
     .await;
     let reply = tokio::time::timeout(
         Duration::from_secs(5),
-        serving(&mut node, receive(&mut peer)),
+        serving(&mut node, receive_reply(&mut peer)),
     )
     .await
     .unwrap();
@@ -2481,7 +2481,7 @@ async fn initialization_update_and_lock_request_lifetimes() {
             if matches!(outcome, Outcome::Success) && !matches!(entry, Entry::Locks) {
                 let reply = tokio::time::timeout(Duration::from_secs(2), async {
                     tokio::select! {
-                        reply = receive(&mut peer) => reply,
+                        reply = receive_reply(&mut peer) => reply,
                         _ = manager.serve() => unreachable!(),
                     }
                 })
@@ -3856,7 +3856,7 @@ async fn failed_request_keeps_a_lock_a_callback_reused() {
         )
         .await;
         assert!(matches!(
-            receive(&mut peer).await,
+            receive_reply(&mut peer).await,
             MeerkatMessage::LockResponse {
                 request_id: 9905,
                 success: true,

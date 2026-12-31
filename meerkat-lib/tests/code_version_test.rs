@@ -538,7 +538,9 @@ async fn oversized_recomputation_receipt_does_not_replace_the_valid_cached_value
         assert!(m.services[&b].vars[&f].code_versions.history.len() <= MAX_NET_CLOCK_ENTRIES)
     });
     // The rejected candidate is consumed without advancing retained history.
-    // Rejection cannot poison a later representable candidate at this version.
+    // Its synthetic excess history is absent from `valid`; rejection cannot
+    // poison that later representable candidate. An honest producer retaining
+    // the excess history would still overflow the consumer's receipt capacity.
     deliver(&mut consumer, "g", &oversized, 20);
     deliver(&mut consumer, "g", &valid, 30);
 }

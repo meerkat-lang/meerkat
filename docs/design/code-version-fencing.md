@@ -76,9 +76,15 @@ memoisation, recomputation, and write installation. Transaction-history unions
 are checked before retention. Exceeding capacity fails the operation; it is not
 history collection or a guarantee of continued progress. A recomputation
 whose joined receipt exceeds capacity consumes the selected pending inputs
-without advancing retained history; a later representable candidate can
-still proceed. These fields are required on the wire; mixed old/new binaries
-are not wire-compatible.
+without advancing retained history. A later representable candidate can
+proceed after a transient oversized candidate whose extra history does not
+recur. This is not recovery from sustained history growth: an honest producer
+retains its history, so later receipts with the same overflowing union remain
+unrepresentable. Removing a dependency can stop requiring that producer's
+rejected input, but does not reclaim history already retained elsewhere.
+Continued progress with unbounded history needs a reclamation protocol or
+another representation. These fields are required on the wire; mixed old/new
+binaries are not wire-compatible.
 
 ## Transactions
 
@@ -113,6 +119,13 @@ code installation (J2/J3), interface checking (IB and H1), or dependent voting
 (J4). In particular it does not enable cross-node type or kind changes, or
 claim that main's local-then-forward installation is atomic. Incarnation and
 restart recovery retain the decision layer's separate obligations.
+
+V1 also does not yet implement SC Alternative B's complete combined-event
+clock: a def installed beside an initializer can lose that initializer's data
+history. The [cross-channel counterexample](code-version-model-gap.md#cross-channel-causality-counterexample)
+shows how this can admit a stale data input despite correct code-version
+fencing. This remains an explicit SC/M3 follow-up before claiming B's causal
+guarantee.
 
 The [model-gap assessment](code-version-model-gap.md) evaluates the proposed
 clock representation changes, the missing refinement argument, and a path

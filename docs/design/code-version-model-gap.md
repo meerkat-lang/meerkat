@@ -37,6 +37,12 @@ for these corrections.
 Capacity rejection prevents publishing locally constructed receipts that
 peers cannot accept. It does not guarantee progress: a def whose history
 exceeds the limit keeps its previous value and logs a recomputation error.
+Discarding an unrepresentable pending batch permits a later representable
+candidate after a transient oversized delivery. It does not cure monotonically
+growing history: later receipts from an honest producer still contain the
+dimensions that overflowed the join. Dropping a dependency can stop requiring
+its rejected input, but cannot erase already observed history. Progress under
+sustained growth needs reclamation or a different representation.
 Nor does local preflight make distributed commit atomic. A participant can
 still refuse a commit after another node has installed it; finalization must
 collect and check the complete receipt before the durable decision, alongside
@@ -157,6 +163,18 @@ For V1's forward-moving observations, a ghost-history simulation is the smaller
 candidate; adopt multiversion execution only if the language requires those
 older snapshots or the simulation exposes an essential missing behavior.
 
+Service replacement also needs an explicit scope boundary. `create_service`
+can omit members that existed before replacement; V1 keeps their generation
+tombstones and continues data history. Sections 5–6 have no service-replacement
+or member-deletion transition: their logical name set `N@T` never shrinks.
+Replacement with the same members is a candidate for a combined-patch
+mapping, subject to its initializer and publication obligations. Replacement
+that removes members is outside the paper's current update calculus until
+deletion, retained clients, and old queued values receive a model extension
+and simulation. Tombstones prevent version reuse but do not by themselves
+justify deletion or establish that mapping. Runtime tests of this API do not
+extend the paper's claimed fragment.
+
 ### Sparse receipts must preserve evidence until the gate
 
 For an individually valid receipt, `reads[k] == history[k]`, so a set of
@@ -175,6 +193,19 @@ candidate's** clock against the target. Alternatively, use the sparse form
 only at the wire boundary and reconstruct the existing receipt there. That
 can be tested independently and would reduce zero-history overhead without
 rewriting batch selection in this bug fix.
+
+The data-clock gate already uses this structure: `close_batch` calls
+`reached(&target, entry)` on each original candidate's clock and Sources
+before `advance_batch` constructs the resulting receipt with `join_receipts`.
+A sparse code receipt should preserve that per-candidate evidence in the
+analogous version gate.
+
+Deferring a sparse wire representation also has a compatibility cost. If it
+later replaces the serialized maps with a contributing-name set and zero
+elision, that is another wire-format break unless a migration encoding is
+provided. The scope choice here assumes coordinated upgrades of pre-1.0
+nodes; it promises no mixed-version interoperability. Sparse in-memory storage
+that preserves the existing wire format would not require that break.
 
 ### Paired clocks and event boundaries
 
@@ -204,6 +235,41 @@ encoding. SC also identifies an implementation obligation for final evaluation:
 unchanged ancestors used to finalize a def must have their corresponding
 values/history published consistently with it. Include that in I/J3 and the
 simulation rather than assuming that precomputing the final def is enough.
+
+### Cross-channel causality counterexample
+
+The current V1 implementation does not yet carry all of B's combined-event
+causality across its two clocks. Start with `a.x = 1`, `a.y = 0`, `a.z = 0`,
+`a.g` defined as `0`, and a remote consumer `f = a.z + a.x`. The following
+controlled delivery order exhibits the gap (omit service prefixes and zero
+clock entries below):
+
+1. Transaction `t1` writes `x = 2`, with data clock `{x: 1}`. Delay this
+   delivery to the consumer, which still retains `x = 1`.
+2. Patch `p1` executes `update a { var y = x; pub def g = 42; }`.
+   The initialized `y` carries `{x: 1, y: 1}`. The installed `g` carries
+   `p1` in code history, including the new generations of both `a/y` and
+   `a/g`, but recomputation from no inputs gives it an empty data clock.
+3. Transaction `t2` reads `g` and writes `z = g`. Its `z = 42` carries
+   `{z: 1}` and `p1`'s code history, but no `x: 1`.
+4. Deliver the new `z` before `t1`'s `x`. Both gates accept it alongside
+   the retained `x = 1`: the data clock has no `x` requirement, and `p1`
+   did not redeclare `a/x`. The consumer publishes `43`, then `44` when
+   the new `x` arrives.
+
+Under B, `t1` precedes `p1` through its initializer read, and `p1` precedes
+`t2` through the read of `g`. Observing `t2` with old `x` therefore violates
+B's causal guarantee. The runtime permits constant defs; to avoid relying on
+that separate difference from the draft, use `g = w + 42` with an unchanged
+`w = 0`. Its inputs still carry no `t1` history, and the same gap remains.
+
+This is a concrete limitation of V1 under the proposed B contract, not only a
+missing proof. Defs installed by a patch must inherit its initializer-read
+data history, or an equivalent complete event stamp. That history must survive
+both pushed recomputation and pulled reads, later code replacements, and
+code-derived writes; stamping initialized vars alone is insufficient. Repair
+belongs in SC/M3's complete-stamp work, with I/J3 establishing its consistent
+publication. It need not force a single physical clock representation.
 
 ### Counter shape is secondary to event identity
 

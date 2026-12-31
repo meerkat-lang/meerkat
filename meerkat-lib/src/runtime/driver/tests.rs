@@ -529,7 +529,7 @@ async fn stopping_runtime_preserves_queued_commit_reply() {
         .unwrap();
     handle.stop().unwrap();
     runtime.run().await;
-    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut originator))
         .await
         .expect("stopping the driver lost its queued commit acknowledgement");
     assert!(matches!(
@@ -1199,7 +1199,7 @@ async fn shutdown_drains_participants_then_closes_the_network() {
         .await
         .expect("shutdown did not finish");
     assert!(rejected.await.unwrap().is_err());
-    let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut originator))
         .await
         .expect("the participant's decision went unanswered");
     assert!(matches!(
@@ -1281,16 +1281,9 @@ async fn shutdown_refuses_requests_still_waiting() {
     tokio::time::advance(REPLY_TIMEOUT).await;
     tokio::time::resume();
     run.await;
-    let reply = tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let reply = receive(&mut originator).await;
-            if !matches!(reply, MeerkatMessage::WaitParked { .. }) {
-                break reply;
-            }
-        }
-    })
-    .await
-    .expect("the waiting request went unanswered");
+    let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut originator))
+        .await
+        .expect("the waiting request went unanswered");
     assert!(matches!(
         reply,
         MeerkatMessage::LookupError { request_id: 77, .. }
@@ -1349,7 +1342,7 @@ async fn shutdown_refuses_new_work_while_draining() {
     let mut lookup = None;
     let mut action = None;
     while lookup.is_none() || action.is_none() {
-        let reply = tokio::time::timeout(Duration::from_secs(2), receive(&mut originator))
+        let reply = tokio::time::timeout(Duration::from_secs(2), receive_reply(&mut originator))
             .await
             .expect("a new request went unanswered");
         match reply {

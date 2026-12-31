@@ -305,6 +305,14 @@ impl InputState {
         }
     }
 
+    /// Reject an unrepresentable batch without observing its input history.
+    /// Consume its pending candidates so the propagation loop can continue.
+    fn discard_pending(&mut self, index: usize) {
+        self.pending.drain(..=index);
+        self.crossed &= self.pending.len() > 1;
+        self.dropping &= !self.pending.is_empty();
+    }
+
     /// Only the arriving edge can be one over the limit. Report its first
     /// eviction until the queue drains. Eviction never advances retained.
     fn trim_pending(&mut self) -> bool {
@@ -805,6 +813,9 @@ pub(crate) struct Creation {
     pub(crate) tid: TxnId,
     id: ServiceNetId,
     code_versions: HashMap<Symbol, CodeVersions>,
+    /// Replacement continues the previous instance's data history and stamps
+    /// all its new sources together; first creation retains the initial clock.
+    data_clock: VClock,
     /// Its declaration, if the installed ones lack it. It joins them only
     /// once the service commits, so a code update applied while it
     /// initializes neither reads nor erases it
@@ -1262,7 +1273,18 @@ impl Manager {
         // A replacement is a new installation, including names it reintroduces.
         // Retain removed names as tombstones so their generations cannot reset.
         let mut code_versions = HashMap::new();
+        let mut data_clock = VClock::new();
         if let Some(previous) = self.services.get(&name) {
+            // Replacement is a simultaneous write to its new sources. Retaining
+            // the whole prior history also covers dependencies the new code drops.
+            let previous_clock =
+                join_clocks(previous.vars.values().map(|state| &state.vector_clock));
+            let writes = decls
+                .iter()
+                .filter(|decl| !matches!(decl, Decl::DefDecl { .. }))
+                .map(|decl| (name, decl.name()))
+                .collect();
+            data_clock = commit_clock(previous_clock, &writes)?;
             code_versions = previous.code_versions.clone();
             let generation = self.next_code_generation()?;
             let mut history = CodeVersions::default();
@@ -1305,6 +1327,7 @@ impl Manager {
             tid: tid.clone(),
             id,
             code_versions,
+            data_clock,
             declaration,
             installed_before,
             previous: None,
@@ -1430,6 +1453,12 @@ impl Manager {
         code: Option<Expr>,
     ) -> Result<(), EvalError> {
         state.latest_write_txn = Some(creation.tid.clone());
+        merge_clock(&mut state.vector_clock, &creation.data_clock);
+        codec::validate_clock_bounds(
+            state.vector_clock.len(),
+            state.vector_clock.values().copied(),
+        )
+        .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
         merge_code_history(
             &mut state.code_versions,
             &self.txn(&creation.tid).code_history,
@@ -2144,9 +2173,10 @@ impl Manager {
     /// batch, so its value agrees with the clock and Sources it is gated
     /// with; evaluation reads nothing but the batch. An input whose owner
     /// runs neither here nor remotely can never arrive: it is left out, and
-    /// leaves the def's Sources unknown. A batch whose evaluation fails is
-    /// incorporated all the same, so the failure does not hold back the
-    /// deliveries after it
+    /// leaves the def's Sources unknown. An admitted batch whose evaluation
+    /// fails is incorporated all the same, so the failure does not hold back
+    /// later deliveries. An unrepresentable receipt is discarded without
+    /// advancing retained history.
     ///
     /// Returns:
     ///     Whether the installed pair changed; None while no acceptable batch
@@ -2195,6 +2225,8 @@ impl Manager {
         let result = eval_now(expr, &[], self, svc, Snapshot::Inputs(&values));
         let (clock, sources) = join_receipts(selected(&chains, &selection));
         let versions = batch_versions(&chains, &selection, &own);
+        let admitted = codec::validate_code_versions(&versions)
+            .map_err(|e| EvalError::RuntimeError(e.to_string()));
         // Release the borrowed queues before consuming the selected deliveries.
         let adopted: Vec<_> = chains
             .iter()
@@ -2210,13 +2242,32 @@ impl Manager {
         {
             for (input, index) in adopted {
                 if let Some(state) = cache.get_mut(&input) {
-                    state.adopt_pending(index);
+                    if admitted.is_ok() {
+                        state.adopt_pending(index);
+                    } else {
+                        state.discard_pending(index);
+                    }
                 }
             }
         }
-        codec::validate_code_versions(&versions)
-            .map_err(|e| EvalError::RuntimeError(e.to_string()))?;
-        let value = result?;
+        admitted?;
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                // A later graph edit can remove the retained input. Preserve its
+                // observed history with the declaration, without relabeling the
+                // cached old value or making those names reactive dependencies.
+                let installed = self
+                    .services
+                    .get_mut(&svc)
+                    .unwrap()
+                    .code_versions
+                    .get_mut(&def)
+                    .unwrap();
+                merge_code_history(installed, &versions);
+                return Err(error);
+            }
+        };
         let sources = sources.filter(|_| !absent);
         Ok(Some(self.install_recomputed(
             (svc, def),
@@ -2230,9 +2281,9 @@ impl Manager {
     /// Advance `def` through the batches its inputs allow (§3.3.2): the base
     /// observation first, unless `delivered` says a pending delivery is
     /// the only change, then each input with a pending delivery roots a
-    /// batch, until no root yields one. Each batch adopted consumes a
-    /// delivery, so this ends. A batch whose evaluation fails is adopted all
-    /// the same (`advance_batch`), so the batches after it are still tried
+    /// batch, until no root yields one. Each batch consumes a delivery, so
+    /// this ends. Failed batches are incorporated or discarded according to
+    /// receipt admission (`advance_batch`), so later batches are still tried.
     ///
     /// Returns:
     ///     Whether the installed pair changed, and the first failure
@@ -2281,7 +2332,7 @@ impl Manager {
                         waited.insert(root);
                     }
                 }
-                // Adopted all the same, so the pairs retained changed
+                // Failed batches still consume pending deliveries.
                 Err(e) => {
                     failed.get_or_insert(e);
                     waited.clear();

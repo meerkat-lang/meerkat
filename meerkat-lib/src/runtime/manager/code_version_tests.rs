@@ -1,6 +1,6 @@
 //! Bounds apply to completed local receipts, not just incoming messages.
 use super::*;
-use crate::runtime::limits::MAX_NET_CLOCK_ENTRIES;
+use crate::runtime::limits::{MAX_NET_CLOCK_COUNTER, MAX_NET_CLOCK_ENTRIES};
 use crate::runtime::testing::{parse_resolved, TestNode};
 
 fn fill_history(versions: &mut CodeVersions) {
@@ -147,4 +147,43 @@ fn queue_order_requires_both_clocks_to_advance_monotonically() {
     assert!(strictly_ahead(&entry(2, 1), &entry(1, 1)));
     assert!(!strictly_ahead(&entry(2, 1), &entry(1, 2)));
     assert!(!strictly_ahead(&entry(1, 2), &entry(2, 1)));
+}
+
+#[tokio::test]
+async fn replacement_rejects_exhausted_data_clock_without_discarding_the_service() {
+    let mut node = TestNode::new("service a { var x = 1; pub def g = x + 1; }").await;
+    let [a, x, g] = node.syms(["a", "x", "g"]);
+    let (ast, versions) = node.with(|m| {
+        m.services
+            .get_mut(&a)
+            .unwrap()
+            .vars
+            .get_mut(&x)
+            .unwrap()
+            .vector_clock
+            .insert((a, x), MAX_NET_CLOCK_COUNTER);
+        (
+            parse_resolved(m, "service a { var x = 2; pub def g = x + 5; }").unwrap(),
+            m.services[&a].code_versions.clone(),
+        )
+    });
+    let Stmt::Service { name, decls } = ast[0].clone() else {
+        unreachable!()
+    };
+    let error = node.create_service(name, decls).await.unwrap_err();
+    assert!(
+        error.to_string().contains("clock counter exceeds"),
+        "{error}"
+    );
+    node.with(|m| {
+        assert!(m.txns.is_empty());
+        assert_eq!(m.services[&a].code_versions, versions);
+        assert_eq!(
+            m.services[&a].vars[&x].vector_clock[&(a, x)],
+            MAX_NET_CLOCK_COUNTER
+        );
+        assert_eq!(m.services[&a].vars[&x].value, Value::Int { val: 1 });
+        assert_eq!(m.services[&a].vars[&g].value, Value::Int { val: 2 });
+        assert!(m.begin_read(g, a, None).is_ok());
+    });
 }

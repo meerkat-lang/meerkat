@@ -67,7 +67,10 @@ struct Delivery {
     versions: meerkat_lib::runtime::txn::CodeVersions,
 }
 fn snapshot(node: &mut TestNode, member: &str) -> Delivery {
-    let [a, member] = node.syms(["a", member]);
+    snapshot_from(node, "a", member)
+}
+fn snapshot_from(node: &mut TestNode, service: &str, member: &str) -> Delivery {
+    let [a, member] = node.syms([service, member]);
     node.with(|m| {
         let entry = m.services[&a].vars[&member].entry();
         Delivery {
@@ -79,7 +82,16 @@ fn snapshot(node: &mut TestNode, member: &str) -> Delivery {
     })
 }
 fn deliver(node: &mut TestNode, member: &str, delivery: &Delivery, expected: i32) {
-    let [a, b, member, f] = node.syms(["a", "b", member, "f"]);
+    deliver_to(node, ("b", "f"), ("a", member), delivery, expected);
+}
+fn deliver_to(
+    node: &mut TestNode,
+    target: (&str, &str),
+    input: (&str, &str),
+    delivery: &Delivery,
+    expected: i32,
+) {
+    let [a, b, member, f] = node.syms([input.0, target.0, input.1, target.1]);
     node.with(|m| {
         let clock = codec::clock_entry_to_vclock(delivery.clock.clone(), &mut m.interner).unwrap();
         let sources = codec::decode_sources(delivery.sources.clone(), &mut m.interner).unwrap();
@@ -525,7 +537,87 @@ async fn oversized_recomputation_receipt_does_not_replace_the_valid_cached_value
     consumer.with(|m| {
         assert!(m.services[&b].vars[&f].code_versions.history.len() <= MAX_NET_CLOCK_ENTRIES)
     });
-    // The rejected candidate is consumed. A later receipt covering the same
-    // history is still over capacity; failure must not spin the batch loop.
+    // The rejected candidate is consumed without advancing retained history.
+    // Rejection cannot poison a later representable candidate at this version.
     deliver(&mut consumer, "g", &oversized, 20);
+    deliver(&mut consumer, "g", &valid, 30);
+}
+
+#[tokio::test]
+async fn replacement_after_data_writes_reaches_remote_consumers_without_another_write() {
+    use meerkat_lib::runtime::{
+        ast::Stmt,
+        testing::{parse_action, parse_resolved},
+    };
+    let (mut owner, mut consumer) = pair(
+        "service a { var x = 1; pub def g = x + 1; }
+         service b { pub def f = a.g * 10; }",
+        &["g"],
+        20,
+    )
+    .await;
+    let a = owner.sym("a");
+    let action = owner.with(|m| parse_action(m, "a", &[], "x = 2;").unwrap());
+    owner.execute_action(a, &action).await.unwrap();
+    let old = snapshot(&mut owner, "g");
+    deliver(&mut consumer, "g", &old, 30);
+    let ast =
+        owner.with(|m| parse_resolved(m, "service a { var x = 1; pub def g = x + 5; }").unwrap());
+    let Stmt::Service { name, decls } = ast[0].clone() else {
+        unreachable!()
+    };
+    owner.create_service(name, decls).await.unwrap();
+    let replacement = snapshot(&mut owner, "g");
+    deliver(&mut consumer, "g", &replacement, 60);
+    deliver(&mut consumer, "g", &old, 60);
+}
+
+#[tokio::test]
+async fn failed_recomputation_history_survives_removing_its_input() {
+    let source = "service a { pub def g = 1; pub def h = 10; }
+                  service b { pub def f = 10 / (a.g - 2); }
+                  service c { pub def result = b.f + a.h; }";
+    let mut owner = TestNode::new(source).await;
+    let mut middle = TestNode::new(source).await;
+    let mut consumer = TestNode::new(source).await;
+    let [a, b] = consumer.syms(["a", "b"]);
+    consumer.with(|m| {
+        for service in [a, b] {
+            m.services.remove(&service);
+            m.remote_services
+                .insert(service, Address::new("/ip4/127.0.0.1/tcp/1"));
+        }
+    });
+    let old_f = snapshot_from(&mut middle, "b", "f");
+    deliver_to(&mut consumer, ("c", "result"), ("b", "f"), &old_f, 0);
+    deliver_to(
+        &mut consumer,
+        ("c", "result"),
+        ("a", "h"),
+        &snapshot(&mut owner, "h"),
+        0,
+    );
+    patch(&mut owner, "update a { pub def g = 2; pub def h = 20; }").await;
+    let g = snapshot(&mut owner, "g");
+    deliver(&mut middle, "g", &g, -10);
+    // The failed evaluation must not relabel the cached old value as new.
+    assert_eq!(
+        snapshot_from(&mut middle, "b", "f").versions,
+        old_f.versions
+    );
+    patch(&mut middle, "update b { pub def f = 7; }").await;
+    let repaired = snapshot_from(&mut middle, "b", "f");
+    deliver_to(&mut consumer, ("c", "result"), ("b", "f"), &repaired, 0);
+    assert_eq!(
+        repaired.versions.history.get("a/h"),
+        g.versions.history.get("a/h")
+    );
+    assert!(!repaired.versions.reads.contains_key("a/g"));
+    deliver_to(
+        &mut consumer,
+        ("c", "result"),
+        ("a", "h"),
+        &snapshot(&mut owner, "h"),
+        27,
+    );
 }

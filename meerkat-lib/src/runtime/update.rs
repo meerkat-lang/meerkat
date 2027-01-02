@@ -279,11 +279,15 @@ impl Transaction {
                 // If service doesn't exist yet, request service-level lock
                 None => true,
             };
-            let mut group = LockGroup {
-                service_level_lock: has_new_field,
-                reads: HashSet::new(),
-                writes: HashSet::new(),
-            };
+            // An `atomic` block may update the same service more than once
+            let group = lock_groups
+                .entry(svc_name_str)
+                .or_insert_with(|| LockGroup {
+                    service_level_lock: false,
+                    reads: HashSet::new(),
+                    writes: HashSet::new(),
+                });
+            group.service_level_lock |= has_new_field;
             for decl in decls {
                 match decl {
                     Decl::VarDecl { name: var_name, .. } | Decl::DefDecl { name: var_name, .. } => {
@@ -295,7 +299,6 @@ impl Transaction {
                     }
                 }
             }
-            lock_groups.insert(svc_name_str, group);
         }
         Ok(lock_groups)
     }
@@ -1365,6 +1368,46 @@ mod tests {
             .await;
         result.unwrap();
         node.with(|m| assert_eq!(m.services[&s].vars[&x].value, Value::Int { val: 5 }));
+    }
+
+    /// The second update of a service in an `atomic` block doesn't replace the
+    /// locks of the first: an older transaction still holds one of those here
+    #[tokio::test]
+    async fn repeated_updates_of_a_service_take_all_their_locks() {
+        use crate::runtime::txn::Want;
+        for first in ["var x = 7;", "var z = 7;"] {
+            let mut node = TestNode::new("service s { var x = 0; var y = 0; }").await;
+            let [s, x, y] = node.syms(["s", "x", "y"]);
+            let source = format!("atomic {{ update s {{ {first} }} update s {{ var y = 2; }} }}");
+            let update = node.with(|m| {
+                let mut program =
+                    crate::runtime::parser::parse_string(&source, &mut m.interner).unwrap();
+                match program.remove(0) {
+                    Stmt::Atomic { updates } => updates,
+                    other => panic!("expected an atomic block, found {other:?}"),
+                }
+            });
+            let older = TxnId {
+                timestamp: 0,
+                node_id: 1,
+                iteration: 0,
+            };
+            let _execution = node.with(|m| {
+                let execution = m.enter_txn(&older);
+                m.lock(&older, Want::Write(s, x, false)).unwrap();
+                execution
+            });
+            let result = node.poll_update(Transaction::new(update)).await;
+            assert!(
+                matches!(result, Err(EvalError::WaitDieAbort(_))),
+                "{source}: {result:?}"
+            );
+            node.with(|m| {
+                let vars = &m.services[&s].vars;
+                assert_eq!(vars[&x].value, Value::Int { val: 0 }, "{source}");
+                assert_eq!(vars[&y].value, Value::Int { val: 0 }, "{source}");
+            });
+        }
     }
 
     /// Formatting a `map` or `fold` must produce source that parses back

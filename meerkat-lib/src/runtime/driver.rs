@@ -1217,9 +1217,10 @@ impl SessionTask {
                 }
             }
             Stmt::Watch { expr } => Ok(Shown::Watch(expr)),
-            Stmt::Atomic { .. } | Stmt::Update { .. } => {
-                line("(not yet supported in REPL: Update)".to_string())
-            }
+            Stmt::Atomic { .. } | Stmt::Update { .. } => match handle.run_update(&stmt).await {
+                Ok(()) => line("Update applied.".to_string()),
+                Err(e) => Ok(Shown::Output(Output::Error(format!("Update error: {}", e)))),
+            },
             Stmt::Connect { .. } => line("(not yet supported in REPL: Connect)".to_string()),
         }
     }

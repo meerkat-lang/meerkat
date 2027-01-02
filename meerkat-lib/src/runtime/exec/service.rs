@@ -210,14 +210,23 @@ impl ManagerHandle {
                     .map_err(|e| format!("Service error: {}", e))?;
                 println!("Service '{}' loaded", self.name(*name));
             }
-            Stmt::Update { .. } => self
-                .run_update(stmt)
-                .await
-                .map_err(|e| format!("Update error: {}", e))?,
-            Stmt::Atomic { .. } => self
-                .run_update(stmt)
-                .await
-                .map_err(|e| format!("Atomic update error: {}", e))?,
+            Stmt::Update { service_name, .. } => {
+                self.run_update(stmt)
+                    .await
+                    .map_err(|e| format!("Update error: {}", e))?;
+                println!("Service '{}' updated", self.name(*service_name));
+            }
+            Stmt::Atomic { updates } => {
+                self.run_update(stmt)
+                    .await
+                    .map_err(|e| format!("Atomic update error: {}", e))?;
+                if !updates.is_empty() {
+                    println!(
+                        "Atomic update transaction completed ({} updates)",
+                        updates.len()
+                    );
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -225,7 +234,7 @@ impl ManagerHandle {
 
     /// Run `stmt`, an `update` or `atomic` statement, as a code update that
     /// waits for the first values of the defs it introduces
-    async fn run_update(&mut self, stmt: &Stmt) -> Result<(), EvalError> {
+    pub(crate) async fn run_update(&mut self, stmt: &Stmt) -> Result<(), EvalError> {
         let updates = match stmt {
             Stmt::Update { .. } => vec![stmt.clone()],
             Stmt::Atomic { updates } => updates.clone(),
@@ -234,15 +243,7 @@ impl ManagerHandle {
         if updates.is_empty() {
             return Ok(());
         }
-        let count = updates.len();
-        update::Transaction::new(updates).poll(self).await?;
-        match stmt {
-            Stmt::Update { service_name, .. } => {
-                println!("Service '{}' updated", self.name(*service_name))
-            }
-            _ => println!("Atomic update transaction completed ({} updates)", count),
-        }
-        Ok(())
+        update::Transaction::new(updates).poll(self).await
     }
 
     /// Wait until each of `defs`, introduced by a committed code update, has

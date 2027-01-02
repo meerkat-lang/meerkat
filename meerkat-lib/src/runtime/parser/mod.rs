@@ -191,67 +191,62 @@ pub fn parse_template(
 ) -> Result<crate::runtime::html::HtmlTemplate, String> {
     let mut builder = crate::runtime::html::HtmlTemplateBuilder::new();
     let mut text = String::new();
-    let mut chars = raw.char_indices().peekable();
+    let mut cursor = 0;
 
-    while let Some((_, c)) = chars.next() {
-        if c == '{' {
-            // #153: detect an event-attribute prefix so the following
-            // interpolation becomes a handler, not rendered content.
-            let handler_event = trailing_event_attr(&text);
-            if let Some((_, start, _)) = &handler_event {
-                text.truncate(*start);
+    while let Some(relative_open) = raw[cursor..].find('{') {
+        let open = cursor + relative_open;
+        text.push_str(&raw[cursor..open]);
+        // #153: detect an event-attribute prefix so the following
+        // interpolation becomes a handler, not rendered content.
+        let handler_event = trailing_event_attr(&text);
+        if let Some((_, start, _)) = &handler_event {
+            text.truncate(*start);
+        }
+        builder.push_text(std::mem::take(&mut text).as_str());
+
+        let expression_start = open + 1;
+        let end = match lex::find_interpolation_end(&raw[expression_start..]) {
+            lex::InterpolationScan::Closed(end) => end,
+            error => {
+                return Err(match error {
+                    lex::InterpolationScan::UnterminatedString => {
+                        "Parse error: unterminated string literal in html interpolation".to_string()
+                    }
+                    lex::InterpolationScan::Unterminated => {
+                        "Parse error: unterminated { } interpolation in html literal".to_string()
+                    }
+                    lex::InterpolationScan::ClosingParen(_) => {
+                        "Parse error: unexpected ) in html interpolation".to_string()
+                    }
+                    lex::InterpolationScan::InvalidToken => {
+                        "Parse error: invalid token in html interpolation".to_string()
+                    }
+                    lex::InterpolationScan::Closed(_) => unreachable!(),
+                });
             }
-            builder.push_text(std::mem::take(&mut text).as_str());
-            // #39: brace depth counting does not account for a `}` inside a
-            // string literal within the interpolation (e.g. `{ "}" }`); such a
-            // brace would desync the counter. This mirrors the analogous
-            // paren-depth limitation documented in the html lexer; making both
-            // string-aware is tracked as a follow-up.
-            let mut depth: usize = 1;
-            let mut frag = String::new();
-            let mut closed = false;
-            for (_, ic) in chars.by_ref() {
-                match ic {
-                    '{' => {
-                        depth += 1;
-                        frag.push(ic);
+        };
+        let close = expression_start + end - 1;
+        let expr = parse_expr_fragment(raw[expression_start..close].trim(), interner)?;
+        cursor = expression_start + end;
+
+        match handler_event {
+            Some((event, _, quote)) => {
+                // The quotes belong to the handler, so the closing one must
+                // not end up in the following literal text.
+                if let Some(quote) = quote {
+                    if !raw[cursor..].starts_with(quote) {
+                        return Err(format!(
+                            "Parse error: expected closing {quote} after {event} handler in html literal"
+                        ));
                     }
-                    '}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            closed = true;
-                            break;
-                        }
-                        frag.push(ic);
-                    }
-                    _ => frag.push(ic),
+                    cursor += quote.len_utf8();
                 }
+                builder.push_handler_with_quote(event, quote, expr);
             }
-            if !closed {
-                return Err(
-                    "Parse error: unterminated { } interpolation in html literal".to_string(),
-                );
-            }
-            let expr = parse_expr_fragment(frag.trim(), interner)?;
-            match handler_event {
-                Some((event, _, quote)) => {
-                    // The quotes belong to the handler, so the closing one must
-                    // not end up in the following literal text.
-                    if let Some(quote) = quote {
-                        if chars.next_if(|&(_, c)| c == quote).is_none() {
-                            return Err(format!(
-                                "Parse error: expected closing {quote} after {event} handler in html literal"
-                            ));
-                        }
-                    }
-                    builder.push_handler_with_quote(event, quote, expr);
-                }
-                None => builder.push_expr(expr),
-            }
-        } else {
-            text.push(c);
+            None => builder.push_expr(expr),
         }
     }
+    text.push_str(&raw[cursor..]);
     builder.push_text(text.as_str());
     Ok(builder.build())
 }
@@ -573,6 +568,125 @@ mod tests {
         let mut interner = Interner::new();
         let res = parse_template("count is {count", &mut interner);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn test_parse_template_ignores_delimiters_in_strings() {
+        use crate::ast::{Expr, Value};
+        for (source, expected) in [
+            (r#"<p>{"}"}</p>"#, "}"),
+            (r#"<p>{"{"}</p>"#, "{"),
+            (r#"<p>{"})"}</p>"#, "})"),
+            (r#"<p>{"a\"}</p>"#, r#"a\"#),
+        ] {
+            let mut interner = Interner::new();
+            let template = parse_template(source, &mut interner).unwrap();
+            let exprs: Vec<&Expr> = template.embedded_exprs().collect();
+            assert_eq!(exprs.len(), 1, "{source}");
+            assert_eq!(
+                exprs[0],
+                &Expr::Literal {
+                    val: Value::String {
+                        val: expected.to_string(),
+                    },
+                },
+                "{source}"
+            );
+        }
+
+        // Matching Token::StrLit (`"[^"]*"`), `\` does not escape `"`.
+        let mut interner = Interner::new();
+        let template = parse_template(r#"<p>{"a\"}"}</p>"#, &mut interner).unwrap();
+        assert_eq!(
+            template.embedded_exprs().collect::<Vec<_>>(),
+            vec![&Expr::Literal {
+                val: Value::String {
+                    val: r#"a\"#.to_string(),
+                },
+            }]
+        );
+        let html = template
+            .render(
+                &[Value::String {
+                    val: r#"a\"#.into(),
+                }],
+                &interner,
+            )
+            .unwrap();
+        assert_eq!(html.as_str(), r#"<p>"a\""}</p>"#);
+    }
+
+    #[test]
+    fn test_parse_template_ignores_comments_and_nested_html_context() {
+        use crate::ast::Expr;
+
+        for source in [
+            r#"<p>{ /* say " } ) /* nested */ */ 1 }</p>"#,
+            concat!("<p>{ 1 // say \" }", "\n + 2 }</p>"),
+            r#"<p>{ "/* } */" }</p>"#,
+            r#"<p>{ "// } /*" }</p>"#,
+        ] {
+            let mut interner = Interner::new();
+            let template = parse_template(source, &mut interner).unwrap();
+            assert_eq!(template.embedded_exprs().count(), 1, "{source}");
+        }
+
+        for source in [
+            r#"<div>{(<p>5" tall</p>)}</div>"#,
+            r#"<div>{(<p title="x">text</p>)}</div>"#,
+            r#"<div>{(<p>{")"}</p>)}</div>"#,
+        ] {
+            let mut interner = Interner::new();
+            let template = parse_template(source, &mut interner).unwrap();
+            let expressions: Vec<&Expr> = template.embedded_exprs().collect();
+            assert_eq!(expressions.len(), 1, "{source}");
+            assert!(matches!(expressions[0], Expr::Html(_)), "{source}");
+        }
+    }
+
+    #[test]
+    fn test_parse_template_handler_with_string_delimiters() {
+        use crate::ast::Expr;
+        for source in [
+            r#"<button onclick={action { let s = "})"; }}>go</button>"#,
+            r#"<button onclick="{action { let s = "})"; }}">go</button>"#,
+            r#"<button onclick='{action { let s = "})"; }}'>go</button>"#,
+        ] {
+            let mut interner = Interner::new();
+            let template = parse_template(source, &mut interner).unwrap();
+            let exprs: Vec<&Expr> = template.embedded_exprs().collect();
+            assert_eq!(exprs.len(), 1, "{source}");
+            assert!(matches!(exprs[0], Expr::Action(_)), "{source}");
+            let formatted = crate::runtime::update::format_expr(&Expr::Html(template), &interner);
+            assert!(formatted.contains("onclick="), "{source}: {formatted}");
+        }
+    }
+
+    #[test]
+    fn test_parse_template_unterminated_string_in_interpolation() {
+        let mut interner = Interner::new();
+        let err = parse_template(r#"<p>{"unterminated</p>"#, &mut interner).unwrap_err();
+        assert!(err.contains("unterminated string"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn test_parse_string_html_literal_with_string_delimiters() {
+        for source in [
+            r#"service s { pub def h = (<p>{")"}</p>); }"#,
+            r#"service s { pub def h = (<p>{"})"}</p>); }"#,
+            r#"service s { pub def h = (<button onclick="{action { let s = "})"; }}">go</button>); }"#,
+            r#"service s { pub def h = (<p>{"a\"}</p>); }"#,
+        ] {
+            let mut interner = Interner::new();
+            assert!(parse_string(source, &mut interner).is_ok(), "{source}");
+        }
+
+        let mut interner = Interner::new();
+        assert!(parse_string(
+            r#"service s { pub def h = (<p>{"unterminated)</p>); }"#,
+            &mut interner
+        )
+        .is_err());
     }
 
     /// #39: the html literal lexes and parses through to an Expr::Html node.

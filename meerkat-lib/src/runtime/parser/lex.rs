@@ -66,24 +66,87 @@ fn skip_multi_line_comments<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Skip {
     Skip
 }
 
+pub(super) enum InterpolationScan {
+    Closed(usize),
+    ClosingParen(usize),
+    UnterminatedString,
+    Unterminated,
+    InvalidToken,
+}
+
+// Find the closing brace by tokenizing the expression. This keeps strings,
+// comments, and nested HTML literals out of the brace count.
+pub(super) fn find_interpolation_end(src: &str) -> InterpolationScan {
+    let mut lexer = Token::lexer(src);
+    let mut depth = 1usize;
+    let mut paren_depth = 0usize;
+    let mut unterminated_string = false;
+    while let Some(token) = lexer.next() {
+        let end = lexer.span().end;
+        match token {
+            Token::LBrace => depth += 1,
+            Token::RBrace => {
+                if depth == 1 {
+                    return if unterminated_string {
+                        InterpolationScan::UnterminatedString
+                    } else {
+                        InterpolationScan::Closed(end)
+                    };
+                }
+                depth -= 1;
+            }
+            Token::LParen => paren_depth += 1,
+            Token::RParen if paren_depth > 0 => paren_depth -= 1,
+            Token::RParen => {
+                return if unterminated_string {
+                    InterpolationScan::UnterminatedString
+                } else {
+                    InterpolationScan::ClosingParen(end)
+                };
+            }
+            Token::Error if lexer.slice().starts_with('"') => unterminated_string = true,
+            Token::Error if unterminated_string => {}
+            Token::Error => return InterpolationScan::InvalidToken,
+            _ => {}
+        }
+    }
+    if unterminated_string {
+        InterpolationScan::UnterminatedString
+    } else {
+        InterpolationScan::Unterminated
+    }
+}
+
 // #39: Lex an html literal of the form `( <...> )`. The opening `(` and the
 // following `<` have already been consumed by the token regex. Starting with
-// paren depth 1 (for that `(`), scan forward until the matching `)` brings the
-// depth back to 0, then return the inner slice (between the outer parens).
-// Balanced parens inside the literal (e.g. in a `{ f(x) }` interpolation) do
-// not terminate it; only the final unbalanced `)` does. Known limitation: a
-// literal `)` inside a string inside an interpolation is not accounted for and
-// would terminate the literal early; the current examples do not hit this.
+// paren depth 1 (for that `(`), scan markup until the matching `)`. Each
+// interpolation is tokenized separately so comments, strings, and nested HTML
+// literals cannot affect the outer delimiter.
 fn lex_html_literal<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Option<&'b str> {
-    // On entry the current token is `(` + optional whitespace + `<`, so paren
-    // depth is 1 for that opening `(`. `remainder()` is the source after the
-    // `<`; scan it for the matching `)`, counting balanced parens (so parens
-    // inside a `{ f(x) }` interpolation do not terminate the literal).
     let rem = lex.remainder();
     let mut depth: isize = 1;
-    for (consumed, &byte) in rem.as_bytes().iter().enumerate() {
-        match byte {
-            b'(' => depth += 1,
+    let bytes = rem.as_bytes();
+    let mut consumed = 0;
+    while consumed < bytes.len() {
+        match bytes[consumed] {
+            b'{' => match find_interpolation_end(&rem[consumed + 1..]) {
+                InterpolationScan::Closed(end) => consumed += end + 1,
+                InterpolationScan::ClosingParen(end) => {
+                    depth -= 1;
+                    let close_end = consumed + end + 1;
+                    if depth == 0 {
+                        lex.bump(close_end);
+                        let full = lex.slice();
+                        return Some(&full[1..full.len() - 1]);
+                    }
+                    consumed = close_end;
+                }
+                _ => return None,
+            },
+            b'(' => {
+                depth += 1;
+                consumed += 1;
+            }
             b')' => {
                 depth -= 1;
                 if depth == 0 {
@@ -95,8 +158,9 @@ fn lex_html_literal<'b>(lex: &mut Lexer<'b, Token<'b>>) -> Option<&'b str> {
                     let full = lex.slice();
                     return Some(&full[1..full.len() - 1]);
                 }
+                consumed += 1;
             }
-            _ => {}
+            _ => consumed += 1,
         }
     }
     None // unterminated html literal
@@ -359,5 +423,76 @@ mod html_lex_tests {
                 Token::Ident("c"),
             ]
         );
+    }
+
+    #[test]
+    fn test_html_literal_ignores_delimiters_in_interpolation_strings() {
+        for src in [
+            r#"(<p>{")"}</p>)"#,
+            r#"(<p>{"("}</p>)"#,
+            r#"(<p>{"}"}</p>)"#,
+            r#"(<p>{"{"}</p>)"#,
+            r#"(<p>{"})"}</p>)"#,
+            r#"(<p>{")"} {"("}</p>)"#,
+            r#"(<button onclick={action { let s = "})"; }}>go</button>)"#,
+            r#"(<button onclick="{action { let s = "})"; }}">go</button>)"#,
+            r#"(<button onclick='{action { let s = "})"; }}'>go</button>)"#,
+        ] {
+            assert_eq!(
+                lex_all(src),
+                vec![Token::HtmlLit(&src[1..src.len() - 1])],
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_html_literal_matches_strlit_backslash_and_markup_quotes() {
+        // Token::StrLit is `"[^"]*"` (no backslash escapes), so `\` before `"`
+        // is literal and the quote still closes the string.
+        let trailing_bs = r#"(<p>{"a\"}</p>)"#;
+        assert_eq!(
+            lex_all(trailing_bs),
+            vec![Token::HtmlLit(&trailing_bs[1..trailing_bs.len() - 1])]
+        );
+
+        let closed_before_paren = r#"(<p>{"a\")</p>)"#;
+        let toks = lex_all(closed_before_paren);
+        assert_eq!(toks.first(), Some(&Token::HtmlLit(r#"<p>{"a\""#)));
+
+        let markup_quote = r#"(<p>5" tall</p>)"#;
+        assert_eq!(
+            lex_all(markup_quote),
+            vec![Token::HtmlLit(&markup_quote[1..markup_quote.len() - 1])]
+        );
+    }
+
+    #[test]
+    fn test_html_literal_unterminated_string_in_interpolation() {
+        let toks = lex_all(r#"(<p>{"unterminated)</p>)"#);
+        assert!(
+            !toks.iter().any(|t| matches!(t, Token::HtmlLit(_))),
+            "unterminated string must not yield HtmlLit: {:?}",
+            toks
+        );
+    }
+
+    #[test]
+    fn test_html_literal_interpolation_comments_and_nested_html() {
+        for src in [
+            r#"(<p>{ /* say " } ) /* nested */ */ 1 }</p>)"#,
+            concat!("(<p>{ 1 // say \" }", "\n + 2 }</p>)"),
+            r#"(<p>{ "/* } */" }</p>)"#,
+            r#"(<p>{ "// } /*" }</p>)"#,
+            r#"(<div>{(<p>5" tall</p>)}</div>)"#,
+            r#"(<div>{(<p title="x">text</p>)}</div>)"#,
+            r#"(<div>{(<p>{")"}</p>)}</div>)"#,
+        ] {
+            assert_eq!(
+                lex_all(src),
+                vec![Token::HtmlLit(&src[1..src.len() - 1])],
+                "{src}"
+            );
+        }
     }
 }

@@ -750,7 +750,27 @@ impl Resolver {
         member: Symbol,
         env: &Env<'_, Binding>,
     ) -> Result<Expr, Error> {
-        match env.find(receiver) {
+        let bound = env.find(receiver);
+        // The body runs once the service's later members exist, and one of
+        // them hides a service of the same name: services are bound outside
+        // every member and local
+        if self.deferred
+            && matches!(bound, Some(Binding::Service) | None)
+            && self.is_local_member(receiver)
+        {
+            // A table is not a record, so it has no field to read
+            if self.declared_table(receiver).is_some() {
+                return Err(Error::UnknownReceiver {
+                    name: receiver,
+                    context_name: self.current_context,
+                });
+            }
+            return Ok(Expr::FieldAccess {
+                record: Box::new(Expr::Variable { name: receiver }),
+                field: member,
+            });
+        }
+        match bound {
             Some(Binding::Row(fields)) => {
                 if !fields.iter().any(|field| field.name == member) {
                     return Err(Error::UnknownIdentifier {
@@ -769,17 +789,6 @@ impl Resolver {
                 field: member,
             }),
             Some(Binding::Service) => self.service_access(receiver, member),
-            // The body runs once the service's later members exist. A table
-            // is not a record, so it has no field to read.
-            None if self.deferred
-                && self.is_local_member(receiver)
-                && self.declared_table(receiver).is_none() =>
-            {
-                Ok(Expr::FieldAccess {
-                    record: Box::new(Expr::Variable { name: receiver }),
-                    field: member,
-                })
-            }
             None => Err(Error::UnknownReceiver {
                 name: receiver,
                 context_name: self.current_context,
@@ -2093,6 +2102,56 @@ mod tests {
         assert!(!resolves(
             "service s { pub def f = fn () => t.a; table t { a: int, }; }"
         ));
+    }
+
+    /// How the body of `f` in `service s { members }` reads `r.a`, where a
+    /// service `r` with a member `a` is declared first
+    fn receiver_in_s(members: &str) -> Result<&'static str, Error> {
+        let mut interner = Interner::new();
+        let source = format!("service r {{ pub def a = 2; }} service s {{ {members} }}");
+        let mut stmts = crate::runtime::parser::parse_string(&source, &mut interner).unwrap();
+        resolve(&mut stmts)?;
+        let Stmt::Service { decls, .. } = &stmts[1] else {
+            panic!("expected service s");
+        };
+        let Some(Decl::DefDecl { val, .. }) =
+            decls.iter().find(|decl| interner.get(decl.name()) == "f")
+        else {
+            panic!("expected a def f");
+        };
+        let mut body = val;
+        while let Expr::Func { body: inner, .. } = body {
+            body = inner;
+        }
+        Ok(match body {
+            Expr::FieldAccess { .. } => "field",
+            Expr::ServiceAccess { .. } => "service",
+            other => panic!("unexpected body {other:?}"),
+        })
+    }
+
+    /// In a deferred body, a member hides a service of the same name wherever
+    /// the member is declared. An eager read runs before a later member
+    /// exists, so it still names the service
+    #[test]
+    fn later_members_hide_services_in_deferred_bodies() {
+        let field = [
+            "pub def f = fn () => r.a; var r = {a: 1};",
+            "var r = {a: 1}; pub def f = fn () => r.a;",
+            "pub def f = fn () => fn () => r.a; var r = {a: 1};",
+            "pub def f = fn (r) => fn () => r.a; var r = 1;",
+        ];
+        for members in field {
+            assert_eq!(receiver_in_s(members).unwrap(), "field", "{members}");
+        }
+        for members in [
+            "pub def f = fn () => r.a; var q = {a: 1};",
+            "pub def f = r.a; var r = {a: 1};",
+        ] {
+            assert_eq!(receiver_in_s(members).unwrap(), "service", "{members}");
+        }
+        // The table is selected, and has no field to read
+        assert!(receiver_in_s("pub def f = fn () => r.a; table r { a: int, };").is_err());
     }
 
     /// A service sees the members its declaration, and those of the services
